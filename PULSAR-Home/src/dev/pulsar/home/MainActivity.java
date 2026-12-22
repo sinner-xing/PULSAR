@@ -1,0 +1,1816 @@
+package dev.pulsar.home;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbManager;
+import android.media.projection.MediaProjectionManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.provider.Settings;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.view.Gravity;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Companion controller & spatial hub UI for PULSAR Home (ARM64).
+ * Tabs:
+ *  0) Home 控制台 (90Hz / 6DoF / Projection / Preview / Spatial Sliders)
+ *  1) 手机应用墙 (Launch Douyin, Bilibili, WeChat, etc. right into SpatialWindow[0])
+ *  2) 3D 影院 & 电脑桌面 (Local SBS/OU/VR180/360 Player + LAN PC Desktop Stream)
+ *  3) 盲操触控板 (Laser Aim + Click + Quick Douyin Up/Down Swipe + Back/Home)
+ */
+public final class MainActivity extends Activity {
+    private static final int REQ_MEDIA_PROJ    = 101;
+    private static final int REQ_CINEMA_FILE   = 102;
+    private static final int REQ_APK_82        = 103;
+    private static final int REQ_SUBTITLE_FILE = 105;
+    private static final int REQ_BLE_PERMS     = 106;
+    private static final String ACTION_USB_PERM = "dev.pulsar.home.USB_PERMISSION";
+    private static final String CAT_IMMERSIVE_HMD = "org.khronos.openxr.intent.category.IMMERSIVE_HMD";
+    private static final String CAT_OCULUS_VR = "com.oculus.intent.category.VR";
+
+    private static final class AppEntry {
+        final ComponentName component;
+        final String pkg;
+        final String label;
+        final boolean immersiveVr;
+        final String vrCategory; // nullable when launched as plain component / 2D app
+        AppEntry(ComponentName component, String pkg, String label, boolean immersiveVr, String vrCategory) {
+            this.component = component;
+            this.pkg = pkg;
+            this.label = label;
+            this.immersiveVr = immersiveVr;
+            this.vrCategory = vrCategory;
+        }
+    }
+
+    private static final int BG_DARK      = 0xff090e17;
+    private static final int CARD_BG      = 0xff111b2e;
+    private static final int CARD_STROKE  = 0xff243652;
+    private static final int BTN_BG       = 0xff192740;
+    private static final int BTN_STROKE   = 0xff2c4163;
+    private static final int ACCENT       = 0xff4ee8d2;
+    private static final int OK_BG        = 0xff11362e;
+    private static final int OK_STROKE    = 0xff2dd4a8;
+    private static final int WARN_BG      = 0xff3b2b12;
+    private static final int WARN_STROKE  = 0xfff5b842;
+    private static final int TEXT_HI      = 0xffecf2ff;
+    private static final int TEXT_LO      = 0xff93a6be;
+
+    private TextView statusView;
+    private TextView lockModeHintView;
+    private TextView ctrlModeHintView;
+    private TextView cf20StatusView;
+    private TextView authHeaderBadge;
+    private Button authUsbBtn;
+    private Button authAccBtn;
+    private Button btnPhoneScreenDim;
+    private TextView debugFilesView;
+    private TextView debugLogView;
+    private TextView modelStatusView;
+    private CheckBox debugEnableCheck;
+    private CheckBox cbCtrlModelPreview;
+    private FrameLayout tabContainer;
+    private final View[] tabPages = new View[5];
+    private final Button[] tabButtons = new Button[5];
+
+    private FrameLayout previewBox;
+    private SurfaceView previewSurface;
+    private boolean previewActive;
+
+    // Live-synced preference controls (stay consistent with SharedPreferences & in-VR HUD edits)
+    private boolean syncingUi;
+    private SliderBinding slIpd, slShift, slSharp, slWidth, slDist, slCurve, slPitch, slPredict;
+    private CheckBox cbRequirePulsar, cbGazeMode, cbScreenInteract, cbDist, cbStab, cbRollLock, cbDim, cbPort, cbPhoneCrop169, cbPhoneSwapEyes, cbSwapEyes;
+    private final Button[] lockModeButtons = new Button[3];
+    private final Button[] ctrlModeButtons = new Button[4];
+    private LinearLayout ctrlPanelGaze, ctrlPanelCf20, ctrlPanelGesture, ctrlPanel6Dof;
+    private int currentControlModeUi = VrEngineNative.CTRL_6DOF_DUAL;
+    private final Button[] phone3dButtons = new Button[8];
+    private final Button[] cinema3dButtons = new Button[8];
+    private EditText pcIpEdit;
+    private EditText cinemaUrlEdit;
+    private TextView cinemaProgressView;
+    private EditText appSearchEdit;
+    private LinearLayout appWallListBox;
+    private final List<AppEntry> allAppEntries = new ArrayList<>();
+
+    private float ptrYaw = 0f, ptrPitch = 0f;
+    private final android.os.Handler uiHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable statusPoller = new Runnable() {
+        @Override
+        public void run() {
+            VrHostService svc = VrHostService.getInstance();
+            if (svc != null && statusView != null) {
+                statusView.setText(svc.getStatusSummary());
+                if (cf20StatusView != null) {
+                    cf20StatusView.setText("CF20 状态：" + svc.getCf20SummaryText());
+                }
+                if (btnPhoneScreenDim != null) {
+                    boolean dimOn = svc.phoneScreenDimActive;
+                    btnPhoneScreenDim.setText(dimOn ? "🌙 极暗省电: 开（点此恢复）" : "🌙 投屏极暗省电: 关");
+                    btnPhoneScreenDim.setTextColor(dimOn ? BG_DARK : TEXT_HI);
+                    btnPhoneScreenDim.setBackground(pillBg(dimOn ? ACCENT : BTN_BG, dimOn ? ACCENT : BTN_STROKE, 10));
+                }
+                updateCinemaProgressBanner(svc);
+            }
+            updateAuthBadges();
+            uiHandler.postDelayed(this, 800);
+        }
+    };
+    private final BroadcastReceiver usbPermReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (ACTION_USB_PERM.equals(intent.getAction())) {
+                boolean granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false);
+                DebugLogger.log("USB", "USB permission broadcast granted=" + granted);
+                runSvc(VrHostService::refreshUsbTracking);
+                updateAuthBadges();
+                toast(granted ? "CV10 USB 已授权，已开启头显追踪" : "CV10 USB 授权被拒绝");
+            }
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        Intent svc = new Intent(this, VrHostService.class);
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc);
+        else startService(svc);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG_DARK);
+        final int padH = dp(14), padB = dp(10);
+        root.setPadding(padH, dp(28), padH, padB);
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            int top = Math.max(dp(14), insets.getSystemWindowInsetTop() + dp(8));
+            int bot = Math.max(padB, insets.getSystemWindowInsetBottom() + dp(6));
+            view.setPadding(padH, top, padH, bot);
+            return insets;
+        });
+
+        IntentFilter uf = new IntentFilter(ACTION_USB_PERM);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(usbPermReceiver, uf, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(usbPermReceiver, uf);
+        }
+
+        // Header
+        TextView title = new TextView(this);
+        title.setText("PULSAR Home · ARM64 空间桌面");
+        title.setTextColor(ACCENT);
+        title.setTextSize(20);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        root.addView(title);
+
+        statusView = new TextView(this);
+        statusView.setText("正在初始化 VR 空间服务...");
+        statusView.setTextColor(TEXT_LO);
+        statusView.setTextSize(12);
+        statusView.setPadding(0, dp(4), 0, dp(8));
+        root.addView(statusView);
+
+        // Inline 3D Preview Box (collapsed until user taps "单屏预览")
+        previewBox = new FrameLayout(this);
+        previewBox.setVisibility(View.GONE);
+        previewBox.setBackgroundColor(0xff000000);
+        root.addView(previewBox, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(210)));
+
+        // Tab Bar
+        LinearLayout tabBar = new LinearLayout(this);
+        tabBar.setOrientation(LinearLayout.HORIZONTAL);
+        String[] names = {"常用", "投屏/3D", "本地/PC", "触控板", "调试"};
+        for (int i = 0; i < 5; i++) {
+            final int idx = i;
+            Button b = new Button(this);
+            b.setText(names[i]);
+            b.setAllCaps(false);
+            b.setTextSize(12);
+            b.setPadding(dp(2), dp(6), dp(2), dp(6));
+            b.setMinimumHeight(dp(36));
+            b.setMinHeight(dp(36));
+            b.setOnClickListener(v -> selectTab(idx));
+            tabButtons[i] = b;
+            tabBar.addView(b, weightLp());
+        }
+        root.addView(tabBar);
+
+        tabContainer = new FrameLayout(this);
+        root.addView(tabContainer, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        tabPages[0] = buildHomeTab();
+        tabPages[1] = buildAppWallTab();
+        tabPages[2] = buildCinemaPcTab();
+        tabPages[3] = buildTouchpadTab();
+        tabPages[4] = buildDebugTab();
+        for (View p : tabPages) {
+            p.setVisibility(View.GONE);
+            tabContainer.addView(p);
+        }
+        selectTab(0);
+        setContentView(root);
+        requestDisplay0Match90Hz();
+    }
+
+    /** Match built-in Display 0 to 90Hz (when supported, e.g. Y700 modeId=4) so SurfaceFlinger runs 1:1 with CV10 90Hz! */
+    private void requestDisplay0Match90Hz() {
+        try {
+            android.view.Display d = (Build.VERSION.SDK_INT >= 30)
+                ? getDisplay()
+                : getWindowManager().getDefaultDisplay();
+            if (d == null) return;
+            android.view.Display.Mode cur = d.getMode();
+            android.view.Display.Mode best90 = null;
+            float bestDiff = 999f;
+            for (android.view.Display.Mode m : d.getSupportedModes()) {
+                if (m.getPhysicalWidth() == cur.getPhysicalWidth()
+                        && m.getPhysicalHeight() == cur.getPhysicalHeight()) {
+                    float diff = Math.abs(m.getRefreshRate() - 90.0f);
+                    if (diff < 2.5f && diff < bestDiff) {
+                        bestDiff = diff;
+                        best90 = m;
+                    }
+                }
+            }
+            if (best90 != null && getWindow() != null) {
+                android.view.WindowManager.LayoutParams lp = getWindow().getAttributes();
+                lp.preferredDisplayModeId = best90.getModeId();
+                getWindow().setAttributes(lp);
+                DebugLogger.logf("DISPLAY", "Display 0 locked to %.1fHz (modeId=%d) for 1:1 CV10 sync",
+                    best90.getRefreshRate(), best90.getModeId());
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        VrHostService svc = VrHostService.getInstance();
+        if (svc != null) {
+            svc.setStatusListener(s -> statusView.setText(s));
+            svc.setUiBridge(new VrHostService.HostUiBridge() {
+                @Override public void onRequestPhoneProjection() { requestProjection(); }
+                @Override public void onRequestVideoPicker() { openPicker(REQ_CINEMA_FILE, "video/*"); }
+            });
+            if (svc.isSuspendedForImmersive()) {
+                svc.resumeFromImmersiveApp();
+            } else {
+                svc.ensureUsbTrackingAlive();
+            }
+        }
+        syncControlsFromPrefs(HomePrefs.load(this));
+        updateAuthBadges();
+        uiHandler.removeCallbacks(statusPoller);
+        uiHandler.postDelayed(statusPoller, 250);
+    }
+
+    @Override
+    protected void onPause() {
+        uiHandler.removeCallbacks(statusPoller);
+        super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        try { unregisterReceiver(usbPermReceiver); } catch (Exception ignored) {}
+        super.onDestroy();
+    }
+
+    private void selectTab(int index) {
+        for (int i = 0; i < 5; i++) {
+            tabPages[i].setVisibility(i == index ? View.VISIBLE : View.GONE);
+            tabButtons[i].setTextColor(i == index ? BG_DARK : TEXT_HI);
+            tabButtons[i].setBackground(pillBg(i == index ? ACCENT : CARD_BG, i == index ? ACCENT : CARD_STROKE, 10));
+        }
+        if (index == 4) refreshDebugUi();
+    }
+
+    // -------------------------------------------------------------------------
+    // Tab 0: Clean Card-Based Everyday Control + One-Time Auth + Collapsible Advanced
+    // -------------------------------------------------------------------------
+    private View buildHomeTab() {
+        ScrollView sv = new ScrollView(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(0, dp(8), 0, dp(20));
+
+        HomePrefs p = HomePrefs.load(this);
+
+        // =====================================================================
+        // Card 1: Everyday Actions (日常观影最常用)
+        // =====================================================================
+        LinearLayout cardDaily = card("① 日常观影操作", "每次戴上眼镜只需点这里 · 投屏后去「投屏/3D」切分屏");
+        Button castCta = primaryBtn("▶ 开启巨幕投屏（看 B站 / YouTube / 抖音）", v -> requestProjection());
+        LinearLayout.LayoutParams ctaLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ctaLp.setMargins(dp(2), dp(4), dp(2), dp(6));
+        cardDaily.addView(castCta, ctaLp);
+
+        LinearLayout quickRow = row();
+        quickRow.addView(btn("◎ 视角回中", v -> { VrEngineNative.recenter(); toast("已把屏幕回正到正前方"); }), weightLp());
+        quickRow.addView(btn("☰ 显隐眼镜菜单", v -> runSvc(s -> { s.toggleHud(); toast("已切换眼镜内悬浮菜单"); })), weightLp());
+        cardDaily.addView(quickRow);
+
+        TextView stabLbl = subLabel("观影画面稳定模式（自动记忆）：");
+        cardDaily.addView(stabLbl);
+        LinearLayout lockRow = row();
+        String[] lockLabels = {"空间悬停 3DoF", "云台柔跟(防晕)", "绝对锁屏 0DoF"};
+        for (int i = 0; i < 3; i++) {
+            final int mode = i;
+            Button lb = btn(lockLabels[i], v -> {
+                runSvc(s -> {
+                    boolean cleared = s.setCinemaLockModeUser(mode);
+                    if (cleared) {
+                        if (cbRequirePulsar != null) {
+                            syncingUi = true;
+                            cbRequirePulsar.setChecked(false);
+                            syncingUi = false;
+                        }
+                        toast("未连接 PULSAR，已自动切回 CV10 3DoF/云台追踪");
+                    }
+                });
+                updateLockModeButtons(mode);
+            });
+            lockModeButtons[i] = lb;
+            lockRow.addView(lb, weightLp());
+        }
+        cardDaily.addView(lockRow);
+        lockModeHintView = new TextView(this);
+        lockModeHintView.setTextColor(TEXT_LO);
+        lockModeHintView.setTextSize(11);
+        lockModeHintView.setPadding(dp(4), dp(4), dp(4), dp(2));
+        cardDaily.addView(lockModeHintView);
+        updateLockModeButtons(p.cinemaLockMode);
+        box.addView(cardDaily);
+
+        // =====================================================================
+        // Card 1.5: Four-Way Mutually Exclusive Control Mode Switcher
+        // =====================================================================
+        LinearLayout cardCtrl = card("操控方式切换（四选一 · 互斥）", "与头显 3DoF/6DoF 追踪解耦 · 选定后自动记忆");
+        LinearLayout ctrlRow1 = row();
+        LinearLayout ctrlRow2 = row();
+        String[] ctrlLabels = {"注视操作", "CF20 遥控器", "手势(规划中)", "6DoF 双手柄"};
+        for (int i = 0; i < 4; i++) {
+            final int mode = i;
+            Button cb = btn(ctrlLabels[i], v -> {
+                runSvc(s -> s.setControlModeUser(mode));
+                updateControlModeButtons(mode);
+                if (cbGazeMode != null) {
+                    syncingUi = true;
+                    cbGazeMode.setChecked(mode == VrEngineNative.CTRL_GAZE);
+                    syncingUi = false;
+                }
+            });
+            ctrlModeButtons[i] = cb;
+            if (i < 2) ctrlRow1.addView(cb, weightLp());
+            else ctrlRow2.addView(cb, weightLp());
+        }
+        cardCtrl.addView(ctrlRow1);
+        cardCtrl.addView(ctrlRow2);
+
+        ctrlModeHintView = new TextView(this);
+        ctrlModeHintView.setTextColor(TEXT_LO);
+        ctrlModeHintView.setTextSize(11);
+        ctrlModeHintView.setPadding(dp(4), dp(4), dp(4), dp(4));
+        cardCtrl.addView(ctrlModeHintView);
+
+        // Per-mode dynamic action panels (only active mode's panel is visible)
+        ctrlPanelGaze = new LinearLayout(this);
+        ctrlPanelGaze.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout gazeRow = row();
+        gazeRow.addView(btn("◎ 视角回中", v -> { VrEngineNative.recenter(); toast("视角已居中"); }), weightLp());
+        gazeRow.addView(btn("📖 操作说明", v -> showControlModeGuideDialog(VrEngineNative.CTRL_GAZE)), weightLp());
+        ctrlPanelGaze.addView(gazeRow);
+        cardCtrl.addView(ctrlPanelGaze);
+
+        ctrlPanelCf20 = new LinearLayout(this);
+        ctrlPanelCf20.setOrientation(LinearLayout.VERTICAL);
+        cf20StatusView = new TextView(this);
+        cf20StatusView.setTextColor(0xff7af5d8);
+        cf20StatusView.setTextSize(11);
+        cf20StatusView.setPadding(dp(4), dp(2), dp(4), dp(4));
+        cf20StatusView.setText("CF20 状态：" + (VrHostService.getInstance() != null
+            ? VrHostService.getInstance().getCf20SummaryText()
+            : (p.cf20Address.isEmpty() ? "未配对（点扫描选择 CF20）" : ("已记忆 " + Cf20BleDriver.shortMac(p.cf20Address)))));
+        ctrlPanelCf20.addView(cf20StatusView);
+
+        LinearLayout cf20Row1 = row();
+        cf20Row1.addView(btn("扫描配对 CF20", v -> startCf20ScanFlow()), weightLp());
+        cf20Row1.addView(btn("回正射线", v -> runSvc(VrHostService::recenterCf20)), weightLp());
+        cf20Row1.addView(btn("重连/断开", v -> runSvc(s -> {
+            if (s.getCf20Driver() != null && s.getCf20Driver().isConnected()) {
+                s.disconnectCf20();
+                toast("已断开 CF20");
+            } else {
+                s.reconnectCf20();
+            }
+        })), weightLp());
+        ctrlPanelCf20.addView(cf20Row1);
+
+        LinearLayout cf20Row2 = row();
+        cf20Row2.addView(btn("◎ 视角回中", v -> { VrEngineNative.recenter(); toast("视角与 CF20 射线已回正"); }), weightLp());
+        cf20Row2.addView(btn("📖 操作说明", v -> showControlModeGuideDialog(VrEngineNative.CTRL_CF20)), weightLp());
+        ctrlPanelCf20.addView(cf20Row2);
+        cardCtrl.addView(ctrlPanelCf20);
+
+        ctrlPanelGesture = new LinearLayout(this);
+        ctrlPanelGesture.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout gestRow = row();
+        gestRow.addView(btn("◎ 视角回中", v -> { VrEngineNative.recenter(); toast("视角已居中"); }), weightLp());
+        gestRow.addView(btn("📖 操作说明", v -> showControlModeGuideDialog(VrEngineNative.CTRL_GESTURE)), weightLp());
+        ctrlPanelGesture.addView(gestRow);
+        cardCtrl.addView(ctrlPanelGesture);
+
+        ctrlPanel6Dof = new LinearLayout(this);
+        ctrlPanel6Dof.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout dofRow = row();
+        dofRow.addView(btn("打开 PULSAR", v -> {
+            PulsarPoseClient.LaunchResult res = PulsarPoseClient.launchPulsarBridgeDetailed(this);
+            toast(res.userMessage);
+        }), weightLp());
+        dofRow.addView(btn("◎ 视角回中", v -> { VrEngineNative.recenter(); toast("视角原点已重置"); }), weightLp());
+        dofRow.addView(btn("📖 操作说明", v -> showControlModeGuideDialog(VrEngineNative.CTRL_6DOF_DUAL)), weightLp());
+        ctrlPanel6Dof.addView(dofRow);
+        cardCtrl.addView(ctrlPanel6Dof);
+
+        updateControlModeButtons(p.controlMode);
+        box.addView(cardCtrl);
+
+        // =====================================================================
+        // Card 2: One-Time Setup & Permissions (初次授权 · 点一次即可)
+        // =====================================================================
+        LinearLayout cardAuth = card("② 初次使用授权（点完一次就不用再管）", "新手机或首次插眼镜时点一下即可，绿勾代表已就绪");
+        authHeaderBadge = new TextView(this);
+        authHeaderBadge.setTextSize(11);
+        authHeaderBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        authHeaderBadge.setPadding(dp(8), dp(3), dp(8), dp(3));
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bLp.setMargins(dp(2), 0, 0, dp(6));
+        cardAuth.addView(authHeaderBadge, bLp);
+
+        LinearLayout authRow = row();
+        authUsbBtn = btn("授权 CV10 USB 追踪", v -> requestUsbAndCamera());
+        authAccBtn = btn("无障碍/悬浮窗(可选)", v -> openSystemPermissions());
+        authRow.addView(authUsbBtn, weightLp());
+        authRow.addView(authAccBtn, weightLp());
+        cardAuth.addView(authRow);
+
+        TextView authTip = new TextView(this);
+        authTip.setText("• USB 授权：开启 CV10 转头 3DoF 必点  • 无障碍：仅在眼镜里隔空点抖音/返回时需要，纯观影可跳过");
+        authTip.setTextColor(TEXT_LO);
+        authTip.setTextSize(11);
+        authTip.setPadding(dp(4), dp(4), dp(4), 0);
+        cardAuth.addView(authTip);
+        box.addView(cardAuth);
+
+        // =====================================================================
+        // Card 3: Spatial Screen & Comfort (调一次自动记忆)
+        // =====================================================================
+        LinearLayout cardScreen = card("③ 屏幕大小与观影习惯（自动记忆）", "调到自己最舒服的大小和距离即可，下次打开自动恢复");
+        slWidth = slider("屏幕大小 (1.2–10.0 m)", 12, 100, Math.round(p.screenWidth * 10f),
+            v -> String.format(java.util.Locale.ROOT, "%.1f m", v / 10f),
+            val -> runSvc(s -> { s.screenWidth = val / 10f; VrEngineNative.resetWindowScales(); s.saveSettings(); }));
+        slDist = slider("屏幕距离 (1.2–10.0 m)", 12, 100, Math.round(p.screenDistance * 10f),
+            v -> String.format(java.util.Locale.ROOT, "%.1f m", v / 10f),
+            val -> runSvc(s -> { s.screenDistance = val / 10f; s.saveSettings(); }));
+        slCurve = slider("屏幕曲率 (0–80%)", 0, 80, Math.round(p.screenCurvature * 100f),
+            v -> v + "%",
+            val -> runSvc(s -> { s.screenCurvature = val / 100f; s.saveSettings(); }));
+        slPitch = slider("躺卧仰角 (-15°..+75°)", 0, 90, Math.round(p.screenPitchDeg) + 15,
+            v -> ((v - 15) >= 0 ? "+" : "") + (v - 15) + "°",
+            val -> runSvc(s -> { s.screenPitchDeg = val - 15f; s.saveSettings(); }));
+        slIpd = slider("瞳距 IPD (55–80 mm)", 55, 80, Math.round(p.ipdMm),
+            v -> v + " mm",
+            val -> runSvc(s -> { s.ipdMm = val; s.saveSettings(); }));
+        cardScreen.addView(slWidth.view);
+        cardScreen.addView(slDist.view);
+        cardScreen.addView(slCurve.view);
+        cardScreen.addView(slPitch.view);
+        cardScreen.addView(slIpd.view);
+
+        LinearLayout habitRow1 = row();
+        cbRollLock = check("水平防歪头(锁翻滚)", p.rollLock, c -> runSvc(s -> { s.rollLock = c; s.saveSettings(); }));
+        cbDim = check("影院压暗环境", p.cinemaDim < 0.5f, c -> runSvc(s -> { s.cinemaDim = c ? 0.14f : 1.0f; s.saveSettings(); }));
+        habitRow1.addView(cbRollLock, weightLp());
+        habitRow1.addView(cbDim, weightLp());
+        cardScreen.addView(habitRow1);
+
+        LinearLayout habitRow2 = row();
+        cbGazeMode = check("头控凝视点击(同步「注视操作」)", p.controlMode == VrEngineNative.CTRL_GAZE, c -> {
+            int nextMode = c ? VrEngineNative.CTRL_GAZE : VrEngineNative.CTRL_6DOF_DUAL;
+            runSvc(s -> s.setControlModeUser(nextMode));
+            updateControlModeButtons(nextMode);
+        });
+        cbScreenInteract = check("画面可点(2.5s自动隐)", p.screenInteract, c -> runSvc(s -> { s.screenInteract = c; s.saveSettings(); }));
+        habitRow2.addView(cbGazeMode, weightLp());
+        habitRow2.addView(cbScreenInteract, weightLp());
+        cardScreen.addView(habitRow2);
+
+        // Collapsible advanced optics & reset inside Card 3
+        LinearLayout advOpticsBox = new LinearLayout(this);
+        advOpticsBox.setOrientation(LinearLayout.VERTICAL);
+        advOpticsBox.setVisibility(View.GONE);
+        advOpticsBox.setPadding(0, dp(6), 0, 0);
+
+        slShift = slider("合像中心微调 (-15..+15%)", 0, 30, Math.round(p.manualCenterShift * 100f) + 15,
+            v -> ((v - 15) >= 0 ? "+" : "") + (v - 15) + "%",
+            val -> runSvc(s -> { s.manualCenterShift = (val - 15) * 0.01f; s.saveSettings(); }));
+        slSharp = slider("FSR 画面锐度 (0–100%)", 0, 100, Math.round(p.sharpness * 100f),
+            v -> v == 0 ? "关闭" : (v + "%"),
+            val -> runSvc(s -> { s.sharpness = val / 100f; s.saveSettings(); }));
+        slPredict = slider("3DoF 预测延迟补偿 (0–32 ms)", 0, 32, Math.round(p.predictLeadMs),
+            v -> v + " ms",
+            val -> runSvc(s -> { s.predictLeadMs = val; s.saveSettings(); }));
+        advOpticsBox.addView(slShift.view);
+        advOpticsBox.addView(slSharp.view);
+        advOpticsBox.addView(slPredict.view);
+
+        LinearLayout advCheckRow = row();
+        cbDist = check("CV10 畸变校正", p.enableDistortion, c -> runSvc(s -> { s.enableDistortion = c; s.saveSettings(); }));
+        cbStab = check("3DoF 预测防抖", p.stabilization, c -> runSvc(s -> { s.stabilizationEnabled = c; s.saveSettings(); }));
+        advCheckRow.addView(cbDist, weightLp());
+        advCheckRow.addView(cbStab, weightLp());
+        advOpticsBox.addView(advCheckRow);
+
+        LinearLayout resetRow = row();
+        resetRow.addView(btn("↺ 恢复默认空间与光学参数", v -> confirmResetDefaults()), weightLp());
+        advOpticsBox.addView(resetRow);
+
+        Button advOpticsToggle = subtleToggleBtn("▸ 高级光学微调与恢复默认（合像 / 预测补偿 / 重置）", advOpticsBox);
+        cardScreen.addView(advOpticsToggle);
+        cardScreen.addView(advOpticsBox);
+        box.addView(cardScreen);
+
+        // =====================================================================
+        // Card 4: Collapsible Advanced Hardware / 6DoF / Diagnostics Tools
+        // =====================================================================
+        LinearLayout cardAdv = card("④ 进阶功能与外设扩展", "日常观影无需操作 · 仅接 6DoF 手柄套件或切 90Hz/预览时展开");
+        LinearLayout advHwBox = new LinearLayout(this);
+        advHwBox.setOrientation(LinearLayout.VERTICAL);
+        advHwBox.setVisibility(View.GONE);
+        advHwBox.setPadding(0, dp(4), 0, 0);
+
+        LinearLayout utilRow = row();
+        utilRow.addView(btn("切换 CV10 90Hz 模式", v -> runSvc(s -> toast(s.sendPcMode90Hz()))), weightLp());
+        utilRow.addView(btn("无眼镜单屏 VR 预览", v -> togglePreview()), weightLp());
+        advHwBox.addView(utilRow);
+
+        LinearLayout sixDofRow = row();
+        sixDofRow.addView(btn("打开 PULSAR（前台启动 6DoF）", v -> {
+            PulsarPoseClient.LaunchResult res = PulsarPoseClient.launchPulsarBridgeDetailed(this);
+            toast(res.userMessage);
+        }), weightLp());
+        advHwBox.addView(sixDofRow);
+
+        cbRequirePulsar = check("严格依赖 PULSAR 6DoF（无套件请勿勾选）", p.requirePulsar,
+            c -> runSvc(s -> { s.requirePulsar = c; s.saveSettings(); }));
+        advHwBox.addView(cbRequirePulsar);
+
+        Button advHwToggle = subtleToggleBtn("▸ 展开 90Hz 切屏 / 单屏预览 / PULSAR 6DoF 联动", advHwBox);
+        cardAdv.addView(advHwToggle);
+        cardAdv.addView(advHwBox);
+        box.addView(cardAdv);
+
+        updateAuthBadges();
+        sv.addView(box);
+        return sv;
+    }
+
+    // -------------------------------------------------------------------------
+    // Tab 1: Screen Cast Live 3D Switcher + Phone App Wall
+    // -------------------------------------------------------------------------
+    private View buildAppWallTab() {
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.VERTICAL);
+        outer.setPadding(0, dp(8), 0, dp(8));
+
+        HomePrefs p = HomePrefs.load(this);
+
+        // Card A: Live 3D format switcher for YouTube / Bilibili / Browser split-screen casting
+        LinearLayout card3d = card("投屏实时 3D 切换（YouTube / B站分屏用）", "全屏播放分屏视频时点选格式，选片时点回「2D」");
+        String[] p3dNames = {"2D", "左右半宽", "左右全宽", "上下半高", "上下全高", "VR180", "VR360", "360上下3D"};
+        LinearLayout p3dRow1 = row(), p3dRow2 = row();
+        for (int i = 0; i < p3dNames.length; i++) {
+            final int mode = i;
+            Button pb = btn(p3dNames[i], v -> {
+                runSvc(s -> { s.phoneStereoMode = mode; });
+                updatePhone3dButtons(mode);
+                toast("投屏已切换: " + p3dNames[mode]);
+            });
+            phone3dButtons[i] = pb;
+            (i < 4 ? p3dRow1 : p3dRow2).addView(pb, weightLp());
+        }
+        updatePhone3dButtons(VrEngineNative.STEREO_2D);
+        card3d.addView(p3dRow1);
+        card3d.addView(p3dRow2);
+
+        LinearLayout p3dOpts = row();
+        cbPhoneCrop169 = check("16:9 去黑边对位(推荐)", p.phoneCrop169, c -> runSvc(s -> { s.phoneCrop169 = c; s.saveSettings(); }));
+        cbPhoneSwapEyes = check("投屏左右眼互换", p.phoneSwapEyes, c -> runSvc(s -> { s.phoneSwapEyes = c; s.saveSettings(); }));
+        p3dOpts.addView(cbPhoneCrop169, weightLp());
+        p3dOpts.addView(cbPhoneSwapEyes, weightLp());
+        card3d.addView(p3dOpts);
+        outer.addView(card3d);
+
+        // Card B: Quick App Launcher (Async scan + IMMERSIVE_HMD discovery + live search)
+        LinearLayout top = row();
+        top.addView(primaryBtn("▶ 开启投屏并拉入 App", v -> requestProjection()), weightLp());
+        cbPort = check("9:16 竖屏(抖音)", p.forcePortrait, c -> runSvc(s -> { s.forcePortrait = c; s.saveSettings(); }));
+        top.addView(cbPort, weightLp());
+        outer.addView(top);
+
+        LinearLayout dimRow = row();
+        btnPhoneScreenDim = btn("🌙 投屏极暗省电: 关", v -> {
+            if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(this)) {
+                toast("请先授权「悬浮窗」权限以开启极暗省电");
+                openSystemPermissions();
+                return;
+            }
+            runSvc(VrHostService::togglePhoneScreenDim);
+        });
+        dimRow.addView(btnPhoneScreenDim, weightLp());
+        outer.addView(dimRow);
+
+        appSearchEdit = new EditText(this);
+        appSearchEdit.setHint("搜索手机 App 或 [VR] 沉浸应用（如 Thru3D / Wolvic / 抖音）...");
+        appSearchEdit.setTextColor(TEXT_HI);
+        appSearchEdit.setHintTextColor(TEXT_LO);
+        appSearchEdit.setTextSize(12);
+        appSearchEdit.setSingleLine(true);
+        appSearchEdit.setBackground(pillBg(0xff0d1524, BTN_STROKE, 8));
+        appSearchEdit.setPadding(dp(10), dp(7), dp(10), dp(7));
+        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sLp.setMargins(dp(2), dp(4), dp(2), dp(4));
+        outer.addView(appSearchEdit, sLp);
+        appSearchEdit.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                renderAppWallList(s != null ? s.toString() : "");
+            }
+            @Override public void afterTextChanged(Editable s) {}
+        });
+
+        ScrollView sv = new ScrollView(this);
+        appWallListBox = new LinearLayout(this);
+        appWallListBox.setOrientation(LinearLayout.VERTICAL);
+        TextView loadingTv = new TextView(this);
+        loadingTv.setText("正在后台扫描已安装的普通应用与 OpenXR 沉浸 VR 应用...");
+        loadingTv.setTextColor(TEXT_LO);
+        loadingTv.setTextSize(12);
+        loadingTv.setPadding(dp(8), dp(12), dp(8), dp(12));
+        appWallListBox.addView(loadingTv);
+        sv.addView(appWallListBox);
+        outer.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        loadAppWallAsync();
+        return outer;
+    }
+
+    private void loadAppWallAsync() {
+        new Thread(() -> {
+            PackageManager pm = getPackageManager();
+            String selfPkg = getPackageName();
+            Set<String> runtimePkgs = new HashSet<>();
+            for (String action : new String[]{
+                    "org.khronos.openxr.OpenXRRuntimeService",
+                    "org.khronos.openxr.OpenXRBrokerService"}) {
+                try {
+                    List<ResolveInfo> svcs = pm.queryIntentServices(new Intent(action), 0);
+                    for (ResolveInfo ri : svcs) {
+                        if (ri.serviceInfo != null) runtimePkgs.add(ri.serviceInfo.packageName);
+                    }
+                } catch (Throwable ignored) {}
+            }
+
+            Map<String, AppEntry> byComponent = new LinkedHashMap<>();
+            java.util.Set<String> immersivePkgs = new java.util.HashSet<>();
+            // 1. Discover native immersive VR HMD entries (OpenXR IMMERSIVE_HMD & legacy VR)
+            for (String vrCat : new String[]{CAT_IMMERSIVE_HMD, CAT_OCULUS_VR}) {
+                try {
+                    Intent vrQuery = new Intent(Intent.ACTION_MAIN, null);
+                    vrQuery.addCategory(vrCat);
+                    List<ResolveInfo> vrApps = pm.queryIntentActivities(vrQuery, 0);
+                    for (ResolveInfo ri : vrApps) {
+                        if (ri.activityInfo == null) continue;
+                        String pkg = ri.activityInfo.packageName;
+                        if (selfPkg.equals(pkg)) continue;
+                        ComponentName cn = new ComponentName(pkg, ri.activityInfo.name);
+                        String key = cn.flattenToShortString();
+                        immersivePkgs.add(pkg);
+                        if (!byComponent.containsKey(key)) {
+                            CharSequence cs = ri.loadLabel(pm);
+                            String label = cs != null ? cs.toString().trim() : pkg;
+                            byComponent.put(key, new AppEntry(cn, pkg, label, true, vrCat));
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+
+            // 2. Discover normal launcher apps (skip runtime services & deduplicate packages that already have a VR entry)
+            Intent query = new Intent(Intent.ACTION_MAIN, null);
+            query.addCategory(Intent.CATEGORY_LAUNCHER);
+            List<ResolveInfo> apps = pm.queryIntentActivities(query, 0);
+            for (ResolveInfo ri : apps) {
+                if (ri.activityInfo == null) continue;
+                String pkg = ri.activityInfo.packageName;
+                if (selfPkg.equals(pkg) || runtimePkgs.contains(pkg) || immersivePkgs.contains(pkg)) continue;
+                ComponentName cn = new ComponentName(pkg, ri.activityInfo.name);
+                String key = cn.flattenToShortString();
+                if (!byComponent.containsKey(key)) {
+                    boolean isXr = false;
+                    String pkgLow = pkg.toLowerCase(Locale.ROOT);
+                    if (pkgLow.contains("wolvic") || pkgLow.contains("openxr")) {
+                        isXr = true;
+                    } else {
+                        try {
+                            android.content.pm.PackageInfo pi = pm.getPackageInfo(pkg, PackageManager.GET_CONFIGURATIONS);
+                            if (pi != null && pi.reqFeatures != null) {
+                                for (android.content.pm.FeatureInfo fi : pi.reqFeatures) {
+                                    if (fi != null && "android.hardware.vr.headtracking".equals(fi.name)) {
+                                        isXr = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                    if (isXr) immersivePkgs.add(pkg);
+                    CharSequence cs = ri.loadLabel(pm);
+                    String label = cs != null ? cs.toString().trim() : pkg;
+                    byComponent.put(key, new AppEntry(cn, pkg, label, isXr, null));
+                }
+            }
+
+            List<AppEntry> sorted = new ArrayList<>(byComponent.values());
+            String[] priority = {"com.google.android.youtube", "tv.danmaku.bilibilihd", "tv.danmaku.bili",
+                                 "com.ss.android.ugc.aweme", "com.tencent.mm",
+                                 "com.xingin.xhs", "com.qiyi.video", "com.youku.phone", "com.android.chrome"};
+            Collections.sort(sorted, (a, b) -> {
+                if (a.immersiveVr != b.immersiveVr) return a.immersiveVr ? -1 : 1;
+                int pa = rankOf(a.pkg, priority);
+                int pb = rankOf(b.pkg, priority);
+                if (pa != pb) return Integer.compare(pa, pb);
+                return a.label.compareToIgnoreCase(b.label);
+            });
+
+            runOnUiThread(() -> {
+                allAppEntries.clear();
+                allAppEntries.addAll(sorted);
+                String q = appSearchEdit != null ? appSearchEdit.getText().toString() : "";
+                renderAppWallList(q);
+            });
+        }, "AppWallScan").start();
+    }
+
+    private void renderAppWallList(String filterRaw) {
+        if (appWallListBox == null) return;
+        appWallListBox.removeAllViews();
+        String q = filterRaw != null ? filterRaw.trim().toLowerCase(Locale.ROOT) : "";
+        LinearLayout currentRow = null;
+        int shown = 0;
+        for (AppEntry entry : allAppEntries) {
+            if (!q.isEmpty()) {
+                boolean match = entry.label.toLowerCase(Locale.ROOT).contains(q)
+                    || entry.pkg.toLowerCase(Locale.ROOT).contains(q)
+                    || (entry.immersiveVr && ("vr".equals(q) || "openxr".equals(q)));
+                if (!match) continue;
+            }
+            if (shown % 2 == 0) {
+                currentRow = row();
+                appWallListBox.addView(currentRow);
+            }
+            String caption = entry.immersiveVr ? ("🥽 [VR] " + entry.label) : entry.label;
+            Button b = btn(caption, v -> launchAppEntry(entry));
+            if (entry.immersiveVr) {
+                b.setTextColor(0xff7af5d8);
+                b.setBackground(pillBg(OK_BG, OK_STROKE, 10));
+            }
+            currentRow.addView(b, weightLp());
+            shown++;
+        }
+        if (shown == 0) {
+            TextView empty = new TextView(this);
+            empty.setText(allAppEntries.isEmpty() ? "未找到可启动应用" : "无匹配结果，请换个关键词");
+            empty.setTextColor(TEXT_LO);
+            empty.setTextSize(12);
+            empty.setPadding(dp(8), dp(12), dp(8), dp(12));
+            appWallListBox.addView(empty);
+        }
+    }
+
+    private void launchAppEntry(AppEntry entry) {
+        if (entry.immersiveVr) {
+            if (previewActive) {
+                togglePreview();
+            }
+            // Safely release CV10 Presentation, USB HID, CF20 BLE, PULSAR UDP & audio BEFORE starting OpenXR/VR app!
+            VrHostService svc = VrHostService.getInstance();
+            if (svc != null) svc.suspendForImmersiveApp(entry.label);
+            toast("正在释放眼镜与遥控器，即将启动: " + entry.label);
+            // Allow 250ms for WindowManager, USB HID, and BLE GATT teardown to settle
+            uiHandler.postDelayed(() -> {
+                try {
+                    Intent launch = new Intent(Intent.ACTION_MAIN);
+                    if (entry.vrCategory != null) launch.addCategory(entry.vrCategory);
+                    launch.setComponent(entry.component);
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(launch);
+                    toast("已让出眼镜与遥控器并启动: " + entry.label);
+                } catch (Throwable t1) {
+                    try {
+                        Intent fallback = new Intent(Intent.ACTION_MAIN);
+                        fallback.setComponent(entry.component);
+                        fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(fallback);
+                        toast("已让出眼镜与遥控器并启动: " + entry.label);
+                    } catch (Throwable t2) {
+                        if (svc != null) svc.resumeFromImmersiveApp();
+                        DebugLogger.log("HANDOFF", "Immersive launch failed (" + entry.component + "): " + t2);
+                        toast("启动沉浸应用失败，已恢复 VR Home: " + t2.getMessage());
+                    }
+                }
+            }, 250L);
+            return;
+        }
+        // Regular 2D phone app: keep Home rendering alive and cast into SpatialWindow[0]
+        boolean isShortVideo = entry.pkg.contains("aweme") || entry.pkg.contains("xhs") || entry.pkg.contains("gifmaker");
+        runSvc(s -> s.forcePortrait = isShortVideo);
+        try {
+            Intent launch = new Intent(Intent.ACTION_MAIN);
+            launch.addCategory(Intent.CATEGORY_LAUNCHER);
+            launch.setComponent(entry.component);
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(launch);
+            toast("已在空间打开 " + entry.label + (isShortVideo ? " (9:16 竖屏)" : ""));
+        } catch (Throwable t) {
+            Intent fallback = getPackageManager().getLaunchIntentForPackage(entry.pkg);
+            if (fallback != null) {
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(fallback);
+                toast("已在空间打开 " + entry.label + (isShortVideo ? " (9:16 竖屏)" : ""));
+            } else {
+                toast("无法启动 " + entry.label);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Tab 2: 3D Local Cinema & LAN PC Desktop
+    // -------------------------------------------------------------------------
+    private View buildCinemaPcTab() {
+        ScrollView sv = new ScrollView(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(0, dp(8), 0, dp(16));
+
+        HomePrefs p = HomePrefs.load(this);
+
+        LinearLayout cardCinema = card("本地 / NAS 3D 影院播放器", "自动识别文件名 3D 格式与断点续播（看 YouTube/B站请切「投屏/3D」页）");
+        cinemaProgressView = new TextView(this);
+        cinemaProgressView.setText("待机 · 可选择本地视频或输入局域网/NAS HTTP 链接");
+        cinemaProgressView.setTextColor(ACCENT);
+        cinemaProgressView.setTextSize(11);
+        cinemaProgressView.setPadding(dp(4), 0, dp(4), dp(6));
+        cardCinema.addView(cinemaProgressView);
+
+        LinearLayout cRow1 = row();
+        cRow1.addView(primaryBtn("📂 选择本地 3D 视频", v -> openPicker(REQ_CINEMA_FILE, "video/*")), weightLp());
+        cRow1.addView(btn("退出影院", v -> runSvc(VrHostService::stopCinema)), weightLp());
+        cardCinema.addView(cRow1);
+
+        LinearLayout cRow2 = row();
+        cRow2.addView(btn("播放 / 暂停", v -> runSvc(s -> s.getCinemaPlayer().togglePlayPause())), weightLp());
+        cRow2.addView(btn("快退 15s", v -> runSvc(s -> s.getCinemaPlayer().seekDeltaMs(-15000))), weightLp());
+        cRow2.addView(btn("快进 15s", v -> runSvc(s -> s.getCinemaPlayer().seekDeltaMs(15000))), weightLp());
+        cardCinema.addView(cRow2);
+
+        LinearLayout cRow3 = row();
+        cRow3.addView(btn("切换音轨", v -> runSvc(s -> toast(s.getCinemaPlayer().cycleAudioTrack()))), weightLp());
+        cRow3.addView(btn("加载 .srt 字幕", v -> openPicker(REQ_SUBTITLE_FILE, "*/*")), weightLp());
+        cRow3.addView(btn("字幕 开/关", v -> runSvc(s -> toast(s.getCinemaPlayer().toggleSubtitles() ? "字幕已开启" : "字幕已关闭"))), weightLp());
+        cardCinema.addView(cRow3);
+
+        String[] modeNames = {"2D", "左右半宽", "左右全宽", "上下半高", "上下全高", "VR180", "VR360", "360上下3D"};
+        LinearLayout mRow1 = row(), mRow2 = row();
+        for (int i = 0; i < modeNames.length; i++) {
+            final int mode = i;
+            Button mb = btn(modeNames[i], v -> {
+                runSvc(s -> { s.cinemaStereoMode = mode; s.saveSettings(); });
+                updateCinema3dButtons(mode);
+                toast("已切换本地 3D 格式: " + modeNames[mode]);
+            });
+            cinema3dButtons[i] = mb;
+            (i < 4 ? mRow1 : mRow2).addView(mb, weightLp());
+        }
+        updateCinema3dButtons(p.cinemaStereoMode);
+        cardCinema.addView(mRow1);
+        cardCinema.addView(mRow2);
+        cbSwapEyes = check("左右眼互换", p.cinemaSwapEyes, c -> runSvc(s -> { s.cinemaSwapEyes = c; s.saveSettings(); }));
+        cardCinema.addView(cbSwapEyes);
+
+        // LAN / NAS / WebDAV HTTP direct stream input
+        cardCinema.addView(subLabel("局域网 NAS / Alist / WebDAV 视频直链（HTTP/HTTPS）："));
+        cinemaUrlEdit = new EditText(this);
+        cinemaUrlEdit.setHint("例如 http://192.168.1.10:5244/d/Movies/Avatar.HSBS.mp4");
+        cinemaUrlEdit.setText(p.savedCinemaUrl);
+        cinemaUrlEdit.setTextColor(TEXT_HI);
+        cinemaUrlEdit.setHintTextColor(TEXT_LO);
+        cinemaUrlEdit.setTextSize(12);
+        cinemaUrlEdit.setSingleLine(true);
+        cinemaUrlEdit.setBackground(pillBg(0xff0d1524, BTN_STROKE, 8));
+        cinemaUrlEdit.setPadding(dp(10), dp(8), dp(10), dp(8));
+        LinearLayout.LayoutParams urlLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        urlLp.setMargins(dp(2), dp(2), dp(2), dp(6));
+        cardCinema.addView(cinemaUrlEdit, urlLp);
+        cardCinema.addView(btn("▶ 播放局域网 / NAS 视频链接", v -> {
+            String u = cinemaUrlEdit.getText().toString().trim();
+            if (u.isEmpty()) {
+                toast("请先输入 HTTP/HTTPS 视频链接");
+                return;
+            }
+            runSvc(s -> s.openCinemaUrl(u));
+            toast("正在连接局域网视频流...");
+        }));
+        box.addView(cardCinema);
+
+        LinearLayout cardPc = card("局域网电脑桌面串流（可选）", "在电脑运行 python3 tools/pc_stream_server.py 后填入 IP 连接");
+        pcIpEdit = new EditText(this);
+        pcIpEdit.setHint("例如 192.168.1.100");
+        pcIpEdit.setText(p.savedPcHost);
+        pcIpEdit.setTextColor(TEXT_HI);
+        pcIpEdit.setHintTextColor(TEXT_LO);
+        pcIpEdit.setBackground(pillBg(0xff0d1524, BTN_STROKE, 8));
+        pcIpEdit.setPadding(dp(10), dp(8), dp(10), dp(8));
+        LinearLayout.LayoutParams ipLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ipLp.setMargins(dp(2), dp(2), dp(2), dp(6));
+        cardPc.addView(pcIpEdit, ipLp);
+
+        LinearLayout pRow = row();
+        pRow.addView(btn("连接电脑桌面", v -> runSvc(s -> s.connectPcDesktop(pcIpEdit.getText().toString(), 19090))), weightLp());
+        pRow.addView(btn("断开电脑", v -> runSvc(VrHostService::disconnectPcDesktop)), weightLp());
+        cardPc.addView(pRow);
+        box.addView(cardPc);
+
+        sv.addView(box);
+        return sv;
+    }
+
+    // -------------------------------------------------------------------------
+    // Tab 3: Blind-Operation VR Touchpad + Douyin Quick Swipes
+    // -------------------------------------------------------------------------
+    private View buildTouchpadTab() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(0, dp(8), 0, dp(8));
+
+        LinearLayout mid = new LinearLayout(this);
+        mid.setOrientation(LinearLayout.HORIZONTAL);
+
+        TouchpadView pad = new TouchpadView(this, new TouchpadView.Listener() {
+            @Override
+            public void onAimDelta(float dYawDeg, float dPitchDeg) {
+                ptrYaw = Math.max(-55f, Math.min(55f, ptrYaw + dYawDeg));
+                ptrPitch = Math.max(-45f, Math.min(45f, ptrPitch + dPitchDeg));
+                VrEngineNative.setPointerAngles(ptrYaw, ptrPitch);
+                runSvc(VrHostService::moveHoveredPcCursor);
+            }
+            @Override
+            public void onTap() {
+                runSvc(VrHostService::clickHovered);
+            }
+        });
+        mid.addView(pad, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 3f));
+
+        // Quick vertical feed swipe controls (tailored for Douyin / short videos!)
+        LinearLayout side = new LinearLayout(this);
+        side.setOrientation(LinearLayout.VERTICAL);
+        side.setPadding(dp(8), 0, 0, 0);
+        side.addView(btn("↑\n上一条", v -> swipeFeed(false)), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        side.addView(btn("↓\n下一条\n(刷抖音)", v -> swipeFeed(true)), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.3f));
+        side.addView(btn("射线回正", v -> { ptrYaw = 0; ptrPitch = 0; VrEngineNative.setPointerAngles(0, 0); }), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 0.8f));
+        mid.addView(side, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+
+        box.addView(mid, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        LinearLayout nav = row();
+        nav.addView(btn("返回", v -> { VrAccessibilityService a = VrAccessibilityService.getInstance(); if (a != null) a.actionBack(); }), weightLp());
+        nav.addView(btn("VR 菜单", v -> runSvc(VrHostService::toggleHud)), weightLp());
+        nav.addView(btn("手机桌面", v -> { VrAccessibilityService a = VrAccessibilityService.getInstance(); if (a != null) a.actionHome(); }), weightLp());
+        nav.addView(btn("视角回中", v -> VrEngineNative.recenter()), weightLp());
+        box.addView(nav);
+        return box;
+    }
+
+    // -------------------------------------------------------------------------
+    // Tab 4: Off-by-default Debug Menu & Diagnostics Logger
+    // -------------------------------------------------------------------------
+    private View buildDebugTab() {
+        DebugLogger.init(this);
+        ScrollView sv = new ScrollView(this);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(0, dp(8), 0, dp(16));
+
+        box.addView(sectionLabel("调试日志与排障工具（默认关闭，零开销）"));
+        debugEnableCheck = check("开启实时调试日志记录（写盘 + 3秒心跳）", DebugLogger.isEnabled(), on -> {
+            VrHostService s = VrHostService.getInstance();
+            DebugLogger.setEnabled(this, on, s != null ? s.getStatusSummary() : "");
+            toast(on ? "已开启调试日志记录" : "已关闭调试日志记录");
+            refreshDebugUi();
+        });
+        box.addView(debugEnableCheck);
+
+        TextView pathInfo = new TextView(this);
+        pathInfo.setText("ADB 读取路径（免 Root）：\nadb pull " + DebugLogger.getLogDirPath() + " .");
+        pathInfo.setTextColor(ACCENT);
+        pathInfo.setTextSize(11);
+        pathInfo.setTypeface(Typeface.MONOSPACE);
+        pathInfo.setTextIsSelectable(true);
+        pathInfo.setBackgroundColor(CARD_BG);
+        pathInfo.setPadding(dp(10), dp(8), dp(10), dp(8));
+        box.addView(pathInfo);
+
+        LinearLayout dRow1 = row();
+        dRow1.addView(btn("⚑ 标记异常时刻", v -> {
+            VrHostService s = VrHostService.getInstance();
+            DebugLogger.markAnomaly(this, "手机端手动标记异常", s != null ? s.getStatusSummary() : "");
+            debugEnableCheck.setChecked(DebugLogger.isEnabled());
+            toast("已写入异常标记点");
+            refreshDebugUi();
+        }), weightLp());
+        dRow1.addView(btn("📋 抓取完整诊断快照", v -> {
+            toast("正在抓取 USB / 显示模式 / logcat...");
+            new Thread(() -> {
+                VrHostService s = VrHostService.getInstance();
+                String path = DebugLogger.captureFullSnapshot(this, s != null ? s.getStatusSummary() : "");
+                runOnUiThread(() -> {
+                    toast("诊断快照已保存: " + new java.io.File(path).getName());
+                    refreshDebugUi();
+                });
+            }, "ManualSnapshot").start();
+        }), weightLp());
+        box.addView(dRow1);
+
+        LinearLayout dRow2 = row();
+        dRow2.addView(btn("刷新日志预览", v -> refreshDebugUi()), weightLp());
+        dRow2.addView(btn("清空全部日志", v -> {
+            DebugLogger.clearLogs(this);
+            toast("已清空调试日志");
+            box.postDelayed(this::refreshDebugUi, 200);
+        }), weightLp());
+        box.addView(dRow2);
+
+        box.addView(sectionLabel("原厂 6DoF 手柄模型（已接入联调校准 · 阶段 1 仅显示手柄）"));
+        VrHostService curSvc = VrHostService.getInstance();
+        cbCtrlModelPreview = check("开启静态预览台（在眼前对比左/右手柄及高亮扳机/侧键）",
+            curSvc != null && curSvc.ctrlModelPreview, on -> {
+                runSvc(s -> s.setControllerModelPreview(on, false));
+                toast(on ? "已在空间前方显示原厂左/右手柄预览台" : "已关闭原厂手柄预览台");
+                refreshDebugUi();
+            });
+        box.addView(cbCtrlModelPreview);
+
+        modelStatusView = new TextView(this);
+        modelStatusView.setTextColor(ACCENT);
+        modelStatusView.setTextSize(11);
+        modelStatusView.setTypeface(Typeface.MONOSPACE);
+        modelStatusView.setTextIsSelectable(true);
+        modelStatusView.setBackgroundColor(CARD_BG);
+        modelStatusView.setPadding(dp(10), dp(8), dp(10), dp(8));
+        box.addView(modelStatusView);
+
+        box.addView(sectionLabel("已保存的日志文件"));
+        debugFilesView = new TextView(this);
+        debugFilesView.setTextColor(TEXT_LO);
+        debugFilesView.setTextSize(11);
+        debugFilesView.setTypeface(Typeface.MONOSPACE);
+        debugFilesView.setTextIsSelectable(true);
+        debugFilesView.setBackgroundColor(CARD_BG);
+        debugFilesView.setPadding(dp(10), dp(8), dp(10), dp(8));
+        box.addView(debugFilesView);
+
+        box.addView(sectionLabel("最近日志内容（长按可复制）"));
+        debugLogView = new TextView(this);
+        debugLogView.setTextColor(TEXT_HI);
+        debugLogView.setTextSize(11);
+        debugLogView.setTypeface(Typeface.MONOSPACE);
+        debugLogView.setTextIsSelectable(true);
+        debugLogView.setBackgroundColor(CARD_BG);
+        debugLogView.setPadding(dp(10), dp(8), dp(10), dp(8));
+        box.addView(debugLogView);
+
+        refreshDebugUi();
+        sv.addView(box);
+        return sv;
+    }
+
+    private void refreshDebugUi() {
+        if (debugEnableCheck != null) debugEnableCheck.setChecked(DebugLogger.isEnabled());
+        VrHostService s = VrHostService.getInstance();
+        if (cbCtrlModelPreview != null && s != null) cbCtrlModelPreview.setChecked(s.ctrlModelPreview);
+        if (modelStatusView != null) {
+            modelStatusView.setText(s != null ? s.getControllerModelStatus() : "服务未启动");
+        }
+        if (debugFilesView != null) {
+            debugFilesView.setText("当前会话: " + DebugLogger.getCurrentFileName() + "\n"
+                + DebugLogger.listLogFilesSummary());
+        }
+        if (debugLogView != null) {
+            debugLogView.setText(DebugLogger.readTail(80));
+        }
+    }
+
+    private void swipeFeed(boolean next) {
+        VrAccessibilityService acc = VrAccessibilityService.getInstance();
+        if (acc == null) {
+            toast("请先在系统设置中开启“PULSAR Home 无障碍手势”");
+            return;
+        }
+        acc.swipeFeedNext(next);
+    }
+
+    // -------------------------------------------------------------------------
+    // Preview / Permissions / Activity Results
+    // -------------------------------------------------------------------------
+    private void togglePreview() {
+        previewActive = !previewActive;
+        if (!previewActive) {
+            runSvc(VrHostService::detachRenderSurface);
+            previewBox.removeAllViews();
+            previewBox.setVisibility(View.GONE);
+            runSvc(VrHostService::tryAttachExternalDisplay);
+            return;
+        }
+        previewBox.removeAllViews();
+        previewSurface = new SurfaceView(this);
+        previewSurface.getHolder().addCallback(new SurfaceHolder.Callback() {
+            @Override public void surfaceCreated(SurfaceHolder h) {}
+            @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int ht) {
+                runSvc(s -> s.attachRenderSurface(h.getSurface(), w, ht));
+            }
+            @Override public void surfaceDestroyed(SurfaceHolder h) {
+                runSvc(VrHostService::detachRenderSurface);
+            }
+        });
+        previewBox.addView(previewSurface);
+        previewBox.setVisibility(View.VISIBLE);
+    }
+
+    private void requestProjection() {
+        MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+        if (mpm != null) startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJ);
+    }
+
+    private void requestUsbAndCamera() {
+        UsbManager um = (UsbManager) getSystemService(USB_SERVICE);
+        if (um == null) return;
+        int count = 0;
+        for (UsbDevice d : um.getDeviceList().values()) {
+            // Only request CV10 HID (12d1:107e); leave 12d1:3a09 exclusively for PULSAR 6DoF!
+            if (d.getVendorId() == Cv10UsbDriver.VID_HUAWEI && d.getProductId() == Cv10UsbDriver.PID_CV10) {
+                if (um.hasPermission(d)) {
+                    runSvc(VrHostService::refreshUsbTracking);
+                    toast("CV10 USB 已有权限，已启动 3DoF 追踪");
+                    return;
+                }
+                Intent piIntent = new Intent(ACTION_USB_PERM);
+                piIntent.setPackage(getPackageName());
+                PendingIntent pi = PendingIntent.getBroadcast(this, count++, piIntent,
+                    Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
+                um.requestPermission(d, pi);
+            }
+        }
+        toast(count > 0 ? "已发起 CV10 眼镜 USB 授权" : "未检测到 CV10 HID 设备 (12d1:107e)");
+    }
+
+    private void openSystemPermissions() {
+        if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(this)) {
+            startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+            toast("请授予“显示在其他应用上层”以支持 CV10 外屏托管");
+        } else {
+            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            toast("请在列表中开启 PULSAR Home 无障碍手势服务");
+        }
+    }
+
+    private void openPicker(int reqCode, String mime) {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType(mime);
+        startActivityForResult(i, reqCode);
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (res != RESULT_OK || data == null) return;
+        if (req == REQ_MEDIA_PROJ) {
+            runSvc(s -> s.startPhoneProjection(res, data));
+        } else if (req == REQ_CINEMA_FILE) {
+            Uri uri = data.getData();
+            runSvc(s -> {
+                s.openCinemaVideo(uri);
+                updateCinema3dButtons(s.cinemaStereoMode);
+            });
+        } else if (req == REQ_SUBTITLE_FILE) {
+            Uri uri = data.getData();
+            runSvc(s -> toast(s.loadCinemaSubtitle(uri)));
+        } else if (req == REQ_APK_82) {
+            Uri uri = data.getData();
+            new Thread(() -> {
+                try {
+                    String msg = Runtime82Importer.importFromUri(this, uri);
+                    runOnUiThread(() -> toast("导入成功: " + msg));
+                } catch (Exception e) {
+                    runOnUiThread(() -> toast("导入失败: " + e.getMessage()));
+                }
+            }).start();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // UI Helpers
+    // -------------------------------------------------------------------------
+    private interface SvcOp { void run(VrHostService s); }
+    private interface IntConsumer { void accept(int v); }
+    private interface BoolConsumer { void accept(boolean v); }
+    private interface ValueFormatter { String format(int v); }
+
+    private static final class SliderBinding {
+        final View view;
+        final TextView tv;
+        final SeekBar sb;
+        final String label;
+        final int min;
+        final ValueFormatter fmt;
+
+        SliderBinding(View view, TextView tv, SeekBar sb, String label, int min, ValueFormatter fmt) {
+            this.view = view;
+            this.tv = tv;
+            this.sb = sb;
+            this.label = label;
+            this.min = min;
+            this.fmt = fmt;
+        }
+
+        void setValue(int val) {
+            int p = Math.max(0, Math.min(sb.getMax(), val - min));
+            sb.setProgress(p);
+            tv.setText(label + ": " + fmt.format(min + p));
+        }
+    }
+
+    private void confirmResetDefaults() {
+        new AlertDialog.Builder(this)
+            .setTitle("恢复默认空间与光学参数")
+            .setMessage("将瞳距(64mm)、合像微调(0%)、屏幕大小(2.4m)、距离(2.4m)、曲率(35%)、仰角(0°)及防抖/畸变开关恢复为出厂推荐值？\n（不影响当前视角回中）")
+            .setPositiveButton("恢复默认", (d, w) -> {
+                VrHostService s = VrHostService.getInstance();
+                HomePrefs p = (s != null)
+                    ? s.resetSpatialAndOptics()
+                    : HomePrefs.resetSpatialAndOptics(this, null);
+                syncControlsFromPrefs(p);
+                toast("已恢复默认空间与光学参数");
+            })
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    private void updateControlModeButtons(int activeMode) {
+        currentControlModeUi = activeMode;
+        String[] hints = {
+            "注视操作：无外设、仅装 Home 即可使用（盯 1 秒点击，适合观影；仅空间悬停生效）",
+            "CF20 遥控器：华为官方 BLE 3DoF 遥控器单手完成观影、菜单、音量、快进退与拖拽",
+            "手势操作：预留入口，待 PULSAR 裸手追踪算法完善后上线（当前不输出光标）",
+            "6DoF 双手柄：完整 VR 游戏 + 观影交互，需要 PULSAR 6DoF 套件联动"
+        };
+        for (int i = 0; i < ctrlModeButtons.length; i++) {
+            Button b = ctrlModeButtons[i];
+            if (b == null) continue;
+            boolean sel = (i == activeMode);
+            b.setTextColor(sel ? BG_DARK : TEXT_HI);
+            b.setBackground(pillBg(sel ? ACCENT : BTN_BG, sel ? ACCENT : BTN_STROKE, 10));
+        }
+        if (ctrlModeHintView != null && activeMode >= 0 && activeMode < hints.length) {
+            ctrlModeHintView.setText(hints[activeMode]);
+        }
+        if (ctrlPanelGaze != null) {
+            ctrlPanelGaze.setVisibility(activeMode == VrEngineNative.CTRL_GAZE ? View.VISIBLE : View.GONE);
+        }
+        if (ctrlPanelCf20 != null) {
+            ctrlPanelCf20.setVisibility(activeMode == VrEngineNative.CTRL_CF20 ? View.VISIBLE : View.GONE);
+        }
+        if (ctrlPanelGesture != null) {
+            ctrlPanelGesture.setVisibility(activeMode == VrEngineNative.CTRL_GESTURE ? View.VISIBLE : View.GONE);
+        }
+        if (ctrlPanel6Dof != null) {
+            ctrlPanel6Dof.setVisibility(activeMode == VrEngineNative.CTRL_6DOF_DUAL ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    private void showControlModeGuideDialog(int mode) {
+        String title;
+        String msg;
+        if (mode == VrEngineNative.CTRL_CF20) {
+            title = "CF20 遥控器 · 操作说明";
+            msg = "• 扳机键 / 确认键：点击画面或菜单；手机投屏画面内按住拖动可滑动手机\n\n"
+                + "• 屏幕外四角：靠近显现 → 按住拖动缩放大小；按住四角时点上/下推远拉近（最远 10m）\n\n"
+                + "• 屏幕外底部白条：靠近显现 → 按住白条拖动调整屏幕空间位置\n\n"
+                + "• 左右方向键按下：横屏投屏 / 3D 影院快退、快进 5 秒（按住可连续进退）\n\n"
+                + "• 返回键：短按返回 / 关菜单；手机投屏时长按返回手机桌面\n\n"
+                + "• Home 键：短按开关菜单，长按一键回正视角与 CF20 射线\n\n"
+                + "• 音量键：直接调节媒体音量\n\n"
+                + "提示：投屏点击、滑动、快进退与返回手机桌面需要开启系统「无障碍手势」服务。";
+        } else if (mode == VrEngineNative.CTRL_GAZE) {
+            title = "注视操作 · 操作说明";
+            msg = "• 视线瞄准 + 凝视：无外设单机观影模式，将准星停留在按钮上约 1 秒自动点击\n\n"
+                + "• 仅空间悬停生效：切到「云台柔跟」或「绝对锁屏」时自动隐藏注视准星防干扰\n\n"
+                + "• 画面可点开关：关闭时仅菜单响应凝视，观影无误触；开启时 2.5 秒自动隐藏\n\n"
+                + "• 视角回中：画面偏移时可凝视菜单「头部视角居中」或点平板「◎ 视角回中」";
+        } else if (mode == VrEngineNative.CTRL_GESTURE) {
+            title = "手势操作（规划中） · 说明";
+            msg = "• 当前状态：裸手追踪待 PULSAR 算法完善后上线，本模式暂不输出指针与点击\n\n"
+                + "• 规划交互：面向无外设观影场景，未来支持捏合点击、拖拽缩放与凌空滑动\n\n"
+                + "• 建议切换：当前观影请切换「CF20 遥控器」或「注视操作」，VR 游戏请切「6DoF 双手柄」";
+        } else {
+            title = "6DoF 双手柄 · 操作说明";
+            msg = "• 前置联动：先点击「打开 PULSAR」启动 6DoF 服务，再切回 Home 自动接入头显与双手柄\n\n"
+                + "• 扳机 / 主键：点击菜单与画面；指向屏幕外底部白条拖动位移，指向屏幕外四角拖动缩放\n\n"
+                + "• 摇杆推拉：按住屏幕外四角时推摇杆前后调节距离（1.2m–10m）；普通状态推摇杆可切集/快进\n\n"
+                + "• 自动兜底 3DoF：关闭「严格依赖 PULSAR」时，未连套件自动回落 CV10 3DoF 观影";
+        }
+        new AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(msg)
+            .setPositiveButton("知道了", null)
+            .show();
+    }
+
+    private void startCf20ScanFlow() {
+        if (!Cf20BleDriver.hasBlePermissions(this)) {
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                requestPermissions(new String[]{
+                    android.Manifest.permission.BLUETOOTH_SCAN,
+                    android.Manifest.permission.BLUETOOTH_CONNECT
+                }, REQ_BLE_PERMS);
+            } else {
+                requestPermissions(new String[]{
+                    android.Manifest.permission.ACCESS_FINE_LOCATION
+                }, REQ_BLE_PERMS);
+            }
+            return;
+        }
+        showCf20ScanDialog();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_BLE_PERMS) {
+            if (Cf20BleDriver.hasBlePermissions(this)) {
+                showCf20ScanDialog();
+            } else {
+                toast("需要蓝牙权限才能扫描和连接 CF20 遥控器");
+            }
+        }
+    }
+
+    private void showCf20ScanDialog() {
+        VrHostService svc = VrHostService.getInstance();
+        final Cf20BleDriver driver = (svc != null && svc.getCf20Driver() != null)
+            ? svc.getCf20Driver()
+            : new Cf20BleDriver(this, null);
+        final List<Cf20BleDriver.ScannedDevice> current = new ArrayList<>();
+        final android.widget.ArrayAdapter<String> adapter = new android.widget.ArrayAdapter<>(
+            this, android.R.layout.simple_list_item_1, new ArrayList<>());
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+            .setTitle("扫描配对华为 CF20 遥控器")
+            .setAdapter(adapter, (d, which) -> {
+                driver.stopScan();
+                if (which >= 0 && which < current.size()) {
+                    String addr = current.get(which).address;
+                    runSvc(s -> s.setCf20AddressAndConnect(addr));
+                    updateControlModeButtons(VrEngineNative.CTRL_CF20);
+                    toast("正在连接 CF20: " + addr);
+                }
+            })
+            .setNeutralButton("手动输入MAC", (d, w) -> {
+                driver.stopScan();
+                showCf20ManualMacDialog();
+            })
+            .setNegativeButton("关闭", (d, w) -> driver.stopScan())
+            .create();
+        dialog.setOnDismissListener(d -> driver.stopScan());
+        dialog.show();
+
+        driver.startScan(new Cf20BleDriver.ScanResultsCallback() {
+            @Override public void onDevicesUpdated(List<Cf20BleDriver.ScannedDevice> devices) {
+                current.clear();
+                current.addAll(devices);
+                adapter.clear();
+                if (devices.isEmpty()) {
+                    adapter.add("正在扫描附近蓝牙设备…请短按 CF20 唤醒");
+                } else {
+                    for (Cf20BleDriver.ScannedDevice dev : devices) {
+                        String tag = dev.isLikelyCf20() ? "★ " : "";
+                        String name = (dev.name == null || dev.name.isEmpty()) ? "未命名BLE设备" : dev.name;
+                        String extra = dev.bonded ? " [已配对]" : "";
+                        adapter.add(tag + name + extra + "\n" + dev.address + "  RSSI " + dev.rssi);
+                    }
+                }
+                adapter.notifyDataSetChanged();
+            }
+
+            @Override public void onScanError(String message) {
+                toast(message);
+            }
+        });
+    }
+
+    private void showCf20ManualMacDialog() {
+        EditText et = new EditText(this);
+        et.setHint("例如 AA:BB:CC:DD:EE:FF");
+        HomePrefs p = HomePrefs.load(this);
+        if (p.cf20Address != null && !p.cf20Address.isEmpty()) et.setText(p.cf20Address);
+        new AlertDialog.Builder(this)
+            .setTitle("手动输入 CF20 蓝牙 MAC")
+            .setView(et)
+            .setPositiveButton("连接", (d, w) -> {
+                String mac = et.getText().toString().trim().toUpperCase(java.util.Locale.ROOT);
+                if (!mac.matches("([0-9A-F]{2}:){5}[0-9A-F]{2}")) {
+                    toast("MAC 格式无效，应为 AA:BB:CC:DD:EE:FF");
+                    return;
+                }
+                runSvc(s -> s.setCf20AddressAndConnect(mac));
+                updateControlModeButtons(VrEngineNative.CTRL_CF20);
+                toast("正在连接 CF20: " + mac);
+            })
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    private void updateLockModeButtons(int activeMode) {
+        String[] hints = {
+            "空间悬停：银幕钉在空间中，像真 IMAX 墙面，可自由转头看边角",
+            "云台柔跟：大角度转头时慢速平滑跟过来，锁死水平防歪头不晕",
+            "绝对锁屏：画面焊死视野正中（0DoF），零抖动纹丝不动，躺床/坐车最稳"
+        };
+        for (int i = 0; i < lockModeButtons.length; i++) {
+            Button b = lockModeButtons[i];
+            if (b == null) continue;
+            boolean sel = (i == activeMode);
+            b.setTextColor(sel ? BG_DARK : TEXT_HI);
+            b.setBackground(pillBg(sel ? ACCENT : BTN_BG, sel ? ACCENT : BTN_STROKE, 10));
+        }
+        if (lockModeHintView != null && activeMode >= 0 && activeMode < hints.length) {
+            lockModeHintView.setText(hints[activeMode]);
+        }
+    }
+
+    private void updatePhone3dButtons(int activeMode) {
+        for (int i = 0; i < phone3dButtons.length; i++) {
+            Button b = phone3dButtons[i];
+            if (b == null) continue;
+            boolean sel = (i == activeMode);
+            b.setTextColor(sel ? BG_DARK : TEXT_HI);
+            b.setBackground(pillBg(sel ? ACCENT : BTN_BG, sel ? ACCENT : BTN_STROKE, 10));
+        }
+    }
+
+    private void updateCinema3dButtons(int activeMode) {
+        for (int i = 0; i < cinema3dButtons.length; i++) {
+            Button b = cinema3dButtons[i];
+            if (b == null) continue;
+            boolean sel = (i == activeMode);
+            b.setTextColor(sel ? BG_DARK : TEXT_HI);
+            b.setBackground(pillBg(sel ? ACCENT : BTN_BG, sel ? ACCENT : BTN_STROKE, 10));
+        }
+    }
+
+    private void updateCinemaProgressBanner(VrHostService svc) {
+        if (cinemaProgressView == null || svc == null) return;
+        CinemaPlayer cp = svc.getCinemaPlayer();
+        int dur = cp.getDurationMs();
+        if (dur > 0) {
+            int pos = cp.getPositionMs();
+            cinemaProgressView.setText(String.format(Locale.ROOT,
+                "进度 %s / %s  ·  %s  ·  字幕:%s  ·  音量:%d%%",
+                CinemaPlayer.formatTimeMs(pos), CinemaPlayer.formatTimeMs(dur),
+                cp.getAudioTrackSummary(),
+                cp.isSubtitlesEnabled() ? (cp.getExternalSubtitleCount() > 0 ? "SRT" : "内嵌") : "关",
+                svc.getMediaVolumePct()));
+            updateCinema3dButtons(svc.cinemaStereoMode);
+        }
+    }
+
+    private int getCv10UsbState() {
+        UsbManager um = (UsbManager) getSystemService(USB_SERVICE);
+        if (um == null) return 0;
+        for (UsbDevice d : um.getDeviceList().values()) {
+            if (d.getVendorId() == 0x12d1 && d.getProductId() == 0x107e) {
+                return um.hasPermission(d) ? 2 : 1;
+            }
+        }
+        return 0;
+    }
+
+    private void updateAuthBadges() {
+        int usbState = getCv10UsbState(); // 0=not plugged, 1=needs perm, 2=granted
+        boolean accOk = VrAccessibilityService.isConnected();
+        boolean ovOk = (Build.VERSION.SDK_INT < 23) || Settings.canDrawOverlays(this);
+
+        if (authUsbBtn != null) {
+            if (usbState == 2) {
+                authUsbBtn.setText("✓ CV10 追踪已授权");
+                authUsbBtn.setTextColor(0xff7af5d8);
+                authUsbBtn.setBackground(pillBg(OK_BG, OK_STROKE, 10));
+            } else if (usbState == 1) {
+                authUsbBtn.setText("! 点此授权 CV10 USB");
+                authUsbBtn.setTextColor(0xffffd479);
+                authUsbBtn.setBackground(pillBg(WARN_BG, WARN_STROKE, 10));
+            } else {
+                authUsbBtn.setText("CV10 USB（未插眼镜）");
+                authUsbBtn.setTextColor(TEXT_LO);
+                authUsbBtn.setBackground(pillBg(BTN_BG, BTN_STROKE, 10));
+            }
+        }
+        if (authAccBtn != null) {
+            if (accOk && ovOk) {
+                authAccBtn.setText("✓ 无障碍/悬浮已就绪");
+                authAccBtn.setTextColor(0xff7af5d8);
+                authAccBtn.setBackground(pillBg(OK_BG, OK_STROKE, 10));
+            } else {
+                authAccBtn.setText("无障碍/悬浮（可选）");
+                authAccBtn.setTextColor(TEXT_HI);
+                authAccBtn.setBackground(pillBg(BTN_BG, BTN_STROKE, 10));
+            }
+        }
+        if (authHeaderBadge != null) {
+            if (usbState == 2) {
+                authHeaderBadge.setText(accOk ? "● 全部授权已就绪，以后直接点①区观影" : "● 眼镜 3DoF 已就绪（无障碍按需可选）");
+                authHeaderBadge.setTextColor(0xff7af5d8);
+                authHeaderBadge.setBackground(pillBg(OK_BG, OK_STROKE, 8));
+            } else if (usbState == 1) {
+                authHeaderBadge.setText("● 检测到 CV10，请点下方黄色按钮授权一次");
+                authHeaderBadge.setTextColor(0xffffd479);
+                authHeaderBadge.setBackground(pillBg(WARN_BG, WARN_STROKE, 8));
+            } else {
+                authHeaderBadge.setText("● 插上 CV10 眼镜后点此区完成一次授权");
+                authHeaderBadge.setTextColor(TEXT_LO);
+                authHeaderBadge.setBackground(pillBg(BTN_BG, BTN_STROKE, 8));
+            }
+        }
+    }
+
+    private void syncControlsFromPrefs(HomePrefs p) {
+        if (p == null) return;
+        syncingUi = true;
+        try {
+            updateLockModeButtons(p.cinemaLockMode);
+            updateControlModeButtons(p.controlMode);
+            updateCinema3dButtons(p.cinemaStereoMode);
+            VrHostService liveSvc = VrHostService.getInstance();
+            if (liveSvc != null) {
+                updatePhone3dButtons(liveSvc.phoneStereoMode);
+                updateCinema3dButtons(liveSvc.cinemaStereoMode);
+            }
+            if (slIpd != null) slIpd.setValue(Math.round(p.ipdMm));
+            if (slShift != null) slShift.setValue(Math.round(p.manualCenterShift * 100f) + 15);
+            if (slSharp != null) slSharp.setValue(Math.round(p.sharpness * 100f));
+            if (slWidth != null) slWidth.setValue(Math.round(p.screenWidth * 10f));
+            if (slDist != null) slDist.setValue(Math.round(p.screenDistance * 10f));
+            if (slCurve != null) slCurve.setValue(Math.round(p.screenCurvature * 100f));
+            if (slPitch != null) slPitch.setValue(Math.round(p.screenPitchDeg) + 15);
+            if (slPredict != null) slPredict.setValue(Math.round(p.predictLeadMs));
+            if (cbRequirePulsar != null) cbRequirePulsar.setChecked(p.requirePulsar);
+            if (cbGazeMode != null) cbGazeMode.setChecked(p.controlMode == VrEngineNative.CTRL_GAZE);
+            if (cbScreenInteract != null) cbScreenInteract.setChecked(p.screenInteract);
+            if (cbDist != null) cbDist.setChecked(p.enableDistortion);
+            if (cbStab != null) cbStab.setChecked(p.stabilization);
+            if (cbRollLock != null) cbRollLock.setChecked(p.rollLock);
+            if (cbDim != null) cbDim.setChecked(p.cinemaDim < 0.5f);
+            if (cbPort != null) cbPort.setChecked(p.forcePortrait);
+            if (cbPhoneCrop169 != null) cbPhoneCrop169.setChecked(p.phoneCrop169);
+            if (cbPhoneSwapEyes != null) cbPhoneSwapEyes.setChecked(p.phoneSwapEyes);
+            if (cbSwapEyes != null) cbSwapEyes.setChecked(p.cinemaSwapEyes);
+            if (pcIpEdit != null && p.savedPcHost != null) pcIpEdit.setText(p.savedPcHost);
+            if (cinemaUrlEdit != null && p.savedCinemaUrl != null) cinemaUrlEdit.setText(p.savedCinemaUrl);
+        } finally {
+            syncingUi = false;
+        }
+    }
+
+    private void runSvc(SvcOp op) {
+        VrHostService s = VrHostService.getInstance();
+        if (s != null) op.run(s);
+    }
+
+    private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+    private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
+
+    private LinearLayout row() {
+        LinearLayout r = new LinearLayout(this);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        return r;
+    }
+
+    private LinearLayout.LayoutParams weightLp() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp.setMargins(dp(3), dp(3), dp(3), dp(3));
+        return lp;
+    }
+
+    private GradientDrawable pillBg(int fill, int stroke, int radiusDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(dp(radiusDp));
+        d.setStroke(dp(1), stroke);
+        return d;
+    }
+
+    private LinearLayout card(String title, String subtitle) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setBackground(pillBg(CARD_BG, CARD_STROKE, 14));
+        c.setPadding(dp(12), dp(10), dp(12), dp(12));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, 0, 0, dp(10));
+        c.setLayoutParams(lp);
+
+        TextView tv = new TextView(this);
+        tv.setText(title);
+        tv.setTextColor(ACCENT);
+        tv.setTextSize(14);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        c.addView(tv);
+
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView sub = new TextView(this);
+            sub.setText(subtitle);
+            sub.setTextColor(TEXT_LO);
+            sub.setTextSize(11);
+            sub.setPadding(0, dp(2), 0, dp(6));
+            c.addView(sub);
+        }
+        return c;
+    }
+
+    private TextView subLabel(String s) {
+        TextView tv = new TextView(this);
+        tv.setText(s);
+        tv.setTextColor(TEXT_LO);
+        tv.setTextSize(12);
+        tv.setPadding(dp(2), dp(8), 0, dp(3));
+        return tv;
+    }
+
+    private TextView sectionLabel(String s) {
+        TextView tv = new TextView(this);
+        tv.setText(s);
+        tv.setTextColor(ACCENT);
+        tv.setTextSize(13);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setPadding(0, dp(10), 0, dp(4));
+        return tv;
+    }
+
+    private Button primaryBtn(String text, View.OnClickListener l) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextColor(BG_DARK);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setBackground(pillBg(ACCENT, ACCENT, 10));
+        b.setTextSize(14);
+        b.setPadding(dp(10), dp(10), dp(10), dp(10));
+        b.setMinimumHeight(dp(44));
+        b.setMinHeight(dp(44));
+        b.setOnClickListener(l);
+        return b;
+    }
+
+    private Button subtleToggleBtn(String closedLabel, View targetBox) {
+        Button b = new Button(this);
+        b.setText(closedLabel);
+        b.setAllCaps(false);
+        b.setTextColor(TEXT_LO);
+        b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        b.setBackground(pillBg(0xff0d1524, CARD_STROKE, 8));
+        b.setTextSize(12);
+        b.setPadding(dp(10), dp(7), dp(10), dp(7));
+        b.setMinimumHeight(dp(36));
+        b.setMinHeight(dp(36));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(6), 0, 0);
+        b.setLayoutParams(lp);
+        final String openLabel = closedLabel.replace("▸", "▾");
+        b.setOnClickListener(v -> {
+            boolean show = (targetBox.getVisibility() != View.VISIBLE);
+            targetBox.setVisibility(show ? View.VISIBLE : View.GONE);
+            b.setText(show ? openLabel : closedLabel);
+            b.setTextColor(show ? ACCENT : TEXT_LO);
+        });
+        return b;
+    }
+
+    private Button btn(String text, View.OnClickListener l) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextColor(TEXT_HI);
+        b.setBackground(pillBg(BTN_BG, BTN_STROKE, 10));
+        b.setTextSize(12);
+        b.setPadding(dp(6), dp(8), dp(6), dp(8));
+        b.setMinimumHeight(dp(40));
+        b.setMinHeight(dp(40));
+        b.setOnClickListener(l);
+        return b;
+    }
+
+    private CheckBox check(String text, boolean init, BoolConsumer cb) {
+        CheckBox c = new CheckBox(this);
+        c.setText(text);
+        c.setTextColor(TEXT_HI);
+        c.setTextSize(12);
+        c.setChecked(init);
+        c.setOnCheckedChangeListener((v, checked) -> {
+            if (!syncingUi) cb.accept(checked);
+        });
+        return c;
+    }
+
+    private SliderBinding slider(String label, int min, int max, int init, ValueFormatter fmt, IntConsumer cb) {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.VERTICAL);
+        int clampedInit = Math.max(min, Math.min(max, init));
+        TextView tv = new TextView(this);
+        tv.setText(label + ": " + fmt.format(clampedInit));
+        tv.setTextColor(TEXT_LO);
+        tv.setTextSize(12);
+        SeekBar sb = new SeekBar(this);
+        sb.setMax(max - min);
+        sb.setProgress(clampedInit - min);
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean u) {
+                int v = min + p;
+                tv.setText(label + ": " + fmt.format(v));
+                if (!syncingUi) cb.accept(v);
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) {}
+            @Override public void onStopTrackingTouch(SeekBar s) {}
+        });
+        l.addView(tv);
+        l.addView(sb);
+        return new SliderBinding(l, tv, sb, label, min, fmt);
+    }
+
+    private static int rankOf(String pkg, String[] list) {
+        for (int i = 0; i < list.length; i++) if (pkg.equals(list[i])) return i;
+        return list.length;
+    }
+}

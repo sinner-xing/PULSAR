@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Huawei VR Glass CV10 (3DoF HID: 12d1:107e) -->
+    <usb-device vendor-id="4817" product-id="4222" />
+    <!-- Note: Par-CG012 6DoF Kit (12d1:3a09) is exclusively owned by PULSAR (dev.pulsar.vr) -->
+</resources>
