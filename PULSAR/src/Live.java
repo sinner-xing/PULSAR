@@ -9,6 +9,12 @@ final class Live {
     final int N;
     final byte[] config;
     HandRun hands;
+    final BareHands bare;
+    // The SDK requests the next image before it queries the pose for the previous one.
+    // Keep that previous slot until observeA has copied both planes.
+    void observeA(int index,long ns,float[] camera)throws IOException{
+        bare.submit(frames[index],ns,camera);
+    }
     private final GyroHead gyro=new GyroHead();
     private void sendRotation(){
         long ns=gyro.time();
@@ -56,6 +62,10 @@ final class Live {
         this(config,trace,n,false);
     }
     Live(byte[] config,Trace trace,int n,boolean streamOnly) throws IOException {
+        this(config,trace,n,streamOnly,null);
+    }
+    Live(byte[] config,Trace trace,int n,boolean streamOnly,BareHands bare) throws IOException {
+        this.bare=bare;
         this.config=config;
         this.streamOnly=streamOnly;
         calibrated=n!=48;
@@ -65,13 +75,14 @@ final class Live {
         packets=new byte[MAX*80];
         data=ByteBuffer.wrap(packets).order(ByteOrder.LITTLE_ENDIAN);
         int size=16+Inputs.META;
-        arena=allocateFrames(SLOTS);
+        int slots=bare==null?SLOTS:SLOTS+1;
+        arena=allocateFrames(slots);
         if(arena==null)throw new IOException("无法分配帧存储");
-        for(int i=0;i<SLOTS;i++){
+        for(int i=0;i<slots;i++){
             arena.limit((i+1)*size);arena.position(i*size);
             frames[i]=arena.slice().order(ByteOrder.LITTLE_ENDIAN);
         }
-        for(int i=SLOTS;i<N;i++)frames[i]=frames[i%SLOTS];
+        for(int i=slots;i<N;i++)frames[i]=frames[i%slots];
         result=new FutureTask<>(()->Main.probe(0,true,config,null,packets,frames,trace==null?null:trace.poses,this));
     }
     synchronized void imu(byte[] raw) throws IOException{

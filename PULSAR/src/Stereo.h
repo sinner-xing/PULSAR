@@ -110,6 +110,10 @@ static void streamStereo(Session *s,Context *ctx,const uintptr_t *table,void *ob
         if (s->query) {
             s->misses++;
             if(row) memset(row+36,0,4);
+            if(s->observe && !s->observe(s->source,(int)f,frame->packet.ns,NULL)){
+                s->waitError=EIO;
+                goto stop;
+            }
             continue;
         }
         memcpy(&s->slamSeconds,out,8);
@@ -129,6 +133,10 @@ static void streamStereo(Session *s,Context *ctx,const uintptr_t *table,void *ob
         if (valid) { s->valid++; last=s->slamSeconds; }
         else s->invalid++;
         if(row)memcpy(row+36,&valid,4);
+        if(s->observe && !s->observe(s->source,(int)f,frame->packet.ns,valid?v:NULL)){
+            s->waitError=EIO;
+            goto stop;
+        }
         // Ordinary and predicted poses must come from the same A query.
         float future[7];
         const float *prediction=NULL;

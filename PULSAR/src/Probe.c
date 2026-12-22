@@ -71,13 +71,28 @@ static int rejectData(void *context, void *data) {
 typedef struct {
     JNIEnv *env;
     jobject live;
-    jmethodID await,pose;
+    jmethodID await,pose,observe;
     jbyteArray packets;
     unsigned char *input;
     StereoFrame *frames;
     size_t capacity,end;
     int loaded;
 } LiveSource;
+static int observeA(void *ptr,int index,uint64_t ns,const float *v){
+    LiveSource *src=ptr;
+    JNIEnv *env=src->env;
+    jfloatArray camera=NULL;
+    if(v){
+        float xyzw[]={v[4],v[5],v[6],v[3],v[0],v[1],v[2]};
+        camera=(*env)->NewFloatArray(env,7);
+        if(!camera)return 0;
+        (*env)->SetFloatArrayRegion(env,camera,0,7,xyzw);
+        if((*env)->ExceptionCheck(env))return 0;
+    }
+    (*env)->CallVoidMethod(env,src->live,src->observe,(jint)index,(jlong)ns,camera);
+    if(camera)(*env)->DeleteLocalRef(env,camera);
+    return !(*env)->ExceptionCheck(env);
+}
 static int publishHead(void *ptr,uint64_t ns,const float *v,uint64_t target,const float *p){
     LiveSource *src=ptr;
     JNIEnv *env=src->env;
@@ -184,7 +199,14 @@ JNIEXPORT jstring JNICALL Java_dev_pulsar_vr_Main_probe(
             if(!method)goto done;
             jmethodID pose=(*env)->GetMethodID(env,type,"headPose","(JFFFFFFFJ[F)V");
             if(!pose)goto done;
-            source=(LiveSource){env,live,method,pose,recording,input,frames,count,0,0};
+            source=(LiveSource){env,live,method,pose,NULL,recording,input,frames,count,0,0};
+            jfieldID bare=(*env)->GetFieldID(env,type,"bare","Ldev/pulsar/vr/BareHands;");
+            if(!bare)goto done;
+            if((*env)->GetObjectField(env,live,bare)){
+                source.observe=(*env)->GetMethodID(env,type,"observeA","(IJ[F)V");
+                if(!source.observe)goto done;
+                session.observe=observeA;
+            }
             jfieldID hands=(*env)->GetFieldID(env,type,"hands","Ldev/pulsar/vr/HandRun;");
             if(!hands)goto done;
             jfieldID bridge=(*env)->GetFieldID(env,type,"streamOnly","Z");

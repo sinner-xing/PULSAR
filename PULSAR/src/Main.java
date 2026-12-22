@@ -51,7 +51,10 @@ public final class Main extends Activity {
         return result;
     }
     private static final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private LinearLayout panel;
+    private LinearLayout panel,screen;
+    private ScrollView scroll;
+    private BareView preview;
+    private boolean bareMode;
     private TextView output, captureStatus;
     private final int mint = 0xff67ead2, white = 0xffecf0ff, muted = 0xffa6b6ce;
 
@@ -131,10 +134,14 @@ public final class Main extends Activity {
         super.onRequestPermissionsResult(code,permissions,grants);
         if (code!=CAMERA_FOR_USB) return;
         if (grants.length==1 && grants[0]==android.content.pm.PackageManager.PERMISSION_GRANTED)
-            selectEndpoint();
+            selectEndpoint(bareMode);
         else report("未获得相机权限，无法访问含视频接口的 USB 套件");
     }
     private void selectEndpoint() {
+        selectEndpoint(false);
+    }
+    private void selectEndpoint(boolean bare) {
+        bareMode=bare;
         captureStatus.setVisibility(View.GONE);
         output.setText("");
         UsbManager manager=getSystemService(UsbManager.class);
@@ -214,7 +221,7 @@ public final class Main extends Activity {
         seconds.setText("点击后倒计时 3 秒");
         boolean repeatHands=video && fusion && handTest && !bridgeMode;
         AlertDialog dialog=new AlertDialog.Builder(this)
-                .setTitle(bridgeMode?"6DoF 联动采集":repeatHands?"双手采集 · 15 秒":"准备采集")
+                .setTitle(bareMode?"裸手双目预览 · 约 15 秒":bridgeMode?"6DoF 联动采集":repeatHands?"双手采集 · 15 秒":"准备采集")
                 .setView(seconds)
                 .setPositiveButton("开始采集",null)
                 .setNegativeButton("取消",(d,w)->d.cancel())
@@ -292,31 +299,43 @@ public final class Main extends Activity {
         if(video){
             final boolean isBridge=bridgeMode;
             bridgeMode=false;
+            final BareView display=bareMode?new BareView(this):null;
+            bareMode=false;
+            if(display!=null){
+                preview=display;
+                scroll.setVisibility(View.GONE);
+                screen.addView(display,new LinearLayout.LayoutParams(-1,0,1));
+            }
             if(isBridge)try{BridgeKeepAliveService.start(this);}
             catch(RuntimeException e){captureFailed(e);return;}
             worker.execute(()->{
                 try {
                     String result=measured(t->{
-                        Live live=null;
+                        byte[] cfg=null;
                         if(fusion)try(DataInputStream in=new DataInputStream(frameCount==48?
                                 getAssets().open("sample-mode2.bin"):new FileInputStream(new File(getExternalFilesDir(null),"helmet.bin")))){
-                            byte[] cfg=readConfig(in);
+                            cfg=readConfig(in);
                             if(cfg[0x728]!=2||cfg[0x848]!=1||cfg[0x849]!=1)throw new IOException("标定模式或分发状态错误");
-                            live=new Live(cfg,t,frameCount,isBridge);
-                            PoseBridge.record(t);
-                            activeLive=live;
                         }
-                        boolean useHands=fusion&&handTest&&(frameCount==225||isBridge);
-                        try(HandRun hands=useHands?new HandRun(getExternalFilesDir(null),t,live.config,isBridge):null){
-                            if(live!=null)live.hands=hands;
-                            activeHands=hands;
-                            String summary=KitStream.run(manager,session,t,live,!fusion && optical,hands,fusion&&isBridge);
-                            return hands==null?summary:summary+hands.finish();
-                        }
-                        finally{
-                            activeHands=null;activeLive=null;
-                            if(live!=null){PoseBridge.reset();live.release();}
-                            if(isBridge)BridgeKeepAliveService.stop(Main.this);
+                        try(BareHands bare=display==null?null:new BareHands(getExternalFilesDir(null),cfg,display)){
+                            Live live=fusion?new Live(cfg,t,frameCount,isBridge,bare):null;
+                            if(live!=null){
+                                PoseBridge.record(t);
+                                activeLive=live;
+                            }
+                            boolean useHands=fusion&&handTest&&(frameCount==225||isBridge);
+                            try(HandRun hands=useHands?new HandRun(getExternalFilesDir(null),t,live.config,isBridge):null){
+                                if(live!=null)live.hands=hands;
+                                activeHands=hands;
+                                String summary=KitStream.run(manager,session,t,live,!fusion && optical,hands,fusion&&isBridge);
+                                if(bare!=null)return summary+"\n"+bare.finish();
+                                return hands==null?summary:summary+hands.finish();
+                            }
+                            finally{
+                                activeHands=null;activeLive=null;
+                                if(live!=null){PoseBridge.reset();live.release();}
+                                if(isBridge)BridgeKeepAliveService.stop(Main.this);
+                            }
                         }
                     });
                     runOnUiThread(()->{
@@ -358,6 +377,11 @@ public final class Main extends Activity {
         });
     }
     private void finishHandDialog(){
+        if(preview!=null){
+            screen.removeView(preview);
+            preview=null;
+            scroll.setVisibility(View.VISIBLE);
+        }
         if(showHandResult!=null){
             showHandResult.run();
             showHandResult=null;
@@ -472,7 +496,7 @@ public final class Main extends Activity {
     }
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        LinearLayout screen=new LinearLayout(this);
+        screen=new LinearLayout(this);
         screen.setOrientation(LinearLayout.VERTICAL);
         screen.setBackgroundColor(0xff0b1220);
         screen.setOnApplyWindowInsetsListener((view, insets) -> {
@@ -488,7 +512,7 @@ public final class Main extends Activity {
         captureStatus.setPadding(dp(16),dp(16),dp(16),dp(16));
         captureStatus.setVisibility(View.GONE);
         screen.addView(captureStatus);
-        ScrollView scroll = new ScrollView(this);
+        scroll = new ScrollView(this);
         screen.addView(scroll);
         panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
@@ -517,6 +541,13 @@ public final class Main extends Activity {
             }
             else Toast.makeText(this,"当前未运行 6DoF 联动",Toast.LENGTH_SHORT).show();
         });
+        if(new File(getApplicationInfo().nativeLibraryDir,"libbare.so").isFile()){
+            button("裸手双目预览 · 21 点 · 约 15 秒",v->{
+                bridgeMode=false;handTest=false;calibrating=false;
+                video=true;fusion=true;frameCount=225;
+                selectEndpoint(true);
+            });
+        }
         button("本机标定 · 运动验证 15 秒",v->calibrated(225,false));
         button("本机标定 · 连续融合 120 秒",v->calibrated(1800,false));
         button("双手光学与惯性融合 · 15 秒",v->calibrated(225,true));

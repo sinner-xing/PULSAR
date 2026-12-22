@@ -11,6 +11,7 @@ PULSAR 在 Android ARM64 设备上读取套件传感器，计算并发布姿态�
 - 通过 USB 读取 HID 惯性数据和 UVC 双目图像，按设备时间对齐采样。
 - 读取设备标定数据，接入原厂 SLAM 模块，跟踪头显的位置和朝向。
 - 结合双目光学观测与惯性数据，分别跟踪左右手柄。
+- 可单独构建裸手调试版，基于同一组 A 帧和头姿，在双眼灰度图上叠加每手 21 个关节点。仅完成合成图和模拟器验证。
 - 通过本机 PLSR 协议向其他应用发送头显、手柄姿态及按键状态。
 - 支持在设备上倒计时采集、记录追踪过程和离线回放，便于复现动作中的异常。
 
@@ -23,3 +24,9 @@ PULSAR 在 Android ARM64 设备上读取套件传感器，计算并发布姿态�
 ## 构建依赖
 
 构建脚本需要本地提供原厂 SDK Server 3.5.0.82 安装包和标定模板。仓库不分发原厂动态库、模型或设备采集数据。
+
+### 裸手预览调试版
+
+沿用常规构建环境，额外设置 `ORT_AAR` 指向 Maven Central 的 `com.microsoft.onnxruntime:onnxruntime-android:1.23.2` AAR。执行 `bash build.sh bare` 生成 `build/PULSAR-bare.apk`。常规 `bash build.sh` 不引入这两份原生库。两个版本使用同一包名，不能并排安装。
+
+预览读取本应用外部文件目录中的同套 `helmet.bin`、`optical.bin` 和两份 Mercury 模型 `grayscale_detection_160x160.onnx`、`grayscale_keypoint_jan18.onnx`。模型单独提供，启动时校验 SHA-256。通过屏幕确认后处理 225 个 A 帧，显示双眼骨骼、头姿状态和推理耗时。L、R 表示模型通道，真实手别和持续跟踪尚未验证。此入口不触发 Home 播放操作。

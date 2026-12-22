@@ -14,6 +14,7 @@ typedef struct {
     int (*await)(void *,int);
     void *source;
     int (*pose)(void *,uint64_t,const float *,uint64_t,const float *);
+    int (*observe)(void *,int,uint64_t,const float *);
     int start, push, firstError, query, stop;
     int imagePush, waitError, manualEnd;
     size_t predicted, predictErrors, predictInvalid;

@@ -7,10 +7,24 @@ bt="${BUILD_TOOLS:?Android build-tools 35.0.0 directory}"
 jar="${ANDROID_JAR:?Android 35 android.jar path}"
 cc="${ANDROID_NDK:?NDK r27c directory}/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android28-clang"
 mkdir -p build
+case "$*" in
+    "") apk=build/PULSAR.apk ;;
+    bare) apk=build/PULSAR-bare.apk ;;
+    *) echo "Usage: bash build.sh [bare]" >&2; exit 1 ;;
+esac
 tmp=$(mktemp -d "$PWD/build/run.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 lib="$tmp/lib/arm64-v8a"
 mkdir -p "$lib" "$tmp/classes" "$tmp/assets"
+if [[ "$apk" == build/PULSAR-bare.apk ]]; then
+    aar=${ORT_AAR:?Path to onnxruntime-android-1.23.2.aar}
+    test "$(shasum -a 256 "$aar" | cut -d' ' -f1)" = 82048d1f462218adae4ba76477089ab0ba76093d84f733540066db1a8ba6b827 || { echo 'Unexpected ONNX Runtime AAR' >&2; exit 1; }
+    unzip -q "$aar" 'headers/*' -d "$tmp"
+    unzip -p "$aar" jni/arm64-v8a/libonnxruntime.so > "$lib/libonnxruntime.so"
+    "${cc}++" -std=c++17 -Wall -Wextra -Werror -O2 -ffp-contract=off -fPIC -shared -static-libstdc++ \
+        -fvisibility=hidden -Wl,--exclude-libs,ALL,-z,max-page-size=16384,-z,defs \
+        -I"$tmp/headers" src/BareHands.cpp -L"$lib" -lonnxruntime -o "$lib/libbare.so"
+fi
 cp tests/sample-mode2.bin "$tmp/assets/"
 unzip -p "$sourceApk" assets/SDmmm1_fp16_480_640.om > "$tmp/assets/SDmmm1_fp16_480_640.om"
 for name in arvr_slam ctrl3dof VR6Dof hcl hiai hiai_ir hiai_hcl_model_runtime c++_shared; do
@@ -32,4 +46,4 @@ fi
 "$bt/apksigner" sign --ks "$key" --ks-pass pass:android --v4-signing-enabled false --out "$tmp/PULSAR.apk" "$tmp/aligned.apk"
 "$bt/apksigner" verify --verbose "$tmp/PULSAR.apk"
 mv "$tmp/weight.bin" build/weight.bin
-mv "$tmp/PULSAR.apk" build/PULSAR.apk
+mv "$tmp/PULSAR.apk" "$apk"
