@@ -1,5 +1,6 @@
 #pragma once
 #include "math3d.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -8,11 +9,8 @@
 
 namespace ph {
 
-// Huawei-grade 6-axis 3DoF IMU Fusion for CV10 USB HID (12d1:107e):
-// 1. Automatic static gyro bias calibration (inspired by Hmd.dll 0x7970)
-// 2. Ultra-gentle gravity horizon lock (kp=0.06 with strict 1g gating -> zero breathing/heartbeat wobble)
-// 3. Motion-to-photon forward gyro prediction (~12ms with 0.004 rad deadband, Hmd.dll 0x6590/0x6673)
-// 4. Velocity-adaptive One-Euro SLERP micro-jitter damping (rock-solid when still, 0-lag when turning)
+// CV10 USB HID (12d1:107e): six-axis orientation with gravity correction,
+// gyro bias learning and render-time angular velocity prediction.
 class ImuFusion {
 public:
     mutable std::mutex mu;
@@ -24,6 +22,11 @@ public:
     Vec3 prevAcc{0, 9.8f, 0};
     Vec3 accLpf{0, 9.8f, 0};
     Vec3 gyroLpf{0, 0, 0};
+    Vec3 slowGyro{0, 0, 0};
+    float gyroVariationSq = 0.0f;
+    float outsideBandSec = 0.0f;
+    Vec3 outsideAngleSum{};
+    Vec3 microAngle{0, 0, 0};
     Vec3 smoothGyroRad{0, 0, 0};
 
     // Velocity-adaptive display stabilizer state (render thread)
@@ -68,7 +71,11 @@ public:
         hasDisplayQ = false;
         integralErr = {0, 0, 0};
         accLpf = {0, 9.8f, 0};
-        gyroLpf = {0, 0, 0};
+        slowGyro = gyroLpf = {0, 0, 0};
+        gyroVariationSq = 0.0f;
+        microAngle = {};
+        outsideBandSec = 0.0f;
+        outsideAngleSum = {};
         smoothGyroRad = {0, 0, 0};
         lastNs = 0;
         lastHostNs = 0;
@@ -80,6 +87,9 @@ public:
     // Recenter current heading so user faces -Z cleanly while keeping horizon level
     void recenter() {
         std::lock_guard<std::mutex> lk(mu);
+        microAngle = {};
+        outsideBandSec = 0.0f;
+        outsideAngleSum = {};
         float y = q.yaw();
         yawZero = Quat::fromAxisAngle({0, 1, 0}, -y);
         hasDisplayQ = false;
@@ -124,7 +134,7 @@ public:
             lastHostNs = hostNow;
             prevAcc = acc;
             accLpf = acc;
-            gyroLpf = gyro;
+            slowGyro = gyroLpf = gyro;
             staticSec = 0.0f;
             initialized = true;
             // Align initial pitch/roll to gravity
@@ -160,28 +170,32 @@ public:
         lastHostNs = hostNow;
         lastDtMs = dt * 1000.0f;
 
-        // 1. Rate-independent static gyro bias calibration (immune to 900Hz slow-turn poisoning)
+        // 1. Separate low-speed rotation from a sustained gyro offset.
         float al = acc.len();
         prevAcc = acc;
         float lpfA = 1.0f - std::exp(-dt / 0.05f);
         accLpf = accLpf + (acc - accLpf) * lpfA;
         gyroLpf = gyroLpf + (gyro - gyroLpf) * lpfA;
 
-        Vec3 gRawUnbiased = gyro - gyroBias;
-        bool initialPhase = (biasLearnedSec < 1.0f);
-        float maxBiasRate = initialPhase ? 0.026f : 0.018f; // ~1.5 deg/s warm-up, ~1.0 deg/s steady state
-        float jitterTol = initialPhase ? 0.008f : 0.012f;
-        bool isQuiet = (gRawUnbiased.len() < maxBiasRate)
-                    && ((gyro - gyroLpf).len() < jitterTol)
-                    && ((acc - accLpf).len() < 0.25f)
-                    && (std::fabs(al - 9.8f) < 0.7f);
+        // Compare the 50 ms rate to its slower trend. Measure changes over time,
+        // so passing through zero during a nod does not look like a full stop.
+        const float slowAlpha = 1.0f - std::exp(-dt / 0.22f);
+        slowGyro = slowGyro + (gyroLpf - slowGyro) * slowAlpha;
+        gyroVariationSq += ((gyroLpf - slowGyro).len2() - gyroVariationSq) * slowAlpha;
+        const float variation = std::sqrt(gyroVariationSq);
+        const float trend = (slowGyro - gyroBias).len();
+        const bool initialPhase = biasLearnedSec < 1.0f;
+        // After warm-up, allow small reversals with peaks up to ~4 deg/s.
+        // The trend and displacement gates below limit actual bias learning.
+        const bool lowRate = initialPhase
+            ? (gyro - gyroBias).len() < 0.026f && (gyro - gyroLpf).len() < 0.008f
+            : (gyroLpf - gyroBias).len() < 0.070f && (gyro - gyroLpf).len() < 0.070f;
+        const bool isQuiet = lowRate && (acc - accLpf).len() < 0.25f && std::fabs(al - 9.8f) < 0.7f;
         if (isQuiet) {
             staticSamples++;
             staticSec += dt;
-            float minWaitSec = 0.35f;
-            if (staticSec >= minWaitSec) {
-                float tau = initialPhase ? 0.45f : 8.0f;
-                float alpha = 1.0f - std::exp(-dt / tau);
+            if (initialPhase && staticSec >= 0.35f) {
+                float alpha = 1.0f - std::exp(-dt / 0.45f);
                 gyroBias = gyroBias + (gyro - gyroBias) * alpha;
                 biasLearnedSamples++;
                 biasLearnedSec += dt;
@@ -189,12 +203,59 @@ public:
         } else {
             staticSamples = 0;
             staticSec = 0.0f;
+            microAngle = {};
+            outsideBandSec = 0.0f;
+            outsideAngleSum = {};
         }
 
-        // Subtract learned DC bias; suppress sub-floor residual thermal drift when head is genuinely still
         Vec3 gClean = gyro - gyroBias;
-        if (isQuiet && staticSec >= 0.12f && gClean.len() < 0.007f /* ~0.40 deg/s */) {
-            gClean = {0.0f, 0.0f, 0.0f};
+        if (initialPhase && staticSec >= 0.12f && gClean.len() < 0.007f) {
+            // Preserve the cold-start deadband until the first bias estimate.
+            gClean = {};
+        } else if (!initialPhase && staticSec >= 0.35f) {
+            // Fade out bias feedback as sustained rotation dominates the variation.
+            const float turnThreshold = std::max(0.007f, 1.8f * variation);
+            const float turnWeight = std::clamp((trend / turnThreshold - 0.85f) / 0.30f, 0.0f, 1.0f);
+
+            // Use local angular displacement for both rate correction and bias
+            // learning. Relax both gains during reversals instead of clipping
+            // each small sample. The global orientation is never pulled to zero.
+            const float activity = std::clamp((variation / DEG2RAD - 0.013f) / 0.008f, 0.0f, 1.0f);
+            const float motionTau = 7.0f + 8.0f * std::clamp((variation - 0.007f) / 0.011f, 0.0f, 1.0f);
+            const float tau = 0.20f + activity * (motionTau - 0.20f);
+            // Keep deliberate changes of viewing direction when motion settles.
+            if (activity < 1.0f && microAngle.len() > 0.32f * DEG2RAD) {
+                microAngle = {};
+            }
+            // Simultaneous small yaw and pitch should not disable each other.
+            // Reduce feedback from 0.7 to 1 degree on the largest axis.
+            const float displacement = std::max({std::fabs(microAngle.x), std::fabs(microAngle.y),
+                                                 std::fabs(microAngle.z)});
+            // After a small deliberate turn, breathing can keep activity high
+            // indefinitely. Once the turn ends, average 4 s outside the band
+            // to move only the local reference without changing q or yawZero.
+            if (displacement >= DEG2RAD && (outsideBandSec > 0.0f || turnWeight == 0.0f)) {
+                outsideBandSec += dt;
+                outsideAngleSum = outsideAngleSum + microAngle * dt;
+                if (outsideBandSec >= 4.0f) {
+                    microAngle = microAngle - outsideAngleSum * (1.0f / outsideBandSec);
+                    outsideBandSec = 0.0f;
+                    outsideAngleSum = {};
+                }
+            } else {
+                outsideBandSec = 0.0f;
+                outsideAngleSum = {};
+            }
+            const float weight = std::clamp((1.0f - displacement / DEG2RAD) / 0.30f, 0.0f, 1.0f);
+            if (turnWeight < 1.0f && weight > 0.0f) {
+                const Vec3 correction = microAngle * (weight * (1.0f - turnWeight) / tau);
+                const float biasTau = 1.0f + activity * 4.0f;
+                gyroBias = gyroBias + correction * (dt / biasTau);
+                biasLearnedSamples++;
+                biasLearnedSec += dt;
+                gClean = gClean - correction;
+            }
+            microAngle = microAngle + gClean * dt;
         }
         float sA = 1.0f - std::exp(-dt / 0.015f);
         smoothGyroRad = smoothGyroRad + (gClean - smoothGyroRad) * sA;

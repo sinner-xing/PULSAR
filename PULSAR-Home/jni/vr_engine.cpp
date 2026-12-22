@@ -414,6 +414,9 @@ void main() {
     float alpha = tex.a;
     vec3 outCol = col;
     float outA = alpha;
+    if (uIsHud == 0 && uStereoMode >= 5 && uHasFrame != 0) {
+        outA = 1.0;
+    }
 
     // Rounded spatial glass chassis + ultra-thin hairline bezel + external 4-corner & bottom handles (skip on VR180/360)
     if (uIsHud == 0 && uStereoMode < 5) {
@@ -2292,7 +2295,7 @@ public:
                         float hudAlpha, float contentAlpha, float tSec, float dimVal) {
         if (!win.visible) return;
         ensureWindowMesh(slot, win);
-        const bool isSphere = (win.stereoMode >= STEREO_VR180);
+        const bool isSphere = isSphereStereoMode(win.stereoMode);
 
         Mat4 model = isSphere
             ? Mat4::fromQuatTrans(Quat::identity(), headPos)
@@ -2320,7 +2323,13 @@ public:
         glUniform1i(locWin.uTex, 0);
 
         glBindVertexArray(winMeshes[slot].vao);
+        if (isSphere) {
+            glDepthMask(GL_FALSE);
+        }
         glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(winMeshes[slot].indexCount), GL_UNSIGNED_SHORT, nullptr);
+        if (isSphere) {
+            glDepthMask(GL_TRUE);
+        }
     }
 
     void renderFrame(float dtSec) {
@@ -3154,6 +3163,15 @@ public:
             }
         } else {
             bgCacheValid = false;
+            bool hasOpaqueFull360 = false;
+            for (int i = 0; i < kSlotHud; ++i) {
+                if (i != directSlot && snapWindows[i].visible && snapWindows[i].hasFrame
+                    && isFull360StereoMode(snapWindows[i].stereoMode)) {
+                    hasOpaqueFull360 = true;
+                    break;
+                }
+            }
+            const bool skipBackdrop = shouldSkipHomeBackdrop(hasOpaqueFull360);
             glEnable(GL_DEPTH_TEST);
             for (int eye = 0; eye < 2; ++eye) {
             glBindFramebuffer(GL_FRAMEBUFFER, eyeMsaaSamples > 0 ? eyeMsaaFbo[eye] : eyeFbo[eye]);
@@ -3166,39 +3184,49 @@ public:
             Mat4 view = Mat4::viewFromPose(headQ, eyePos);
             Mat4 vp = proj * view;
 
-            // 3a. Sky dome (rotation-only view; writes alpha=0.0)
-            Mat4 vpSky = proj * Mat4::viewFromPose(headQ, {0, 0, 0});
-            glDisable(GL_BLEND);
-            glDepthMask(GL_FALSE);
-            glDepthFunc(GL_LEQUAL);
-            glUseProgram(progDome);
-            glUniformMatrix4fv(locDome.uVP, 1, GL_FALSE, vpSky.m);
-            glUniform1f(locDome.uTime, snapTimeSec);
-            glUniform1f(locDome.uDim, snapCinemaDim);
-            glBindVertexArray(vaoDome);
-            glDrawElements(GL_TRIANGLES, domeIndexCount, GL_UNSIGNED_SHORT, nullptr);
-            glDepthMask(GL_TRUE);
-            glDepthFunc(GL_LESS);
+            if (!skipBackdrop) {
+                // 3a. Sky dome (rotation-only view; writes alpha=0.0, no depth writes)
+                Mat4 vpSky = proj * Mat4::viewFromPose(headQ, {0, 0, 0});
+                glDisable(GL_BLEND);
+                glDepthMask(GL_FALSE);
+                glDepthFunc(GL_LEQUAL);
+                glUseProgram(progDome);
+                glUniformMatrix4fv(locDome.uVP, 1, GL_FALSE, vpSky.m);
+                glUniform1f(locDome.uTime, snapTimeSec);
+                glUniform1f(locDome.uDim, snapCinemaDim);
+                glBindVertexArray(vaoDome);
+                glDrawElements(GL_TRIANGLES, domeIndexCount, GL_UNSIGNED_SHORT, nullptr);
 
-            // 3b. Brushed obsidian observatory terrace + starlight alpine lake (blends RGB onto sky, keeps alpha=0.0)
-            glEnable(GL_BLEND);
-            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ZERO);
-            glUseProgram(progFloor);
-            glUniformMatrix4fv(locFloor.uVP, 1, GL_FALSE, vp.m);
-            glUniform1f(locFloor.uDim, snapCinemaDim);
-            glUniform1f(locFloor.uTime, snapTimeSec);
-            glBindVertexArray(vaoFloor);
-            glDrawArrays(GL_TRIANGLES, 0, 6);
+                // 3b. Brushed obsidian observatory terrace + starlight alpine lake
+                // (blends RGB onto sky, keeps alpha=0.0 and depth write disabled so backdrop
+                //  never occludes VR180/VR360 spheres or low secondary windows)
+                glEnable(GL_BLEND);
+                glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ZERO);
+                glUseProgram(progFloor);
+                glUniformMatrix4fv(locFloor.uVP, 1, GL_FALSE, vp.m);
+                glUniform1f(locFloor.uDim, snapCinemaDim);
+                glUniform1f(locFloor.uTime, snapTimeSec);
+                glBindVertexArray(vaoFloor);
+                glDrawArrays(GL_TRIANGLES, 0, 6);
+                glDepthMask(GL_TRUE);
+                glDepthFunc(GL_LESS);
+            }
 
             // 3c. Non-direct secondary Content SpatialWindows (slots 0..3; skip directSlot sampled in Pass 4!)
+            // Draw sphere windows (VR180/VR360) before flat/curved secondary windows so closer windows always win.
             // Tag secondary window alpha into (0..0.50] so Pass 4 keeps it behind Direct HUD while laser ray stays on top
             if (hasSecondaryWin) {
+                glEnable(GL_BLEND);
                 glBlendColor(0.0f, 0.0f, 0.0f, 0.50f);
                 glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_CONSTANT_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-                for (int i = 0; i < kSlotHud; ++i) {
-                    if (i == directSlot) continue;
-                    drawWindowMesh(i, snapWindows[i], snapTexMats[i], vp, headP, eye,
-                                   snapHudReticleAlpha, snapContentReticleAlpha, snapTimeSec, snapCinemaDim);
+                for (int pass = 0; pass < 2; ++pass) {
+                    const bool drawSpheres = (pass == 0);
+                    for (int i = 0; i < kSlotHud; ++i) {
+                        if (i == directSlot) continue;
+                        if (isSphereStereoMode(snapWindows[i].stereoMode) != drawSpheres) continue;
+                        drawWindowMesh(i, snapWindows[i], snapTexMats[i], vp, headP, eye,
+                                       snapHudReticleAlpha, snapContentReticleAlpha, snapTimeSec, snapCinemaDim);
+                    }
                 }
             }
 

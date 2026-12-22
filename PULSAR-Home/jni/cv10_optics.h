@@ -44,6 +44,11 @@ inline bool shouldUseFastBgEyePass(bool directActive, bool hasSecondaryWin,
     return directActive && !hasSecondaryWin && !drawAnyModel && !drawPrimaryBeam;
 }
 
+// Pure helper deciding when Pass 3 can skip the Home sky dome + floor backdrop entirely.
+inline bool shouldSkipHomeBackdrop(bool hasOpaqueFull360Sphere) {
+    return hasOpaqueFull360Sphere;
+}
+
 // Fullscreen dual-eye CV10 zero-swim Pancake distortion + RGB chromatic dispersion
 // + Dual Direct Single-Pass Compositor Layers (Main Screen + Floating HUD) for native 1058 PPI sharpness!
 static constexpr const char* kWarpVertShader = R"GLSL(#version 300 es

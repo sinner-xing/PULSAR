@@ -457,7 +457,7 @@ public final class VrHudOverlay {
         int psm = Math.max(0, Math.min(STEREO_NAMES.length - 1, status.phoneStereoMode));
         String phoneSub = (psm != VrEngineNative.STEREO_2D)
             ? ("3D · " + STEREO_NAMES[psm])
-            : (status.phonePortrait ? "9:16 竖屏" : "16:9 横屏");
+            : (status.phoneCapturing ? (status.phonePortrait ? "投屏中 · 竖屏" : "投屏中 · 横屏") : "自适应横竖屏");
         String ctrlSub;
         if (status.controlMode == VrEngineNative.CTRL_GAZE) {
             ctrlSub = "注视操作";
@@ -498,20 +498,18 @@ public final class VrHudOverlay {
         if (activeDrawer == DRAWER_PHONE) {
             int lm = Math.max(0, Math.min(2, status.cinemaLockMode));
             addRowButtons(168, new String[][]{
-                {"ph_cap", status.phoneCapturing ? "停止投屏" : "开启投屏", "捕获当前 App"},
+                {"ph_cap", status.phoneCapturing ? "停止投屏" : "开启投屏", "自适应横竖屏"},
                 {"ph_dim", status.phoneScreenDim ? "极暗省电: 开" : "极暗省电: 关", status.phoneScreenDim ? "平板极暗·眼镜原亮" : "压低背光不挡投屏"},
-                {"ph_916", "抖音 9:16", "竖屏刷视频"},
-                {"ph_169", "B站 16:9", "横屏追剧"},
                 {"ph_lock", "稳定: " + LOCK_NAMES[lm], LOCK_SUBS[lm]},
-                {"ph_cursor", status.screenInteract ? "光标: 自动隐" : "光标: 仅菜单", status.screenInteract ? "2.5s淡出" : "纯净观影"}
-            }, new boolean[]{status.phoneCapturing, status.phoneScreenDim, status.phonePortrait, !status.phonePortrait, lm != VrEngineNative.LOCK_SPACE, status.screenInteract},
+                {"ph_back", "◀ 返回", "系统 Back"},
+                {"ph_center", "◎ 视角居中", "重置正前方"}
+            }, new boolean[]{status.phoneCapturing, status.phoneScreenDim, lm != VrEngineNative.LOCK_SPACE, false, false},
             new Runnable[]{
                 actions::onTogglePhoneCapture,
                 actions::onTogglePhoneScreenDim,
-                () -> { actions.onSetPhonePreset(true); showToast("已切换 9:16 竖屏巨幕"); },
-                () -> { actions.onSetPhonePreset(false); showToast("已切换 16:9 横屏巨幕"); },
                 actions::onCycleCinemaLockMode,
-                actions::onToggleScreenInteract
+                actions::onPhoneBack,
+                () -> { actions.onRecenter(); showToast("视角已居中"); }
             });
             // Row 2: Live YouTube / Bilibili 3D split-screen format switching!
             addRowButtons(280, new String[][]{
@@ -532,25 +530,37 @@ public final class VrHudOverlay {
                 () -> { actions.onSetPhoneStereoMode(4); showToast("投屏 3D: 上下全高 (Full-OU)"); },
                 () -> { actions.onSetPhoneStereoMode(5); showToast("投屏 3D: VR180 立体半球"); }
             });
-            // Row 3: VR360 / 360-3D / Swap Eyes / 16:9 Black-Bar Crop / Back / Recenter
-            addRowButtons(392, new String[][]{
-                {"p3d_6", "VR360 全景", "2D 球面"},
-                {"p3d_7", "VR360 3D", "上下 3D 球面"},
-                {"p3d_swap", status.phoneSwapEyes ? "左右眼: 互换" : "左右眼: 正常", "纠正景深反了"},
-                {"p3d_crop", status.phoneCrop169 ? "16:9去黑边:开" : "全屏铺满:开", "对齐 16:10/长屏"},
-                {"ph_back", "◀ 返回", "系统 Back"},
-                {"ph_center", "◎ 视角居中", "重置正前方"}
-            }, new boolean[]{
-                status.phoneStereoMode == 6, status.phoneStereoMode == 7,
-                status.phoneSwapEyes, status.phoneCrop169, false, false
-            }, new Runnable[]{
-                () -> { actions.onSetPhoneStereoMode(6); showToast("投屏 3D: VR360 全景"); },
-                () -> { actions.onSetPhoneStereoMode(7); showToast("投屏 3D: VR360 上下立体全景"); },
-                actions::onTogglePhoneSwapEyes,
-                actions::onTogglePhoneCrop169,
-                actions::onPhoneBack,
-                () -> { actions.onRecenter(); showToast("视角已居中"); }
-            });
+            // Row 3: Context-aware (hide 3D-only options while in 2D mode)
+            if (status.phoneStereoMode == VrEngineNative.STEREO_2D) {
+                addRowButtons(392, new String[][]{
+                    {"p3d_6", "VR360 全景", "2D 球面"},
+                    {"p3d_7", "VR360 3D", "上下 3D 球面"},
+                    {"ph_cursor", status.screenInteract ? "光标: 自动隐" : "光标: 仅菜单", status.screenInteract ? "2.5s淡出" : "纯净观影"}
+                }, new boolean[]{
+                    false, false, status.screenInteract
+                }, new Runnable[]{
+                    () -> { actions.onSetPhoneStereoMode(6); showToast("投屏 3D: VR360 全景"); },
+                    () -> { actions.onSetPhoneStereoMode(7); showToast("投屏 3D: VR360 上下立体全景"); },
+                    actions::onToggleScreenInteract
+                });
+            } else {
+                addRowButtons(392, new String[][]{
+                    {"p3d_6", "VR360 全景", "2D 球面"},
+                    {"p3d_7", "VR360 3D", "上下 3D 球面"},
+                    {"p3d_swap", status.phoneSwapEyes ? "左右眼: 互换" : "左右眼: 正常", "纠正景深反了"},
+                    {"p3d_crop", status.phoneCrop169 ? "16:9去黑边:开" : "全屏铺满:开", "对齐 16:10/长屏"},
+                    {"ph_cursor", status.screenInteract ? "光标: 自动隐" : "光标: 仅菜单", status.screenInteract ? "2.5s淡出" : "纯净观影"}
+                }, new boolean[]{
+                    status.phoneStereoMode == 6, status.phoneStereoMode == 7,
+                    status.phoneSwapEyes, status.phoneCrop169, status.screenInteract
+                }, new Runnable[]{
+                    () -> { actions.onSetPhoneStereoMode(6); showToast("投屏 3D: VR360 全景"); },
+                    () -> { actions.onSetPhoneStereoMode(7); showToast("投屏 3D: VR360 上下立体全景"); },
+                    actions::onTogglePhoneSwapEyes,
+                    actions::onTogglePhoneCrop169,
+                    actions::onToggleScreenInteract
+                });
+            }
         } else if (activeDrawer == DRAWER_CINEMA) {
             // Row 1 (below interactive seek bar): Playback + Swap Eyes + Audio Track + Subtitles + Dim
             addRowButtons(206, 86, new String[][]{

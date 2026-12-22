@@ -98,7 +98,11 @@ public final class MainActivity extends Activity {
     private TextView authHeaderBadge;
     private Button authUsbBtn;
     private Button authAccBtn;
+    private Button btnPhoneCastToggle;
     private Button btnPhoneScreenDim;
+    private LinearLayout phone3dExtraBox;
+    private final Button[] appFilterButtons = new Button[3];
+    private int appWallFilterMode = 0; // 0=全部, 1=VR沉浸, 2=常用影音
     private TextView debugFilesView;
     private TextView debugLogView;
     private TextView modelStatusView;
@@ -115,7 +119,7 @@ public final class MainActivity extends Activity {
     // Live-synced preference controls (stay consistent with SharedPreferences & in-VR HUD edits)
     private boolean syncingUi;
     private SliderBinding slIpd, slShift, slSharp, slWidth, slDist, slCurve, slPitch, slPredict;
-    private CheckBox cbRequirePulsar, cbGazeMode, cbScreenInteract, cbDist, cbStab, cbRollLock, cbDim, cbPort, cbPhoneCrop169, cbPhoneSwapEyes, cbSwapEyes;
+    private CheckBox cbRequirePulsar, cbGazeMode, cbScreenInteract, cbDist, cbStab, cbRollLock, cbDim, cbPhoneCrop169, cbPhoneSwapEyes, cbSwapEyes;
     private final Button[] lockModeButtons = new Button[3];
     private final Button[] ctrlModeButtons = new Button[4];
     private LinearLayout ctrlPanelGaze, ctrlPanelCf20, ctrlPanelGesture, ctrlPanel6Dof;
@@ -140,12 +144,19 @@ public final class MainActivity extends Activity {
                 if (cf20StatusView != null) {
                     cf20StatusView.setText("CF20 状态：" + svc.getCf20SummaryText());
                 }
+                if (btnPhoneCastToggle != null) {
+                    boolean casting = svc.isPhoneCapturing();
+                    btnPhoneCastToggle.setText(casting ? "■ 停止投屏（投屏中）" : "▶ 开启投屏");
+                    btnPhoneCastToggle.setTextColor(casting ? 0xfff5b842 : BG_DARK);
+                    btnPhoneCastToggle.setBackground(pillBg(casting ? WARN_BG : ACCENT, casting ? WARN_STROKE : ACCENT, 10));
+                }
                 if (btnPhoneScreenDim != null) {
                     boolean dimOn = svc.phoneScreenDimActive;
-                    btnPhoneScreenDim.setText(dimOn ? "🌙 极暗省电: 开（点此恢复）" : "🌙 投屏极暗省电: 关");
+                    btnPhoneScreenDim.setText(dimOn ? "🌙 极暗省电: 开（点此恢复）" : "🌙 极暗省电: 关");
                     btnPhoneScreenDim.setTextColor(dimOn ? BG_DARK : TEXT_HI);
                     btnPhoneScreenDim.setBackground(pillBg(dimOn ? ACCENT : BTN_BG, dimOn ? ACCENT : BTN_STROKE, 10));
                 }
+                updatePhone3dButtons(svc.phoneStereoMode);
                 updateCinemaProgressBanner(svc);
             }
             updateAuthBadges();
@@ -626,8 +637,31 @@ public final class MainActivity extends Activity {
 
         HomePrefs p = HomePrefs.load(this);
 
-        // Card A: Live 3D format switcher for YouTube / Bilibili / Browser split-screen casting
-        LinearLayout card3d = card("投屏实时 3D 切换（YouTube / B站分屏用）", "全屏播放分屏视频时点选格式，选片时点回「2D」");
+        // Row 1: Compact cast toggle & ultra-dim power-save control bar
+        LinearLayout top = row();
+        btnPhoneCastToggle = primaryBtn("▶ 开启投屏", v -> {
+            VrHostService s = VrHostService.getInstance();
+            if (s != null && s.isPhoneCapturing()) {
+                s.stopPhoneProjection();
+                toast("已停止投屏");
+            } else {
+                requestProjection();
+            }
+        });
+        btnPhoneScreenDim = btn("🌙 极暗省电: 关", v -> {
+            if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(this)) {
+                toast("请先授权「悬浮窗」权限以开启极暗省电");
+                openSystemPermissions();
+                return;
+            }
+            runSvc(VrHostService::togglePhoneScreenDim);
+        });
+        top.addView(btnPhoneCastToggle, weightLp());
+        top.addView(btnPhoneScreenDim, weightLp());
+        outer.addView(top);
+
+        // Card A: Compact live 3D switcher (3D-only options auto-expand when non-2D is active)
+        LinearLayout card3d = card("投屏实时 3D 切换", "看分屏 3D 视频时切换，平时保持「2D」即可");
         String[] p3dNames = {"2D", "左右半宽", "左右全宽", "上下半高", "上下全高", "VR180", "VR360", "360上下3D"};
         LinearLayout p3dRow1 = row(), p3dRow2 = row();
         for (int i = 0; i < p3dNames.length; i++) {
@@ -640,37 +674,28 @@ public final class MainActivity extends Activity {
             phone3dButtons[i] = pb;
             (i < 4 ? p3dRow1 : p3dRow2).addView(pb, weightLp());
         }
-        updatePhone3dButtons(VrEngineNative.STEREO_2D);
         card3d.addView(p3dRow1);
         card3d.addView(p3dRow2);
 
+        phone3dExtraBox = new LinearLayout(this);
+        phone3dExtraBox.setOrientation(LinearLayout.VERTICAL);
         LinearLayout p3dOpts = row();
         cbPhoneCrop169 = check("16:9 去黑边对位(推荐)", p.phoneCrop169, c -> runSvc(s -> { s.phoneCrop169 = c; s.saveSettings(); }));
         cbPhoneSwapEyes = check("投屏左右眼互换", p.phoneSwapEyes, c -> runSvc(s -> { s.phoneSwapEyes = c; s.saveSettings(); }));
         p3dOpts.addView(cbPhoneCrop169, weightLp());
         p3dOpts.addView(cbPhoneSwapEyes, weightLp());
-        card3d.addView(p3dOpts);
+        phone3dExtraBox.addView(p3dOpts);
+        TextView p3dTip = new TextView(this);
+        p3dTip.setText("提示：退出全屏或切回普通 App 时请点回「2D」");
+        p3dTip.setTextColor(0xfff5b842);
+        p3dTip.setTextSize(11);
+        p3dTip.setPadding(dp(4), dp(2), dp(4), dp(2));
+        phone3dExtraBox.addView(p3dTip);
+        card3d.addView(phone3dExtraBox);
+        updatePhone3dButtons(VrEngineNative.STEREO_2D);
         outer.addView(card3d);
 
-        // Card B: Quick App Launcher (Async scan + IMMERSIVE_HMD discovery + live search)
-        LinearLayout top = row();
-        top.addView(primaryBtn("▶ 开启投屏并拉入 App", v -> requestProjection()), weightLp());
-        cbPort = check("9:16 竖屏(抖音)", p.forcePortrait, c -> runSvc(s -> { s.forcePortrait = c; s.saveSettings(); }));
-        top.addView(cbPort, weightLp());
-        outer.addView(top);
-
-        LinearLayout dimRow = row();
-        btnPhoneScreenDim = btn("🌙 投屏极暗省电: 关", v -> {
-            if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(this)) {
-                toast("请先授权「悬浮窗」权限以开启极暗省电");
-                openSystemPermissions();
-                return;
-            }
-            runSvc(VrHostService::togglePhoneScreenDim);
-        });
-        dimRow.addView(btnPhoneScreenDim, weightLp());
-        outer.addView(dimRow);
-
+        // App Launcher Wall (search + quick filter pills + spacious scrollable list)
         appSearchEdit = new EditText(this);
         appSearchEdit.setHint("搜索手机 App 或 [VR] 沉浸应用（如 Thru3D / Wolvic / 抖音）...");
         appSearchEdit.setTextColor(TEXT_HI);
@@ -690,6 +715,21 @@ public final class MainActivity extends Activity {
             }
             @Override public void afterTextChanged(Editable s) {}
         });
+
+        LinearLayout filterRow = row();
+        String[] filterLabels = {"全部", "🥽 VR 沉浸", "🎬 常用影音"};
+        for (int i = 0; i < 3; i++) {
+            final int fm = i;
+            Button fb = btn(filterLabels[i], v -> {
+                appWallFilterMode = fm;
+                updateAppFilterButtons();
+                renderAppWallList(appSearchEdit != null ? appSearchEdit.getText().toString() : "");
+            });
+            appFilterButtons[i] = fb;
+            filterRow.addView(fb, weightLp());
+        }
+        updateAppFilterButtons();
+        outer.addView(filterRow);
 
         ScrollView sv = new ScrollView(this);
         appWallListBox = new LinearLayout(this);
@@ -802,6 +842,29 @@ public final class MainActivity extends Activity {
         }, "AppWallScan").start();
     }
 
+    private void updateAppFilterButtons() {
+        for (int i = 0; i < appFilterButtons.length; i++) {
+            Button b = appFilterButtons[i];
+            if (b == null) continue;
+            boolean sel = (i == appWallFilterMode);
+            b.setTextColor(sel ? BG_DARK : TEXT_HI);
+            b.setBackground(pillBg(sel ? ACCENT : BTN_BG, sel ? ACCENT : BTN_STROKE, 10));
+        }
+    }
+
+    private static boolean isCommonMediaApp(AppEntry e) {
+        if (e == null || e.pkg == null) return false;
+        String p = e.pkg.toLowerCase(Locale.ROOT);
+        return p.contains("youtube") || p.contains("bili") || p.contains("aweme")
+            || p.contains("xhs") || p.contains("gifmaker") || p.contains("qiyi")
+            || p.contains("youku") || p.contains("qqlive") || p.contains("mgtv")
+            || p.contains("netflix") || p.contains("disney") || p.contains("plex")
+            || p.contains("kodi") || p.contains("vlc") || p.contains("mxtech")
+            || p.contains("nova") || p.contains("chrome") || p.contains("firefox")
+            || p.contains("emqx") || p.contains("edge") || p.contains("tencent.mm")
+            || p.contains("quark") || p.contains("ucmobile");
+    }
+
     private void renderAppWallList(String filterRaw) {
         if (appWallListBox == null) return;
         appWallListBox.removeAllViews();
@@ -809,6 +872,8 @@ public final class MainActivity extends Activity {
         LinearLayout currentRow = null;
         int shown = 0;
         for (AppEntry entry : allAppEntries) {
+            if (appWallFilterMode == 1 && !entry.immersiveVr) continue;
+            if (appWallFilterMode == 2 && !isCommonMediaApp(entry)) continue;
             if (!q.isEmpty()) {
                 boolean match = entry.label.toLowerCase(Locale.ROOT).contains(q)
                     || entry.pkg.toLowerCase(Locale.ROOT).contains(q)
@@ -872,22 +937,20 @@ public final class MainActivity extends Activity {
             }, 250L);
             return;
         }
-        // Regular 2D phone app: keep Home rendering alive and cast into SpatialWindow[0]
-        boolean isShortVideo = entry.pkg.contains("aweme") || entry.pkg.contains("xhs") || entry.pkg.contains("gifmaker");
-        runSvc(s -> s.forcePortrait = isShortVideo);
+        // Regular 2D phone app: keep Home rendering alive and cast into SpatialWindow[0] (auto orientation!)
         try {
             Intent launch = new Intent(Intent.ACTION_MAIN);
             launch.addCategory(Intent.CATEGORY_LAUNCHER);
             launch.setComponent(entry.component);
             launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             startActivity(launch);
-            toast("已在空间打开 " + entry.label + (isShortVideo ? " (9:16 竖屏)" : ""));
+            toast("已打开 " + entry.label);
         } catch (Throwable t) {
             Intent fallback = getPackageManager().getLaunchIntentForPackage(entry.pkg);
             if (fallback != null) {
                 fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 startActivity(fallback);
-                toast("已在空间打开 " + entry.label + (isShortVideo ? " (9:16 竖屏)" : ""));
+                toast("已打开 " + entry.label);
             } else {
                 toast("无法启动 " + entry.label);
             }
@@ -1518,6 +1581,9 @@ public final class MainActivity extends Activity {
             b.setTextColor(sel ? BG_DARK : TEXT_HI);
             b.setBackground(pillBg(sel ? ACCENT : BTN_BG, sel ? ACCENT : BTN_STROKE, 10));
         }
+        if (phone3dExtraBox != null) {
+            phone3dExtraBox.setVisibility(activeMode != VrEngineNative.STEREO_2D ? View.VISIBLE : View.GONE);
+        }
     }
 
     private void updateCinema3dButtons(int activeMode) {
@@ -1632,7 +1698,6 @@ public final class MainActivity extends Activity {
             if (cbStab != null) cbStab.setChecked(p.stabilization);
             if (cbRollLock != null) cbRollLock.setChecked(p.rollLock);
             if (cbDim != null) cbDim.setChecked(p.cinemaDim < 0.5f);
-            if (cbPort != null) cbPort.setChecked(p.forcePortrait);
             if (cbPhoneCrop169 != null) cbPhoneCrop169.setChecked(p.phoneCrop169);
             if (cbPhoneSwapEyes != null) cbPhoneSwapEyes.setChecked(p.phoneSwapEyes);
             if (cbSwapEyes != null) cbSwapEyes.setChecked(p.cinemaSwapEyes);

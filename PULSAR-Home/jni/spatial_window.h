@@ -25,6 +25,14 @@ enum StereoMode : int {
     STEREO_VR360_OU = 7,
 };
 
+inline bool isSphereStereoMode(int stereoMode) {
+    return stereoMode >= STEREO_VR180;
+}
+
+inline bool isFull360StereoMode(int stereoMode) {
+    return stereoMode == STEREO_VR360 || stereoMode == STEREO_VR360_OU;
+}
+
 struct SpatialWindow {
     bool visible = false;
     bool hasFrame = false;

@@ -151,7 +151,7 @@ public final class VrHostService extends Service {
                 return;
             }
             if ((hudOverlay != null && !hudOverlay.isCollapsed())
-                    || !(cinemaWinVisible || (phoneWinVisible && !forcePortrait))) {
+                    || !(cinemaWinVisible || (phoneWinVisible && isPhoneLandscape()))) {
                 cf20SeekClickConsumed = false;
                 return;
             }
@@ -661,7 +661,7 @@ public final class VrHostService extends Service {
                             VrEngineNative.setCf20StickY(ty < 115 ? 1.0f : -1.0f);
                         }
                         // Consume BTN_CONFIRM while Trigger holds a corner so it never triggers resize or double-press
-                    } else if ((cinemaWinVisible || (phoneWinVisible && !forcePortrait))
+                    } else if ((cinemaWinVisible || (phoneWinVisible && isPhoneLandscape()))
                             && (hudOverlay == null || hudOverlay.isCollapsed())
                             && touched && (tx < 85 || tx > 170) && Math.abs(ty - 128) < 75) {
                         cf20SeekClickConsumed = true;
@@ -1276,10 +1276,18 @@ public final class VrHostService extends Service {
             && cinemaLockMode == VrEngineNative.LOCK_SPACE;
     }
 
+    public boolean isPhoneCapturing() {
+        return mediaProjection != null;
+    }
+
+    private boolean isPhoneLandscape() {
+        return projW >= projH;
+    }
+
     private void syncHudStatus() {
         VrHudOverlay.HudStatus st = hudOverlay.status;
         st.phoneCapturing = (mediaProjection != null);
-        st.phonePortrait = forcePortrait;
+        st.phonePortrait = (projH > projW);
         st.phoneStereoMode = phoneStereoMode;
         st.phoneSwapEyes = phoneSwapEyes;
         st.phoneCrop169 = phoneCrop169;
@@ -1660,7 +1668,7 @@ public final class VrHostService extends Service {
         float phoneAspect;
         float cropOffX = 0f, cropOffY = 0f, cropScaleX = 1f, cropScaleY = 1f;
         if (phoneStereoMode == VrEngineNative.STEREO_2D) {
-            phoneAspect = forcePortrait ? (9f / 16f) : rawPhoneAspect;
+            phoneAspect = rawPhoneAspect;
         } else {
             if (phoneCrop169) {
                 float targetSrcAspect = (phoneStereoMode == VrEngineNative.STEREO_FULL_SBS) ? (32f / 9f)
