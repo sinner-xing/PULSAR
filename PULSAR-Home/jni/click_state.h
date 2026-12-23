@@ -192,6 +192,16 @@ inline bool isInWindowBottomDragBar(float u, float v, float aspect) {
     return SpatialWindow::isInExternalBottomBar(u, v, aspect);
 }
 
+// Detects whether (u, v) lies inside the external top drag handle zone ABOVE a content window.
+inline bool isInWindowTopDragBar(float u, float v, float aspect) {
+    return SpatialWindow::isInExternalTopBar(u, v, aspect);
+}
+
+// Detects whether (u, v) lies inside either the top or bottom external drag handle bar.
+inline bool isInWindowDragBar(float u, float v, float aspect) {
+    return SpatialWindow::isInExternalDragBar(u, v, aspect);
+}
+
 // Exact closed-form 4-corner resize solver (zero start jump, 1:1 outward/inward diagonal scaling):
 // Intersects the live ray with the window's local plane z = grabStartLocal.z and projects onto the
 // corner's outward diagonal in local (X, Y) so pulling outward grows the screen and pushing inward shrinks it.

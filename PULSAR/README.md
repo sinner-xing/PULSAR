@@ -4,7 +4,13 @@
 
 让华为 VR Glass CV10 和 Par-CG012 6DoF 套件在非华为 Android 设备上工作，首先要解决一个问题：用户转头、走动或挥动手柄时，应用怎样知道头显和两只手柄的位置与朝向？
 
-PULSAR 在 Android ARM64 设备上读取套件传感器，计算并发布姿态。[PULSAR Home](../PULSAR-Home/) 和 [PULSAR OpenXR](../PULSAR-OpenXR/) 都可以接收这些数据。
+PULSAR 在 Android ARM64 设备上读取套件传感器，计算并发布姿态。[PULSAR Home](../PULSAR-Home/) 已接入本机实时数据。[PULSAR OpenXR](../PULSAR-OpenXR/) 已有协议解析和离线验证，Android 运行时的实时接入尚未完成。
+
+## 使用入口
+
+打开应用默认进入「首页」。点「启动 6DoF 追踪」启动头显与手柄追踪，运行时点同一位置的「停止追踪」。缺少 optical.bin 时只能追踪头显。裸手版另有「启动手势」，屏幕确认后显示约 15 秒的手部骨骼，目前不向应用发送手势操作。
+
+底部「调试」页保留 Trace、标定、动作采集和离线回放。采集前请阅读[屏幕触发与采集校验](docs/双手采集闭环与联动时序.md)。
 
 ## 已实现功能
 

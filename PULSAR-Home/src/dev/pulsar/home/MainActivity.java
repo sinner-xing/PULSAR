@@ -54,6 +54,17 @@ import java.util.Set;
  *  3) 盲操触控板 (Laser Aim + Click + Quick Douyin Up/Down Swipe + Back/Home)
  */
 public final class MainActivity extends Activity {
+    static volatile boolean controlsVisible;
+
+    @Override protected void onStart() {
+        super.onStart();
+        controlsVisible = true;
+    }
+
+    @Override protected void onStop() {
+        controlsVisible = false;
+        super.onStop();
+    }
     private static final int REQ_MEDIA_PROJ    = 101;
     private static final int REQ_CINEMA_FILE   = 102;
     private static final int REQ_APK_82        = 103;
@@ -95,10 +106,15 @@ public final class MainActivity extends Activity {
     private TextView lockModeHintView;
     private TextView ctrlModeHintView;
     private TextView cf20StatusView;
+    private TextView gestureStatusView;
+    private TextView audioRouteStatusView;
+    private final Button[] audioOutButtons = new Button[2];
     private TextView authHeaderBadge;
     private Button authUsbBtn;
     private Button authAccBtn;
+    private Button btnHomeCastToggle;
     private Button btnPhoneCastToggle;
+    private Button btnPhoneTheater;
     private Button btnPhoneScreenDim;
     private LinearLayout phone3dExtraBox;
     private final Button[] appFilterButtons = new Button[3];
@@ -118,14 +134,23 @@ public final class MainActivity extends Activity {
 
     // Live-synced preference controls (stay consistent with SharedPreferences & in-VR HUD edits)
     private boolean syncingUi;
+    private boolean userDraggingSlider;
+    private long lastSyncedSettingsVersion = -1L;
+    private final Button[] depthButtons = new Button[3];
+    private TextView depthStatus;
+    private SliderBinding slDepthStrength, slDepthPosition;
     private SliderBinding slIpd, slShift, slSharp, slWidth, slDist, slCurve, slPitch, slPredict;
-    private CheckBox cbRequirePulsar, cbGazeMode, cbScreenInteract, cbDist, cbStab, cbRollLock, cbDim, cbPhoneCrop169, cbPhoneSwapEyes, cbSwapEyes;
+    private CheckBox cbRequirePulsar, cbScreenInteract, cbDist, cbStab, cbRollLock, cbDim, cbPhoneCrop169, cbPhoneSwapEyes, cbPhoneFull3d, cbCinemaFull3d, cbSwapEyes;
     private final Button[] lockModeButtons = new Button[3];
     private final Button[] ctrlModeButtons = new Button[4];
     private LinearLayout ctrlPanelGaze, ctrlPanelCf20, ctrlPanelGesture, ctrlPanel6Dof;
     private int currentControlModeUi = VrEngineNative.CTRL_6DOF_DUAL;
-    private final Button[] phone3dButtons = new Button[8];
-    private final Button[] cinema3dButtons = new Button[8];
+    private final Button[] phoneProjButtons = new Button[5];
+    private final Button[] phoneLayoutButtons = new Button[3];
+    private final Button[] cinemaProjButtons = new Button[5];
+    private final Button[] cinemaLayoutButtons = new Button[3];
+    private int currentPhoneStereoUi = VrEngineNative.STEREO_2D;
+    private int currentCinemaStereoUi = HomePrefs.DEF_STEREO_MODE;
     private EditText pcIpEdit;
     private EditText cinemaUrlEdit;
     private TextView cinemaProgressView;
@@ -144,20 +169,31 @@ public final class MainActivity extends Activity {
                 if (cf20StatusView != null) {
                     cf20StatusView.setText("CF20 状态：" + svc.getCf20SummaryText());
                 }
-                if (btnPhoneCastToggle != null) {
-                    boolean casting = svc.isPhoneCapturing();
-                    btnPhoneCastToggle.setText(casting ? "■ 停止投屏（投屏中）" : "▶ 开启投屏");
-                    btnPhoneCastToggle.setTextColor(casting ? 0xfff5b842 : BG_DARK);
-                    btnPhoneCastToggle.setBackground(pillBg(casting ? WARN_BG : ACCENT, casting ? WARN_STROKE : ACCENT, 10));
+                if (gestureStatusView != null) {
+                    gestureStatusView.setText("手势状态：" + svc.getGestureSummaryText());
+                }
+                if (audioRouteStatusView != null) {
+                    audioRouteStatusView.setText("声音输出：" + svc.getAudioOutputSummaryText());
+                }
+                if (svc.settingsVersion != lastSyncedSettingsVersion && !userDraggingSlider) {
+                    lastSyncedSettingsVersion = svc.settingsVersion;
+                    syncControlsFromService(svc);
+                }
+                boolean casting = svc.isPhoneCapturing();
+                updateCastToggleButton(btnHomeCastToggle, casting, "▶ 开启巨幕投屏", "■ 停止投屏（投屏中）");
+                updateCastToggleButton(btnPhoneCastToggle, casting, "▶ 开启投屏", "■ 停止投屏");
+                if (btnPhoneTheater != null) {
+                    updatePhoneTheaterButton(svc.phoneTheaterMode);
                 }
                 if (btnPhoneScreenDim != null) {
                     boolean dimOn = svc.phoneScreenDimActive;
-                    btnPhoneScreenDim.setText(dimOn ? "🌙 极暗省电: 开（点此恢复）" : "🌙 极暗省电: 关");
+                    btnPhoneScreenDim.setText(dimOn ? "🌙 省电: 开" : "🌙 极暗省电");
                     btnPhoneScreenDim.setTextColor(dimOn ? BG_DARK : TEXT_HI);
                     btnPhoneScreenDim.setBackground(pillBg(dimOn ? ACCENT : BTN_BG, dimOn ? ACCENT : BTN_STROKE, 10));
                 }
                 updatePhone3dButtons(svc.phoneStereoMode);
                 updateCinemaProgressBanner(svc);
+                syncDepthPanel(svc);
             }
             updateAuthBadges();
             uiHandler.postDelayed(this, 800);
@@ -228,7 +264,7 @@ public final class MainActivity extends Activity {
         // Tab Bar
         LinearLayout tabBar = new LinearLayout(this);
         tabBar.setOrientation(LinearLayout.HORIZONTAL);
-        String[] names = {"常用", "投屏/3D", "本地/PC", "触控板", "调试"};
+        String[] names = {"常用", "投屏", "影院", "触控板", "调试"};
         for (int i = 0; i < 5; i++) {
             final int idx = i;
             Button b = new Button(this);
@@ -347,24 +383,24 @@ public final class MainActivity extends Activity {
         HomePrefs p = HomePrefs.load(this);
 
         // =====================================================================
-        // Card 1: Everyday Actions (日常观影最常用)
+        // Card 1: Everyday Actions (日常观影)
         // =====================================================================
-        LinearLayout cardDaily = card("① 日常观影操作", "每次戴上眼镜只需点这里 · 投屏后去「投屏/3D」切分屏");
-        Button castCta = primaryBtn("▶ 开启巨幕投屏（看 B站 / YouTube / 抖音）", v -> requestProjection());
+        LinearLayout cardDaily = card("日常观影", "戴上眼镜点这里 · 投影与 3D 切换去「投屏」");
+        btnHomeCastToggle = primaryBtn("▶ 开启巨幕投屏", v -> togglePhoneProjectionFromUi());
         LinearLayout.LayoutParams ctaLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         ctaLp.setMargins(dp(2), dp(4), dp(2), dp(6));
-        cardDaily.addView(castCta, ctaLp);
+        cardDaily.addView(btnHomeCastToggle, ctaLp);
 
         LinearLayout quickRow = row();
-        quickRow.addView(btn("◎ 视角回中", v -> { VrEngineNative.recenter(); toast("已把屏幕回正到正前方"); }), weightLp());
+        quickRow.addView(btn("◎ 视角回中", v -> runSvc(VrHostService::recenterView)), weightLp());
         quickRow.addView(btn("☰ 显隐眼镜菜单", v -> runSvc(s -> { s.toggleHud(); toast("已切换眼镜内悬浮菜单"); })), weightLp());
         cardDaily.addView(quickRow);
 
         TextView stabLbl = subLabel("观影画面稳定模式（自动记忆）：");
         cardDaily.addView(stabLbl);
         LinearLayout lockRow = row();
-        String[] lockLabels = {"空间悬停 3DoF", "云台柔跟(防晕)", "绝对锁屏 0DoF"};
+        String[] lockLabels = {"空间悬停", "云台柔跟", "绝对锁屏"};
         for (int i = 0; i < 3; i++) {
             final int mode = i;
             Button lb = btn(lockLabels[i], v -> {
@@ -393,30 +429,44 @@ public final class MainActivity extends Activity {
         updateLockModeButtons(p.cinemaLockMode);
         box.addView(cardDaily);
 
+        LinearLayout depth = card("2D 转 3D", "仅作用于 Home 当前平面 2D 主屏 · 投屏 / 影院 / PC");
+        LinearLayout modes = row();
+        String[] names = {"关闭", "CPU 估深", "GPU 估深"};
+        for (int i = 0; i < names.length; ++i) {
+            final int mode = i;
+            depthButtons[i] = btn(names[i], v -> runSvc(s -> {
+                s.setDepthMode(mode);
+                syncDepthPanel(s);
+            }));
+            modes.addView(depthButtons[i], weightLp());
+        }
+        depth.addView(modes);
+        depthStatus = subLabel("已关闭");
+        depth.addView(depthStatus);
+        slDepthStrength = slider("深度强度", 0, 250, VrHostService.INITIAL_STRENGTH,
+            v -> v + "%", v -> runSvc(s -> s.setDepthStrength(v)));
+        slDepthPosition = slider("出屏位置（负值推远，正值拉近）", -100, 100, VrHostService.INITIAL_POSITION,
+            v -> (v > 0 ? "+" : "") + v, v -> runSvc(s -> s.setDepthPosition(v)));
+        depth.addView(slDepthStrength.view);
+        depth.addView(slDepthPosition.view);
+        box.addView(depth);
+
         // =====================================================================
-        // Card 1.5: Four-Way Mutually Exclusive Control Mode Switcher
+        // Card 2: Four-Way Mutually Exclusive Control Mode Switcher
         // =====================================================================
-        LinearLayout cardCtrl = card("操控方式切换（四选一 · 互斥）", "与头显 3DoF/6DoF 追踪解耦 · 选定后自动记忆");
-        LinearLayout ctrlRow1 = row();
-        LinearLayout ctrlRow2 = row();
-        String[] ctrlLabels = {"注视操作", "CF20 遥控器", "手势(规划中)", "6DoF 双手柄"};
+        LinearLayout cardCtrl = card("操控方式（四选一）", "与头显 3DoF/6DoF 解耦 · 自动记忆");
+        LinearLayout ctrlRow = row();
+        String[] ctrlLabels = {"注视", "CF20", "手势", "6DoF手柄"};
         for (int i = 0; i < 4; i++) {
             final int mode = i;
             Button cb = btn(ctrlLabels[i], v -> {
                 runSvc(s -> s.setControlModeUser(mode));
                 updateControlModeButtons(mode);
-                if (cbGazeMode != null) {
-                    syncingUi = true;
-                    cbGazeMode.setChecked(mode == VrEngineNative.CTRL_GAZE);
-                    syncingUi = false;
-                }
             });
             ctrlModeButtons[i] = cb;
-            if (i < 2) ctrlRow1.addView(cb, weightLp());
-            else ctrlRow2.addView(cb, weightLp());
+            ctrlRow.addView(cb, weightLp());
         }
-        cardCtrl.addView(ctrlRow1);
-        cardCtrl.addView(ctrlRow2);
+        cardCtrl.addView(ctrlRow);
 
         ctrlModeHintView = new TextView(this);
         ctrlModeHintView.setTextColor(TEXT_LO);
@@ -424,12 +474,11 @@ public final class MainActivity extends Activity {
         ctrlModeHintView.setPadding(dp(4), dp(4), dp(4), dp(4));
         cardCtrl.addView(ctrlModeHintView);
 
-        // Per-mode dynamic action panels (only active mode's panel is visible)
+        // Per-mode dynamic action panels (compact single row each)
         ctrlPanelGaze = new LinearLayout(this);
         ctrlPanelGaze.setOrientation(LinearLayout.VERTICAL);
         LinearLayout gazeRow = row();
-        gazeRow.addView(btn("◎ 视角回中", v -> { VrEngineNative.recenter(); toast("视角已居中"); }), weightLp());
-        gazeRow.addView(btn("📖 操作说明", v -> showControlModeGuideDialog(VrEngineNative.CTRL_GAZE)), weightLp());
+        gazeRow.addView(btn("📖 查看注视操作说明", v -> showControlModeGuideDialog(VrEngineNative.CTRL_GAZE)), weightLp());
         ctrlPanelGaze.addView(gazeRow);
         cardCtrl.addView(ctrlPanelGaze);
 
@@ -444,10 +493,10 @@ public final class MainActivity extends Activity {
             : (p.cf20Address.isEmpty() ? "未配对（点扫描选择 CF20）" : ("已记忆 " + Cf20BleDriver.shortMac(p.cf20Address)))));
         ctrlPanelCf20.addView(cf20StatusView);
 
-        LinearLayout cf20Row1 = row();
-        cf20Row1.addView(btn("扫描配对 CF20", v -> startCf20ScanFlow()), weightLp());
-        cf20Row1.addView(btn("回正射线", v -> runSvc(VrHostService::recenterCf20)), weightLp());
-        cf20Row1.addView(btn("重连/断开", v -> runSvc(s -> {
+        LinearLayout cf20Row = row();
+        cf20Row.addView(btn("扫描配对", v -> startCf20ScanFlow()), weightLp());
+        cf20Row.addView(btn("回正射线", v -> runSvc(VrHostService::recenterCf20)), weightLp());
+        cf20Row.addView(btn("重连/断开", v -> runSvc(s -> {
             if (s.getCf20Driver() != null && s.getCf20Driver().isConnected()) {
                 s.disconnectCf20();
                 toast("已断开 CF20");
@@ -455,18 +504,26 @@ public final class MainActivity extends Activity {
                 s.reconnectCf20();
             }
         })), weightLp());
-        ctrlPanelCf20.addView(cf20Row1);
-
-        LinearLayout cf20Row2 = row();
-        cf20Row2.addView(btn("◎ 视角回中", v -> { VrEngineNative.recenter(); toast("视角与 CF20 射线已回正"); }), weightLp());
-        cf20Row2.addView(btn("📖 操作说明", v -> showControlModeGuideDialog(VrEngineNative.CTRL_CF20)), weightLp());
-        ctrlPanelCf20.addView(cf20Row2);
+        cf20Row.addView(btn("📖 说明", v -> showControlModeGuideDialog(VrEngineNative.CTRL_CF20)), weightLp());
+        ctrlPanelCf20.addView(cf20Row);
         cardCtrl.addView(ctrlPanelCf20);
 
         ctrlPanelGesture = new LinearLayout(this);
         ctrlPanelGesture.setOrientation(LinearLayout.VERTICAL);
+        gestureStatusView = new TextView(this);
+        gestureStatusView.setTextColor(0xff7af5d8);
+        gestureStatusView.setTextSize(11);
+        gestureStatusView.setPadding(dp(4), dp(2), dp(4), dp(4));
+        gestureStatusView.setText("手势状态：" + (VrHostService.getInstance() != null
+            ? VrHostService.getInstance().getGestureSummaryText()
+            : "等待 PULSAR 启动手势（物理手柄已互斥断开）"));
+        ctrlPanelGesture.addView(gestureStatusView);
+
         LinearLayout gestRow = row();
-        gestRow.addView(btn("◎ 视角回中", v -> { VrEngineNative.recenter(); toast("视角已居中"); }), weightLp());
+        gestRow.addView(btn("打开 PULSAR", v -> {
+            PulsarPoseClient.LaunchResult res = PulsarPoseClient.launchPulsarBridgeDetailed(this);
+            toast(res.opened ? "已打开 PULSAR，请在首页点「启动手势」" : res.userMessage);
+        }), weightLp());
         gestRow.addView(btn("📖 操作说明", v -> showControlModeGuideDialog(VrEngineNative.CTRL_GESTURE)), weightLp());
         ctrlPanelGesture.addView(gestRow);
         cardCtrl.addView(ctrlPanelGesture);
@@ -478,7 +535,6 @@ public final class MainActivity extends Activity {
             PulsarPoseClient.LaunchResult res = PulsarPoseClient.launchPulsarBridgeDetailed(this);
             toast(res.userMessage);
         }), weightLp());
-        dofRow.addView(btn("◎ 视角回中", v -> { VrEngineNative.recenter(); toast("视角原点已重置"); }), weightLp());
         dofRow.addView(btn("📖 操作说明", v -> showControlModeGuideDialog(VrEngineNative.CTRL_6DOF_DUAL)), weightLp());
         ctrlPanel6Dof.addView(dofRow);
         cardCtrl.addView(ctrlPanel6Dof);
@@ -487,9 +543,9 @@ public final class MainActivity extends Activity {
         box.addView(cardCtrl);
 
         // =====================================================================
-        // Card 2: One-Time Setup & Permissions (初次授权 · 点一次即可)
+        // Card 3: One-Time Setup & Permissions
         // =====================================================================
-        LinearLayout cardAuth = card("② 初次使用授权（点完一次就不用再管）", "新手机或首次插眼镜时点一下即可，绿勾代表已就绪");
+        LinearLayout cardAuth = card("首次授权与权限", "首次插眼镜点一次即可，绿勾代表已就绪");
         authHeaderBadge = new TextView(this);
         authHeaderBadge.setTextSize(11);
         authHeaderBadge.setTypeface(Typeface.DEFAULT_BOLD);
@@ -500,14 +556,14 @@ public final class MainActivity extends Activity {
         cardAuth.addView(authHeaderBadge, bLp);
 
         LinearLayout authRow = row();
-        authUsbBtn = btn("授权 CV10 USB 追踪", v -> requestUsbAndCamera());
-        authAccBtn = btn("无障碍/悬浮窗(可选)", v -> openSystemPermissions());
+        authUsbBtn = btn("授权 CV10 USB", v -> requestUsbAndCamera());
+        authAccBtn = btn("无障碍/悬浮窗", v -> openSystemPermissions());
         authRow.addView(authUsbBtn, weightLp());
         authRow.addView(authAccBtn, weightLp());
         cardAuth.addView(authRow);
 
         TextView authTip = new TextView(this);
-        authTip.setText("• USB 授权：开启 CV10 转头 3DoF 必点  • 无障碍：仅在眼镜里隔空点抖音/返回时需要，纯观影可跳过");
+        authTip.setText("USB 授权：3DoF 必点 · 无障碍：仅隔空点抖音/返回需要");
         authTip.setTextColor(TEXT_LO);
         authTip.setTextSize(11);
         authTip.setPadding(dp(4), dp(4), dp(4), 0);
@@ -515,49 +571,69 @@ public final class MainActivity extends Activity {
         box.addView(cardAuth);
 
         // =====================================================================
-        // Card 3: Spatial Screen & Comfort (调一次自动记忆)
+        // Card 4: Spatial Screen & Optics (auto-saved)
         // =====================================================================
-        LinearLayout cardScreen = card("③ 屏幕大小与观影习惯（自动记忆）", "调到自己最舒服的大小和距离即可，下次打开自动恢复");
+        LinearLayout cardScreen = card("屏幕尺寸与光学（自动记忆）", "调到舒适尺寸与瞳距，下次自动恢复");
         slWidth = slider("屏幕大小 (1.2–10.0 m)", 12, 100, Math.round(p.screenWidth * 10f),
             v -> String.format(java.util.Locale.ROOT, "%.1f m", v / 10f),
-            val -> runSvc(s -> { s.screenWidth = val / 10f; VrEngineNative.resetWindowScales(); s.saveSettings(); }));
+            val -> runSvc(s -> s.setScreenWidth(val / 10f)));
         slDist = slider("屏幕距离 (1.2–10.0 m)", 12, 100, Math.round(p.screenDistance * 10f),
             v -> String.format(java.util.Locale.ROOT, "%.1f m", v / 10f),
-            val -> runSvc(s -> { s.screenDistance = val / 10f; s.saveSettings(); }));
+            val -> runSvc(s -> s.setScreenDistance(val / 10f)));
         slCurve = slider("屏幕曲率 (0–80%)", 0, 80, Math.round(p.screenCurvature * 100f),
             v -> v + "%",
-            val -> runSvc(s -> { s.screenCurvature = val / 100f; s.saveSettings(); }));
+            val -> runSvc(s -> s.setScreenCurvature(val / 100f)));
         slPitch = slider("躺卧仰角 (-15°..+75°)", 0, 90, Math.round(p.screenPitchDeg) + 15,
             v -> ((v - 15) >= 0 ? "+" : "") + (v - 15) + "°",
             val -> runSvc(s -> { s.screenPitchDeg = val - 15f; s.saveSettings(); }));
         slIpd = slider("瞳距 IPD (55–80 mm)", 55, 80, Math.round(p.ipdMm),
             v -> v + " mm",
-            val -> runSvc(s -> { s.ipdMm = val; s.saveSettings(); }));
+            val -> runSvc(s -> s.setIpdMm(val)));
         cardScreen.addView(slWidth.view);
         cardScreen.addView(slDist.view);
         cardScreen.addView(slCurve.view);
         cardScreen.addView(slPitch.view);
         cardScreen.addView(slIpd.view);
 
-        LinearLayout habitRow1 = row();
-        cbRollLock = check("水平防歪头(锁翻滚)", p.rollLock, c -> runSvc(s -> { s.rollLock = c; s.saveSettings(); }));
-        cbDim = check("影院压暗环境", p.cinemaDim < 0.5f, c -> runSvc(s -> { s.cinemaDim = c ? 0.14f : 1.0f; s.saveSettings(); }));
-        habitRow1.addView(cbRollLock, weightLp());
-        habitRow1.addView(cbDim, weightLp());
-        cardScreen.addView(habitRow1);
+        LinearLayout habitRow = row();
+        cbRollLock = check("水平防歪头", p.rollLock, c -> runSvc(s -> { s.rollLock = c; s.saveSettings(); }));
+        cbDim = check("暗场背景", p.cinemaDim < 0.5f, c -> runSvc(s -> s.setCinemaDimEnabled(c)));
+        cbScreenInteract = check("画面可点", p.screenInteract, c -> runSvc(s -> s.setScreenInteractEnabled(c)));
+        habitRow.addView(cbRollLock, weightLp());
+        habitRow.addView(cbDim, weightLp());
+        habitRow.addView(cbScreenInteract, weightLp());
+        cardScreen.addView(habitRow);
 
-        LinearLayout habitRow2 = row();
-        cbGazeMode = check("头控凝视点击(同步「注视操作」)", p.controlMode == VrEngineNative.CTRL_GAZE, c -> {
-            int nextMode = c ? VrEngineNative.CTRL_GAZE : VrEngineNative.CTRL_6DOF_DUAL;
-            runSvc(s -> s.setControlModeUser(nextMode));
-            updateControlModeButtons(nextMode);
-        });
-        cbScreenInteract = check("画面可点(2.5s自动隐)", p.screenInteract, c -> runSvc(s -> { s.screenInteract = c; s.saveSettings(); }));
-        habitRow2.addView(cbGazeMode, weightLp());
-        habitRow2.addView(cbScreenInteract, weightLp());
-        cardScreen.addView(habitRow2);
+        // Audio output switcher (Glasses vs Phone/Tablet speaker + system media output panel)
+        audioRouteStatusView = new TextView(this);
+        audioRouteStatusView.setTextColor(0xff7af5d8);
+        audioRouteStatusView.setTextSize(11);
+        audioRouteStatusView.setPadding(dp(4), dp(8), dp(4), dp(4));
+        audioRouteStatusView.setText("声音输出：" + (VrHostService.getInstance() != null
+            ? VrHostService.getInstance().getAudioOutputSummaryText()
+            : (p.audioOutputMode == HomePrefs.AUDIO_OUT_PHONE ? "手机/平板扬声器" : "CV10 眼镜")));
+        cardScreen.addView(audioRouteStatusView);
 
-        // Collapsible advanced optics & reset inside Card 3
+        LinearLayout audioRow = row();
+        String[] audioLabels = {"👓 眼镜声音", "📱 手机/平板"};
+        for (int i = 0; i < 2; i++) {
+            final int mode = i;
+            Button ab = btn(audioLabels[i], v -> {
+                runSvc(s -> toast(s.setAudioOutputModeUser(mode)));
+                updateAudioOutButtons(mode);
+            });
+            audioOutButtons[i] = ab;
+            audioRow.addView(ab, weightLp());
+        }
+        audioRow.addView(btn("系统媒体输出", v -> {
+            VrHostService s = VrHostService.getInstance();
+            boolean ok = s != null && s.openSystemAudioOutputSwitcher(this);
+            if (!ok) toast("请在系统下拉控制中心切换全局媒体输出");
+        }), weightLp());
+        cardScreen.addView(audioRow);
+        updateAudioOutButtons(p.audioOutputMode);
+
+        // Collapsible advanced optics & reset inside Card 4
         LinearLayout advOpticsBox = new LinearLayout(this);
         advOpticsBox.setOrientation(LinearLayout.VERTICAL);
         advOpticsBox.setVisibility(View.GONE);
@@ -568,7 +644,7 @@ public final class MainActivity extends Activity {
             val -> runSvc(s -> { s.manualCenterShift = (val - 15) * 0.01f; s.saveSettings(); }));
         slSharp = slider("FSR 画面锐度 (0–100%)", 0, 100, Math.round(p.sharpness * 100f),
             v -> v == 0 ? "关闭" : (v + "%"),
-            val -> runSvc(s -> { s.sharpness = val / 100f; s.saveSettings(); }));
+            val -> runSvc(s -> s.setSharpness(val / 100f)));
         slPredict = slider("3DoF 预测延迟补偿 (0–32 ms)", 0, 32, Math.round(p.predictLeadMs),
             v -> v + " ms",
             val -> runSvc(s -> { s.predictLeadMs = val; s.saveSettings(); }));
@@ -577,7 +653,7 @@ public final class MainActivity extends Activity {
         advOpticsBox.addView(slPredict.view);
 
         LinearLayout advCheckRow = row();
-        cbDist = check("CV10 畸变校正", p.enableDistortion, c -> runSvc(s -> { s.enableDistortion = c; s.saveSettings(); }));
+        cbDist = check("CV10 畸变校正", p.enableDistortion, c -> runSvc(s -> s.setDistortionEnabled(c)));
         cbStab = check("3DoF 预测防抖", p.stabilization, c -> runSvc(s -> { s.stabilizationEnabled = c; s.saveSettings(); }));
         advCheckRow.addView(cbDist, weightLp());
         advCheckRow.addView(cbStab, weightLp());
@@ -587,22 +663,22 @@ public final class MainActivity extends Activity {
         resetRow.addView(btn("↺ 恢复默认空间与光学参数", v -> confirmResetDefaults()), weightLp());
         advOpticsBox.addView(resetRow);
 
-        Button advOpticsToggle = subtleToggleBtn("▸ 高级光学微调与恢复默认（合像 / 预测补偿 / 重置）", advOpticsBox);
+        Button advOpticsToggle = subtleToggleBtn("▸ 高级光学微调与恢复默认（合像 / 锐度 / 预测 / 重置）", advOpticsBox);
         cardScreen.addView(advOpticsToggle);
         cardScreen.addView(advOpticsBox);
         box.addView(cardScreen);
 
         // =====================================================================
-        // Card 4: Collapsible Advanced Hardware / 6DoF / Diagnostics Tools
+        // Card 5: Collapsible Advanced Hardware / 6DoF / Preview Tools
         // =====================================================================
-        LinearLayout cardAdv = card("④ 进阶功能与外设扩展", "日常观影无需操作 · 仅接 6DoF 手柄套件或切 90Hz/预览时展开");
+        LinearLayout cardAdv = card("进阶外设与预览", "日常观影无需操作");
         LinearLayout advHwBox = new LinearLayout(this);
         advHwBox.setOrientation(LinearLayout.VERTICAL);
         advHwBox.setVisibility(View.GONE);
         advHwBox.setPadding(0, dp(4), 0, 0);
 
         LinearLayout utilRow = row();
-        utilRow.addView(btn("切换 CV10 90Hz 模式", v -> runSvc(s -> toast(s.sendPcMode90Hz()))), weightLp());
+        utilRow.addView(btn("切换 CV10 90Hz 模式", v -> runSvc(s -> { s.setRefreshMode(true); toast("已发送 CV10 90Hz 指令"); })), weightLp());
         utilRow.addView(btn("无眼镜单屏 VR 预览", v -> togglePreview()), weightLp());
         advHwBox.addView(utilRow);
 
@@ -617,7 +693,7 @@ public final class MainActivity extends Activity {
             c -> runSvc(s -> { s.requirePulsar = c; s.saveSettings(); }));
         advHwBox.addView(cbRequirePulsar);
 
-        Button advHwToggle = subtleToggleBtn("▸ 展开 90Hz 切屏 / 单屏预览 / PULSAR 6DoF 联动", advHwBox);
+        Button advHwToggle = subtleToggleBtn("▸ 90Hz 切屏 / 单屏预览 / PULSAR 6DoF 联动", advHwBox);
         cardAdv.addView(advHwToggle);
         cardAdv.addView(advHwBox);
         box.addView(cardAdv);
@@ -637,18 +713,17 @@ public final class MainActivity extends Activity {
 
         HomePrefs p = HomePrefs.load(this);
 
-        // Row 1: Compact cast toggle & ultra-dim power-save control bar
+        // Row 1: Compact cast, theater mode & ultra-dim power-save control bar
         LinearLayout top = row();
-        btnPhoneCastToggle = primaryBtn("▶ 开启投屏", v -> {
-            VrHostService s = VrHostService.getInstance();
-            if (s != null && s.isPhoneCapturing()) {
-                s.stopPhoneProjection();
-                toast("已停止投屏");
-            } else {
-                requestProjection();
-            }
+        btnPhoneCastToggle = primaryBtn("▶ 开启投屏", v -> togglePhoneProjectionFromUi());
+        btnPhoneTheater = btn("🎬 影院巨幕", v -> {
+            runSvc(s -> {
+                s.togglePhoneTheaterMode();
+                uiHandler.post(() -> updatePhoneTheaterButton(s.phoneTheaterMode));
+            });
         });
-        btnPhoneScreenDim = btn("🌙 极暗省电: 关", v -> {
+        updatePhoneTheaterButton(p.phoneTheaterMode);
+        btnPhoneScreenDim = btn("🌙 极暗省电", v -> {
             if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(this)) {
                 toast("请先授权「悬浮窗」权限以开启极暗省电");
                 openSystemPermissions();
@@ -657,36 +732,62 @@ public final class MainActivity extends Activity {
             runSvc(VrHostService::togglePhoneScreenDim);
         });
         top.addView(btnPhoneCastToggle, weightLp());
+        top.addView(btnPhoneTheater, weightLp());
         top.addView(btnPhoneScreenDim, weightLp());
         outer.addView(top);
 
-        // Card A: Compact live 3D switcher (3D-only options auto-expand when non-2D is active)
-        LinearLayout card3d = card("投屏实时 3D 切换", "看分屏 3D 视频时切换，平时保持「2D」即可");
-        String[] p3dNames = {"2D", "左右半宽", "左右全宽", "上下半高", "上下全高", "VR180", "VR360", "360上下3D"};
+        // Card A: video2webxr-style two-axis Projection (Flat / 180° / Fisheye 180° / 360° / 360° EAC) + Stereo Layout
+        LinearLayout card3d = card("投影与 3D 切换", "B 站 VR180 请先关闭网页全景模式，横屏全屏显示左右两幅原画");
+        String[] projNames = {"平面", "VR180", "鱼眼180°", "VR360", "EAC 360°"};
+        String[] layoutNames = {"2D 单眼", "左右 3D (SBS)", "上下 3D (OU)"};
         LinearLayout p3dRow1 = row(), p3dRow2 = row();
-        for (int i = 0; i < p3dNames.length; i++) {
-            final int mode = i;
-            Button pb = btn(p3dNames[i], v -> {
-                runSvc(s -> { s.phoneStereoMode = mode; });
-                updatePhone3dButtons(mode);
-                toast("投屏已切换: " + p3dNames[mode]);
+        for (int i = 0; i < projNames.length; i++) {
+            final int proj = i;
+            Button pb = btn(projNames[i], v -> {
+                runSvc(s -> {
+                    s.selectProjection(true, proj);
+                    updatePhone3dButtons(s.phoneStereoMode);
+                });
             });
-            phone3dButtons[i] = pb;
-            (i < 4 ? p3dRow1 : p3dRow2).addView(pb, weightLp());
+            pb.setTextSize(11);
+            phoneProjButtons[i] = pb;
+            p3dRow1.addView(pb, weightLp());
         }
+        for (int i = 0; i < 3; i++) {
+            final int layout = i;
+            Button lb = btn(layoutNames[i], v -> {
+                runSvc(s -> {
+                    s.selectLayout(true, layout);
+                    updatePhone3dButtons(s.phoneStereoMode);
+                });
+            });
+            phoneLayoutButtons[i] = lb;
+            p3dRow2.addView(lb, weightLp());
+        }
+        card3d.addView(subLabel("投影方式"));
         card3d.addView(p3dRow1);
+        card3d.addView(subLabel("片源排列"));
         card3d.addView(p3dRow2);
 
         phone3dExtraBox = new LinearLayout(this);
         phone3dExtraBox.setOrientation(LinearLayout.VERTICAL);
         LinearLayout p3dOpts = row();
-        cbPhoneCrop169 = check("16:9 去黑边对位(推荐)", p.phoneCrop169, c -> runSvc(s -> { s.phoneCrop169 = c; s.saveSettings(); }));
-        cbPhoneSwapEyes = check("投屏左右眼互换", p.phoneSwapEyes, c -> runSvc(s -> { s.phoneSwapEyes = c; s.saveSettings(); }));
+        cbPhoneCrop169 = check("16:9 去黑边", p.phoneCrop169, c -> runSvc(s -> { s.phoneCrop169 = c; s.saveSettings(); }));
+        cbPhoneSwapEyes = check("左右眼互换", p.phoneSwapEyes, c -> runSvc(s -> { s.phoneSwapEyes = c; s.saveSettings(); }));
+        cbPhoneFull3d = check("全宽/全高", false, c -> {
+            if (syncingUi) return;
+            int curProj = VrEngineNative.projectionOf(currentPhoneStereoUi);
+            int curLayout = VrEngineNative.layoutOf(currentPhoneStereoUi);
+            int nextMode = VrEngineNative.combineStereoMode(curProj, curLayout, c);
+            runSvc(s -> s.setPhoneStereoMode(nextMode));
+            updatePhone3dButtons(nextMode);
+        });
         p3dOpts.addView(cbPhoneCrop169, weightLp());
         p3dOpts.addView(cbPhoneSwapEyes, weightLp());
+        p3dOpts.addView(cbPhoneFull3d, weightLp());
         phone3dExtraBox.addView(p3dOpts);
         TextView p3dTip = new TextView(this);
-        p3dTip.setText("提示：退出全屏或切回普通 App 时请点回「2D」");
+        p3dTip.setText("左右矩形选 VR180 ＋ 左右 3D，双圆选鱼眼 180° ＋ 左右 3D。人物偏离正前方时请回中。");
         p3dTip.setTextColor(0xfff5b842);
         p3dTip.setTextSize(11);
         p3dTip.setPadding(dp(4), dp(2), dp(4), dp(2));
@@ -968,9 +1069,9 @@ public final class MainActivity extends Activity {
 
         HomePrefs p = HomePrefs.load(this);
 
-        LinearLayout cardCinema = card("本地 / NAS 3D 影院播放器", "自动识别文件名 3D 格式与断点续播（看 YouTube/B站请切「投屏/3D」页）");
+        LinearLayout cardCinema = card("本地 3D 影院播放器", "自动识别片源排列，支持断点续播。网页视频请在「投屏」调整。");
         cinemaProgressView = new TextView(this);
-        cinemaProgressView.setText("待机 · 可选择本地视频或输入局域网/NAS HTTP 链接");
+        cinemaProgressView.setText("待机 · 可选择本地视频开始观影");
         cinemaProgressView.setTextColor(ACCENT);
         cinemaProgressView.setTextSize(11);
         cinemaProgressView.setPadding(dp(4), 0, dp(4), dp(6));
@@ -993,26 +1094,60 @@ public final class MainActivity extends Activity {
         cRow3.addView(btn("字幕 开/关", v -> runSvc(s -> toast(s.getCinemaPlayer().toggleSubtitles() ? "字幕已开启" : "字幕已关闭"))), weightLp());
         cardCinema.addView(cRow3);
 
-        String[] modeNames = {"2D", "左右半宽", "左右全宽", "上下半高", "上下全高", "VR180", "VR360", "360上下3D"};
+        String[] cProjNames = {"平面", "VR180", "鱼眼180°", "VR360", "EAC 360°"};
+        String[] cLayoutNames = {"2D 单眼", "左右 3D (SBS)", "上下 3D (OU)"};
         LinearLayout mRow1 = row(), mRow2 = row();
-        for (int i = 0; i < modeNames.length; i++) {
-            final int mode = i;
-            Button mb = btn(modeNames[i], v -> {
-                runSvc(s -> { s.cinemaStereoMode = mode; s.saveSettings(); });
-                updateCinema3dButtons(mode);
-                toast("已切换本地 3D 格式: " + modeNames[mode]);
+        for (int i = 0; i < cProjNames.length; i++) {
+            final int proj = i;
+            Button mb = btn(cProjNames[i], v -> {
+                runSvc(s -> {
+                    s.selectProjection(false, proj);
+                    updateCinema3dButtons(s.cinemaStereoMode);
+                });
             });
-            cinema3dButtons[i] = mb;
-            (i < 4 ? mRow1 : mRow2).addView(mb, weightLp());
+            mb.setTextSize(11);
+            cinemaProjButtons[i] = mb;
+            mRow1.addView(mb, weightLp());
         }
-        updateCinema3dButtons(p.cinemaStereoMode);
+        for (int i = 0; i < 3; i++) {
+            final int layout = i;
+            Button mb = btn(cLayoutNames[i], v -> {
+                runSvc(s -> {
+                    s.selectLayout(false, layout);
+                    updateCinema3dButtons(s.cinemaStereoMode);
+                });
+            });
+            cinemaLayoutButtons[i] = mb;
+            mRow2.addView(mb, weightLp());
+        }
+        cardCinema.addView(subLabel("投影方式"));
         cardCinema.addView(mRow1);
+        cardCinema.addView(subLabel("片源排列 · 可手动更正识别结果"));
         cardCinema.addView(mRow2);
+        LinearLayout cOptsRow = row();
         cbSwapEyes = check("左右眼互换", p.cinemaSwapEyes, c -> runSvc(s -> { s.cinemaSwapEyes = c; s.saveSettings(); }));
-        cardCinema.addView(cbSwapEyes);
+        cbCinemaFull3d = check("全宽/全高比例", VrEngineNative.isFullAspect3d(p.cinemaStereoMode), c -> {
+            if (syncingUi) return;
+            int curProj = VrEngineNative.projectionOf(currentCinemaStereoUi);
+            int curLayout = VrEngineNative.layoutOf(currentCinemaStereoUi);
+            int nextMode = VrEngineNative.combineStereoMode(curProj, curLayout, c);
+            runSvc(s -> s.setCinemaStereoMode(nextMode));
+            updateCinema3dButtons(nextMode);
+        });
+        cOptsRow.addView(cbSwapEyes, weightLp());
+        cOptsRow.addView(cbCinemaFull3d, weightLp());
+        cardCinema.addView(cOptsRow);
+        updateCinema3dButtons(p.cinemaStereoMode);
+        box.addView(cardCinema);
 
-        // LAN / NAS / WebDAV HTTP direct stream input
-        cardCinema.addView(subLabel("局域网 NAS / Alist / WebDAV 视频直链（HTTP/HTTPS）："));
+        // Collapsed card for deferred LAN NAS URL & PC Desktop Stream
+        LinearLayout cardRemote = card("远程与实验性功能（暂缓）", "局域网 NAS 直链与 PC 桌面串流，按需展开");
+        LinearLayout remoteBox = new LinearLayout(this);
+        remoteBox.setOrientation(LinearLayout.VERTICAL);
+        remoteBox.setVisibility(View.GONE);
+        remoteBox.setPadding(0, dp(6), 0, 0);
+
+        remoteBox.addView(subLabel("局域网 NAS / Alist 免鉴权直链（HTTP/HTTPS）："));
         cinemaUrlEdit = new EditText(this);
         cinemaUrlEdit.setHint("例如 http://192.168.1.10:5244/d/Movies/Avatar.HSBS.mp4");
         cinemaUrlEdit.setText(p.savedCinemaUrl);
@@ -1025,8 +1160,8 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams urlLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         urlLp.setMargins(dp(2), dp(2), dp(2), dp(6));
-        cardCinema.addView(cinemaUrlEdit, urlLp);
-        cardCinema.addView(btn("▶ 播放局域网 / NAS 视频链接", v -> {
+        remoteBox.addView(cinemaUrlEdit, urlLp);
+        remoteBox.addView(btn("▶ 播放局域网 / NAS 视频链接", v -> {
             String u = cinemaUrlEdit.getText().toString().trim();
             if (u.isEmpty()) {
                 toast("请先输入 HTTP/HTTPS 视频链接");
@@ -1035,9 +1170,8 @@ public final class MainActivity extends Activity {
             runSvc(s -> s.openCinemaUrl(u));
             toast("正在连接局域网视频流...");
         }));
-        box.addView(cardCinema);
 
-        LinearLayout cardPc = card("局域网电脑桌面串流（可选）", "在电脑运行 python3 tools/pc_stream_server.py 后填入 IP 连接");
+        remoteBox.addView(subLabel("局域网电脑桌面串流（需运行 pc_stream_server.py）："));
         pcIpEdit = new EditText(this);
         pcIpEdit.setHint("例如 192.168.1.100");
         pcIpEdit.setText(p.savedPcHost);
@@ -1048,13 +1182,16 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams ipLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         ipLp.setMargins(dp(2), dp(2), dp(2), dp(6));
-        cardPc.addView(pcIpEdit, ipLp);
+        remoteBox.addView(pcIpEdit, ipLp);
 
         LinearLayout pRow = row();
         pRow.addView(btn("连接电脑桌面", v -> runSvc(s -> s.connectPcDesktop(pcIpEdit.getText().toString(), 19090))), weightLp());
         pRow.addView(btn("断开电脑", v -> runSvc(VrHostService::disconnectPcDesktop)), weightLp());
-        cardPc.addView(pRow);
-        box.addView(cardPc);
+        remoteBox.addView(pRow);
+
+        cardRemote.addView(subtleToggleBtn("▸ 展开 NAS 视频直链 / PC 桌面串流", remoteBox));
+        cardRemote.addView(remoteBox);
+        box.addView(cardRemote);
 
         sv.addView(box);
         return sv;
@@ -1101,7 +1238,7 @@ public final class MainActivity extends Activity {
         nav.addView(btn("返回", v -> { VrAccessibilityService a = VrAccessibilityService.getInstance(); if (a != null) a.actionBack(); }), weightLp());
         nav.addView(btn("VR 菜单", v -> runSvc(VrHostService::toggleHud)), weightLp());
         nav.addView(btn("手机桌面", v -> { VrAccessibilityService a = VrAccessibilityService.getInstance(); if (a != null) a.actionHome(); }), weightLp());
-        nav.addView(btn("视角回中", v -> VrEngineNative.recenter()), weightLp());
+        nav.addView(btn("视角回中", v -> runSvc(VrHostService::recenterView)), weightLp());
         box.addView(nav);
         return box;
     }
@@ -1116,14 +1253,14 @@ public final class MainActivity extends Activity {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(0, dp(8), 0, dp(16));
 
-        box.addView(sectionLabel("调试日志与排障工具（默认关闭，零开销）"));
+        LinearLayout cardLogs = card("调试日志与诊断快照", "默认关闭，零开销");
         debugEnableCheck = check("开启实时调试日志记录（写盘 + 3秒心跳）", DebugLogger.isEnabled(), on -> {
             VrHostService s = VrHostService.getInstance();
             DebugLogger.setEnabled(this, on, s != null ? s.getStatusSummary() : "");
             toast(on ? "已开启调试日志记录" : "已关闭调试日志记录");
             refreshDebugUi();
         });
-        box.addView(debugEnableCheck);
+        cardLogs.addView(debugEnableCheck);
 
         TextView pathInfo = new TextView(this);
         pathInfo.setText("ADB 读取路径（免 Root）：\nadb pull " + DebugLogger.getLogDirPath() + " .");
@@ -1131,9 +1268,12 @@ public final class MainActivity extends Activity {
         pathInfo.setTextSize(11);
         pathInfo.setTypeface(Typeface.MONOSPACE);
         pathInfo.setTextIsSelectable(true);
-        pathInfo.setBackgroundColor(CARD_BG);
+        pathInfo.setBackground(pillBg(0xff0d1524, CARD_STROKE, 8));
         pathInfo.setPadding(dp(10), dp(8), dp(10), dp(8));
-        box.addView(pathInfo);
+        LinearLayout.LayoutParams boxGap = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        boxGap.setMargins(0, dp(4), 0, dp(6));
+        cardLogs.addView(pathInfo, boxGap);
 
         LinearLayout dRow1 = row();
         dRow1.addView(btn("⚑ 标记异常时刻", v -> {
@@ -1154,7 +1294,7 @@ public final class MainActivity extends Activity {
                 });
             }, "ManualSnapshot").start();
         }), weightLp());
-        box.addView(dRow1);
+        cardLogs.addView(dRow1);
 
         LinearLayout dRow2 = row();
         dRow2.addView(btn("刷新日志预览", v -> refreshDebugUi()), weightLp());
@@ -1163,46 +1303,50 @@ public final class MainActivity extends Activity {
             toast("已清空调试日志");
             box.postDelayed(this::refreshDebugUi, 200);
         }), weightLp());
-        box.addView(dRow2);
+        cardLogs.addView(dRow2);
+        box.addView(cardLogs);
 
-        box.addView(sectionLabel("原厂 6DoF 手柄模型（已接入联调校准 · 阶段 1 仅显示手柄）"));
+        LinearLayout cardModels = card("原厂 6DoF 手柄模型", "阶段 1 仅显示手柄");
         VrHostService curSvc = VrHostService.getInstance();
-        cbCtrlModelPreview = check("开启静态预览台（在眼前对比左/右手柄及高亮扳机/侧键）",
+        cbCtrlModelPreview = check("开启静态预览台（对比左/右手柄及高亮扳机/侧键）",
             curSvc != null && curSvc.ctrlModelPreview, on -> {
                 runSvc(s -> s.setControllerModelPreview(on, false));
                 toast(on ? "已在空间前方显示原厂左/右手柄预览台" : "已关闭原厂手柄预览台");
                 refreshDebugUi();
             });
-        box.addView(cbCtrlModelPreview);
+        cardModels.addView(cbCtrlModelPreview);
 
         modelStatusView = new TextView(this);
         modelStatusView.setTextColor(ACCENT);
         modelStatusView.setTextSize(11);
         modelStatusView.setTypeface(Typeface.MONOSPACE);
         modelStatusView.setTextIsSelectable(true);
-        modelStatusView.setBackgroundColor(CARD_BG);
+        modelStatusView.setBackground(pillBg(0xff0d1524, CARD_STROKE, 8));
         modelStatusView.setPadding(dp(10), dp(8), dp(10), dp(8));
-        box.addView(modelStatusView);
+        cardModels.addView(modelStatusView);
+        box.addView(cardModels);
 
-        box.addView(sectionLabel("已保存的日志文件"));
+        LinearLayout cardFiles = card("日志文件与最近输出", "长按文本框可复制");
+        cardFiles.addView(subLabel("已保存的日志文件："));
         debugFilesView = new TextView(this);
         debugFilesView.setTextColor(TEXT_LO);
         debugFilesView.setTextSize(11);
         debugFilesView.setTypeface(Typeface.MONOSPACE);
         debugFilesView.setTextIsSelectable(true);
-        debugFilesView.setBackgroundColor(CARD_BG);
+        debugFilesView.setBackground(pillBg(0xff0d1524, CARD_STROKE, 8));
         debugFilesView.setPadding(dp(10), dp(8), dp(10), dp(8));
-        box.addView(debugFilesView);
+        cardFiles.addView(debugFilesView);
 
-        box.addView(sectionLabel("最近日志内容（长按可复制）"));
+        cardFiles.addView(subLabel("最近日志内容："));
         debugLogView = new TextView(this);
         debugLogView.setTextColor(TEXT_HI);
         debugLogView.setTextSize(11);
         debugLogView.setTypeface(Typeface.MONOSPACE);
         debugLogView.setTextIsSelectable(true);
-        debugLogView.setBackgroundColor(CARD_BG);
+        debugLogView.setBackground(pillBg(0xff0d1524, CARD_STROKE, 8));
         debugLogView.setPadding(dp(10), dp(8), dp(10), dp(8));
-        box.addView(debugLogView);
+        cardFiles.addView(debugLogView);
+        box.addView(cardFiles);
 
         refreshDebugUi();
         sv.addView(box);
@@ -1386,7 +1530,7 @@ public final class MainActivity extends Activity {
         String[] hints = {
             "注视操作：无外设、仅装 Home 即可使用（盯 1 秒点击，适合观影；仅空间悬停生效）",
             "CF20 遥控器：华为官方 BLE 3DoF 遥控器单手完成观影、菜单、音量、快进退与拖拽",
-            "手势操作：预留入口，待 PULSAR 裸手追踪算法完善后上线（当前不输出光标）",
+            "手势操作：双目裸手 3D 骨骼 + 射线 + 拇指食指捏合点击/拖拽/缩放（自动断开物理手柄，防止性能冲突）",
             "6DoF 双手柄：完整 VR 游戏 + 观影交互，需要 PULSAR 6DoF 套件联动"
         };
         for (int i = 0; i < ctrlModeButtons.length; i++) {
@@ -1420,7 +1564,7 @@ public final class MainActivity extends Activity {
             title = "CF20 遥控器 · 操作说明";
             msg = "• 扳机键 / 确认键：点击画面或菜单；手机投屏画面内按住拖动可滑动手机\n\n"
                 + "• 屏幕外四角：靠近显现 → 按住拖动缩放大小；按住四角时点上/下推远拉近（最远 10m）\n\n"
-                + "• 屏幕外底部白条：靠近显现 → 按住白条拖动调整屏幕空间位置\n\n"
+                + "• 屏幕外顶部/底部白条：靠近显现 → 按住白条拖动调整屏幕空间位置\n\n"
                 + "• 左右方向键按下：横屏投屏 / 3D 影院快退、快进 5 秒（按住可连续进退）\n\n"
                 + "• 返回键：短按返回 / 关菜单；手机投屏时长按返回手机桌面\n\n"
                 + "• Home 键：短按开关菜单，长按一键回正视角与 CF20 射线\n\n"
@@ -1433,14 +1577,17 @@ public final class MainActivity extends Activity {
                 + "• 画面可点开关：关闭时仅菜单响应凝视，观影无误触；开启时 2.5 秒自动隐藏\n\n"
                 + "• 视角回中：画面偏移时可凝视菜单「头部视角居中」或点平板「◎ 视角回中」";
         } else if (mode == VrEngineNative.CTRL_GESTURE) {
-            title = "手势操作（规划中） · 说明";
-            msg = "• 当前状态：裸手追踪待 PULSAR 算法完善后上线，本模式暂不输出指针与点击\n\n"
-                + "• 规划交互：面向无外设观影场景，未来支持捏合点击、拖拽缩放与凌空滑动\n\n"
-                + "• 建议切换：当前观影请切换「CF20 遥控器」或「注视操作」，VR 游戏请切「6DoF 双手柄」";
+            title = "裸手手势 · 操作说明";
+            msg = "• 前置联动：先点击「打开 PULSAR」并在首页启动手势；物理 6DoF 手柄与 CF20 自动互斥断开\n\n"
+                + "• 3D 骨骼与射线：抬手进入视野自动显示双手 21 点 3D 骨骼与指向射线，拇指与食指靠近时指尖高亮\n\n"
+                + "• 捏合点击：拇指与食指轻捏并松开，可点击菜单、按钮与手机投屏画面\n\n"
+                + "• 捏合拖拽与缩放：投屏画面内捏住滑动可刷屏；捏住屏幕外顶部/底部白条移动位置，捏住四角缩放窗口\n\n"
+                + "• 失跟保护：手离开视野立即取消捏合与拖拽（不误触点击），再次入镜需先松开手指\n\n"
+                + "提示：投屏点击与滑动需要开启系统「无障碍手势」服务。";
         } else {
             title = "6DoF 双手柄 · 操作说明";
             msg = "• 前置联动：先点击「打开 PULSAR」启动 6DoF 服务，再切回 Home 自动接入头显与双手柄\n\n"
-                + "• 扳机 / 主键：点击菜单与画面；指向屏幕外底部白条拖动位移，指向屏幕外四角拖动缩放\n\n"
+                + "• 扳机 / 主键：点击菜单与画面；指向屏幕外顶部/底部白条拖动位移，指向屏幕外四角拖动缩放\n\n"
                 + "• 摇杆推拉：按住屏幕外四角时推摇杆前后调节距离（1.2m–10m）；普通状态推摇杆可切集/快进\n\n"
                 + "• 自动兜底 3DoF：关闭「严格依赖 PULSAR」时，未连套件自动回落 CV10 3DoF 观影";
         }
@@ -1573,13 +1720,49 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void syncDepthPanel(VrHostService s) {
+        depthStatus.setText(s.depthSummary());
+        for (int i = 0; i < depthButtons.length; ++i) {
+            Button b = depthButtons[i];
+            boolean on = i == s.depthMode;
+            b.setTextColor(on ? BG_DARK : TEXT_HI);
+            b.setBackground(pillBg(on ? ACCENT : BTN_BG, on ? ACCENT : BTN_STROKE, 10));
+        }
+        if (!userDraggingSlider) {
+            syncingUi = true;
+            slDepthStrength.setValue(s.depthStrength);
+            slDepthPosition.setValue(s.depthPosition);
+            syncingUi = false;
+        }
+    }
+
     private void updatePhone3dButtons(int activeMode) {
-        for (int i = 0; i < phone3dButtons.length; i++) {
-            Button b = phone3dButtons[i];
+        currentPhoneStereoUi = activeMode;
+        int proj = VrEngineNative.projectionOf(activeMode);
+        int layout = VrEngineNative.layoutOf(activeMode);
+        for (int i = 0; i < phoneProjButtons.length; i++) {
+            Button b = phoneProjButtons[i];
             if (b == null) continue;
-            boolean sel = (i == activeMode);
+            boolean sel = (i == proj);
             b.setTextColor(sel ? BG_DARK : TEXT_HI);
             b.setBackground(pillBg(sel ? ACCENT : BTN_BG, sel ? ACCENT : BTN_STROKE, 10));
+        }
+        for (int i = 0; i < phoneLayoutButtons.length; i++) {
+            Button b = phoneLayoutButtons[i];
+            if (b == null) continue;
+            boolean sel = (i == layout);
+            b.setTextColor(sel ? BG_DARK : TEXT_HI);
+            b.setBackground(pillBg(sel ? ACCENT : BTN_BG, sel ? ACCENT : BTN_STROKE, 10));
+        }
+        if (cbPhoneFull3d != null) {
+            boolean showFull = (proj == VrEngineNative.PROJ_FLAT && layout != VrEngineNative.LAYOUT_2D);
+            cbPhoneFull3d.setVisibility(showFull ? View.VISIBLE : View.GONE);
+            cbPhoneCrop169.setVisibility(showFull ? View.VISIBLE : View.GONE);
+            cbPhoneFull3d.setText(layout == VrEngineNative.LAYOUT_SBS ? "全宽 SBS" : "全高 OU");
+            boolean prevSync = syncingUi;
+            syncingUi = true;
+            cbPhoneFull3d.setChecked(VrEngineNative.isFullAspect3d(activeMode));
+            syncingUi = prevSync;
         }
         if (phone3dExtraBox != null) {
             phone3dExtraBox.setVisibility(activeMode != VrEngineNative.STEREO_2D ? View.VISIBLE : View.GONE);
@@ -1587,12 +1770,31 @@ public final class MainActivity extends Activity {
     }
 
     private void updateCinema3dButtons(int activeMode) {
-        for (int i = 0; i < cinema3dButtons.length; i++) {
-            Button b = cinema3dButtons[i];
+        currentCinemaStereoUi = activeMode;
+        int proj = VrEngineNative.projectionOf(activeMode);
+        int layout = VrEngineNative.layoutOf(activeMode);
+        for (int i = 0; i < cinemaProjButtons.length; i++) {
+            Button b = cinemaProjButtons[i];
             if (b == null) continue;
-            boolean sel = (i == activeMode);
+            boolean sel = (i == proj);
             b.setTextColor(sel ? BG_DARK : TEXT_HI);
             b.setBackground(pillBg(sel ? ACCENT : BTN_BG, sel ? ACCENT : BTN_STROKE, 10));
+        }
+        for (int i = 0; i < cinemaLayoutButtons.length; i++) {
+            Button b = cinemaLayoutButtons[i];
+            if (b == null) continue;
+            boolean sel = (i == layout);
+            b.setTextColor(sel ? BG_DARK : TEXT_HI);
+            b.setBackground(pillBg(sel ? ACCENT : BTN_BG, sel ? ACCENT : BTN_STROKE, 10));
+        }
+        if (cbCinemaFull3d != null) {
+            boolean showFull = (proj == VrEngineNative.PROJ_FLAT && layout != VrEngineNative.LAYOUT_2D);
+            cbCinemaFull3d.setVisibility(showFull ? View.VISIBLE : View.GONE);
+            cbCinemaFull3d.setText(layout == VrEngineNative.LAYOUT_SBS ? "全宽 SBS" : "全高 OU");
+            boolean prevSync = syncingUi;
+            syncingUi = true;
+            cbCinemaFull3d.setChecked(VrEngineNative.isFullAspect3d(activeMode));
+            syncingUi = prevSync;
         }
     }
 
@@ -1671,17 +1873,30 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void updateAudioOutButtons(int activeMode) {
+        for (int i = 0; i < audioOutButtons.length; i++) {
+            Button b = audioOutButtons[i];
+            if (b == null) continue;
+            boolean sel = (i == activeMode);
+            b.setTextColor(sel ? BG_DARK : TEXT_HI);
+            b.setBackground(pillBg(sel ? ACCENT : BTN_BG, sel ? ACCENT : BTN_STROKE, 10));
+        }
+    }
+
     private void syncControlsFromPrefs(HomePrefs p) {
         if (p == null) return;
         syncingUi = true;
         try {
             updateLockModeButtons(p.cinemaLockMode);
             updateControlModeButtons(p.controlMode);
+            updateAudioOutButtons(p.audioOutputMode);
             updateCinema3dButtons(p.cinemaStereoMode);
+            updatePhoneTheaterButton(p.phoneTheaterMode);
             VrHostService liveSvc = VrHostService.getInstance();
             if (liveSvc != null) {
                 updatePhone3dButtons(liveSvc.phoneStereoMode);
                 updateCinema3dButtons(liveSvc.cinemaStereoMode);
+                updatePhoneTheaterButton(liveSvc.phoneTheaterMode);
             }
             if (slIpd != null) slIpd.setValue(Math.round(p.ipdMm));
             if (slShift != null) slShift.setValue(Math.round(p.manualCenterShift * 100f) + 15);
@@ -1692,7 +1907,6 @@ public final class MainActivity extends Activity {
             if (slPitch != null) slPitch.setValue(Math.round(p.screenPitchDeg) + 15);
             if (slPredict != null) slPredict.setValue(Math.round(p.predictLeadMs));
             if (cbRequirePulsar != null) cbRequirePulsar.setChecked(p.requirePulsar);
-            if (cbGazeMode != null) cbGazeMode.setChecked(p.controlMode == VrEngineNative.CTRL_GAZE);
             if (cbScreenInteract != null) cbScreenInteract.setChecked(p.screenInteract);
             if (cbDist != null) cbDist.setChecked(p.enableDistortion);
             if (cbStab != null) cbStab.setChecked(p.stabilization);
@@ -1706,6 +1920,62 @@ public final class MainActivity extends Activity {
         } finally {
             syncingUi = false;
         }
+    }
+
+    private void togglePhoneProjectionFromUi() {
+        VrHostService s = VrHostService.getInstance();
+        if (s != null && s.isPhoneCapturing()) {
+            s.stopPhoneProjection();
+            toast("已停止投屏");
+        } else {
+            requestProjection();
+        }
+    }
+
+    private void updateCastToggleButton(Button b, boolean casting, String startLabel, String stopLabel) {
+        if (b == null) return;
+        b.setText(casting ? stopLabel : startLabel);
+        b.setTextColor(casting ? 0xfff5b842 : BG_DARK);
+        b.setBackground(pillBg(casting ? WARN_BG : ACCENT, casting ? WARN_STROKE : ACCENT, 10));
+    }
+
+    private void syncControlsFromService(VrHostService svc) {
+        if (svc == null) return;
+        syncingUi = true;
+        try {
+            updateLockModeButtons(svc.cinemaLockMode);
+            updateControlModeButtons(svc.controlMode);
+            updateAudioOutButtons(svc.audioOutputMode);
+            updatePhone3dButtons(svc.phoneStereoMode);
+            updateCinema3dButtons(svc.cinemaStereoMode);
+            updatePhoneTheaterButton(svc.phoneTheaterMode);
+            if (slIpd != null) slIpd.setValue(Math.round(svc.ipdMm));
+            if (slShift != null) slShift.setValue(Math.round(svc.manualCenterShift * 100f) + 15);
+            if (slSharp != null) slSharp.setValue(Math.round(svc.sharpness * 100f));
+            if (slWidth != null) slWidth.setValue(Math.round(svc.screenWidth * 10f));
+            if (slDist != null) slDist.setValue(Math.round(svc.screenDistance * 10f));
+            if (slCurve != null) slCurve.setValue(Math.round(svc.screenCurvature * 100f));
+            if (slPitch != null) slPitch.setValue(Math.round(svc.screenPitchDeg) + 15);
+            if (slPredict != null) slPredict.setValue(Math.round(svc.predictLeadMs));
+            if (cbRequirePulsar != null) cbRequirePulsar.setChecked(svc.requirePulsar);
+            if (cbScreenInteract != null) cbScreenInteract.setChecked(svc.screenInteract);
+            if (cbDist != null) cbDist.setChecked(svc.enableDistortion);
+            if (cbStab != null) cbStab.setChecked(svc.stabilizationEnabled);
+            if (cbRollLock != null) cbRollLock.setChecked(svc.rollLock);
+            if (cbDim != null) cbDim.setChecked(svc.cinemaDim < 0.5f);
+            if (cbPhoneCrop169 != null) cbPhoneCrop169.setChecked(svc.phoneCrop169);
+            if (cbPhoneSwapEyes != null) cbPhoneSwapEyes.setChecked(svc.phoneSwapEyes);
+            if (cbSwapEyes != null) cbSwapEyes.setChecked(svc.cinemaSwapEyes);
+        } finally {
+            syncingUi = false;
+        }
+    }
+
+    private void updatePhoneTheaterButton(boolean on) {
+        if (btnPhoneTheater == null) return;
+        btnPhoneTheater.setText(on ? "🎬 巨幕: 开" : "🎬 影院巨幕");
+        btnPhoneTheater.setTextColor(on ? BG_DARK : TEXT_HI);
+        btnPhoneTheater.setBackground(pillBg(on ? ACCENT : BTN_BG, on ? ACCENT : BTN_STROKE, 10));
     }
 
     private void runSvc(SvcOp op) {
@@ -1866,8 +2136,8 @@ public final class MainActivity extends Activity {
                 tv.setText(label + ": " + fmt.format(v));
                 if (!syncingUi) cb.accept(v);
             }
-            @Override public void onStartTrackingTouch(SeekBar s) {}
-            @Override public void onStopTrackingTouch(SeekBar s) {}
+            @Override public void onStartTrackingTouch(SeekBar s) { userDraggingSlider = true; }
+            @Override public void onStopTrackingTouch(SeekBar s) { userDraggingSlider = false; }
         });
         l.addView(tv);
         l.addView(sb);

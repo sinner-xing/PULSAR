@@ -15,27 +15,63 @@ static constexpr int kSlotHud    = 4;
 static constexpr int kMaxWindows = 5;
 
 enum StereoMode : int {
-    STEREO_2D       = 0,
-    STEREO_HALF_SBS = 1,
-    STEREO_FULL_SBS = 2,
-    STEREO_HALF_OU  = 3,
-    STEREO_FULL_OU  = 4,
-    STEREO_VR180    = 5,
-    STEREO_VR360    = 6,
-    STEREO_VR360_OU = 7,
+    STEREO_2D              = 0,
+    STEREO_HALF_SBS        = 1,
+    STEREO_FULL_SBS        = 2,
+    STEREO_HALF_OU         = 3,
+    STEREO_FULL_OU         = 4,
+    STEREO_VR180           = 5,  // 180 deg Equirect SBS 3D
+    STEREO_VR360           = 6,  // 360 deg Equirect 2D Mono
+    STEREO_VR360_OU        = 7,  // 360 deg Equirect Over-Under 3D
+    STEREO_VR180_2D        = 8,  // 180 deg Equirect 2D Mono
+    STEREO_VR180_OU        = 9,  // 180 deg Equirect Over-Under 3D
+    STEREO_VR360_SBS       = 10, // 360 deg Equirect SBS 3D
+    STEREO_FISHEYE_180_2D  = 11, // 180 deg Equidistant Fisheye 2D Mono
+    STEREO_FISHEYE_180_SBS = 12, // 180 deg Dual-Fisheye SBS 3D (Bilibili / Canon / Insta360)
+    STEREO_FISHEYE_180_OU  = 13, // 180 deg Dual-Fisheye Over-Under 3D
+    STEREO_EAC_360_2D      = 14, // 360 deg YouTube 3x2 Equi-Angular Cubemap 2D
+    STEREO_EAC_360_SBS     = 15, // 360 deg YouTube 3x2 EAC SBS 3D
+    STEREO_EAC_360_OU      = 16, // 360 deg YouTube 3x2 EAC Over-Under 3D
 };
 
-inline bool isSphereStereoMode(int stereoMode) {
-    return stereoMode >= STEREO_VR180;
+inline bool isFisheye180StereoMode(int stereoMode) {
+    return stereoMode >= STEREO_FISHEYE_180_2D && stereoMode <= STEREO_FISHEYE_180_OU;
+}
+
+inline bool isEac360StereoMode(int stereoMode) {
+    return stereoMode >= STEREO_EAC_360_2D && stereoMode <= STEREO_EAC_360_OU;
+}
+
+inline bool isHalf180StereoMode(int stereoMode) {
+    return stereoMode == STEREO_VR180 || stereoMode == STEREO_VR180_2D || stereoMode == STEREO_VR180_OU
+        || isFisheye180StereoMode(stereoMode);
 }
 
 inline bool isFull360StereoMode(int stereoMode) {
-    return stereoMode == STEREO_VR360 || stereoMode == STEREO_VR360_OU;
+    return stereoMode == STEREO_VR360 || stereoMode == STEREO_VR360_OU || stereoMode == STEREO_VR360_SBS
+        || isEac360StereoMode(stereoMode);
+}
+
+inline bool isSphereStereoMode(int stereoMode) {
+    return isHalf180StereoMode(stereoMode) || isFull360StereoMode(stereoMode);
+}
+
+inline bool isSbsStereoMode(int stereoMode) {
+    return stereoMode == STEREO_HALF_SBS || stereoMode == STEREO_FULL_SBS
+        || stereoMode == STEREO_VR180 || stereoMode == STEREO_VR360_SBS
+        || stereoMode == STEREO_FISHEYE_180_SBS || stereoMode == STEREO_EAC_360_SBS;
+}
+
+inline bool isOuStereoMode(int stereoMode) {
+    return stereoMode == STEREO_HALF_OU || stereoMode == STEREO_FULL_OU
+        || stereoMode == STEREO_VR180_OU || stereoMode == STEREO_VR360_OU
+        || stereoMode == STEREO_FISHEYE_180_OU || stereoMode == STEREO_EAC_360_OU;
 }
 
 struct SpatialWindow {
     bool visible = false;
     bool hasFrame = false;
+    unsigned int sourceRevision = 0; // Distinguish different sources reusing the same OES slot.
     unsigned int oesTexId = 0;
     int texW = 1920;
     int texH = 1080;
@@ -86,6 +122,17 @@ struct SpatialWindow {
         return (v >= 1.005f && v <= 1.105f && std::fabs(u - 0.5f) <= halfU);
     }
 
+    // External floating top drag-handle strip located strictly OUTSIDE/ABOVE the screen (v in [-0.105, -0.005]).
+    static bool isInExternalTopBar(float u, float v, float aspect) {
+        float safeAspect = std::max(0.45f, std::min(2.5f, aspect));
+        float halfU = std::max(0.12f, std::min(0.24f, 0.24f / safeAspect));
+        return (v >= -0.105f && v <= -0.005f && std::fabs(u - 0.5f) <= halfU);
+    }
+
+    static bool isInExternalDragBar(float u, float v, float aspect) {
+        return isInExternalBottomBar(u, v, aspect) || isInExternalTopBar(u, v, aspect);
+    }
+
     // External 4-corner resize/depth handle zones located strictly OUTSIDE [0, 1] x [0, 1].
     // Returns -1 = none, 0 = TL, 1 = TR, 2 = BL, 3 = BR.
     static int detectExternalCorner(float u, float v, float aspect) {
@@ -114,6 +161,15 @@ struct SpatialWindow {
         return effectiveWidth() / std::max(0.25f, aspect);
     }
 
+    // Equal angular spacing for rectangular VR180. Fisheye already maps a full circle.
+    float sphereVerticalFov() const {
+        if (!isHalf180StereoMode(stereoMode) || isFisheye180StereoMode(stereoMode)) return PI;
+        float eyeAspect = (texW * cropScaleX) / (texH * cropScaleY);
+        if (isSbsStereoMode(stereoMode)) eyeAspect *= 0.5f;
+        if (isOuStereoMode(stereoMode)) eyeAspect *= 2.f;
+        return PI / std::max(1.f, eyeAspect);
+    }
+
     float effectiveDistance() const {
         float minD = isHud ? 1.05f : 1.20f;
         float maxD = isHud ? 3.20f : kMaxContentDistance;
@@ -128,10 +184,17 @@ struct SpatialWindow {
     void resetDrag() {
         dragYawDeg = 0.0f;
         dragPitchDeg = 0.0f;
-        dragDistOffset = 0.0f;
+        worldOffset = {0.0f, 0.0f, 0.0f};
+        if (isHud) {
+            dragDistOffset = 0.0f;
+        }
         grabbed = false;
         resizing = false;
         resizeCorner = -1;
+    }
+
+    void resetDistanceOffset() {
+        dragDistOffset = 0.0f;
     }
 
     void resetScale() {
@@ -143,6 +206,13 @@ struct SpatialWindow {
         float y = yawDeg + dragYawDeg + (followHead ? gimbalYawDeg : 0.0f);
         float p = pitchDeg + dragPitchDeg + (followHead ? gimbalPitchDeg : 0.0f);
         p = std::max(-65.0f, std::min(80.0f, p));
+        return Quat::fromEulerYXZ(y * DEG2RAD, p * DEG2RAD, 0.0f);
+    }
+
+    // Orientation for VR180/VR360 spheres: honors lying-down pitch & yaw offset without head-follow lock
+    Quat sphereOrientation() const {
+        float y = yawDeg + dragYawDeg;
+        float p = std::max(-65.0f, std::min(80.0f, pitchDeg + dragPitchDeg));
         return Quat::fromEulerYXZ(y * DEG2RAD, p * DEG2RAD, 0.0f);
     }
 
@@ -193,7 +263,7 @@ struct SpatialWindow {
             float u = p.x / w + 0.5f;
             float v = 0.5f - p.y / h;
             bool inScreen = (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f);
-            bool inExtHandle = allowExtBar && (isInExternalBottomBar(u, v, aspect) || detectExternalCorner(u, v, aspect) >= 0);
+            bool inExtHandle = allowExtBar && (isInExternalDragBar(u, v, aspect) || detectExternalCorner(u, v, aspect) >= 0);
             if (!inScreen && !inExtHandle) return -1.0f;
             outU = u; outV = v;
             outWorldHit = ctr + q.rotate(p);
@@ -219,7 +289,7 @@ struct SpatialWindow {
             float u = (theta * R) / w + 0.5f;
             float v = 0.5f - p.y / h;
             bool inScreen = (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f);
-            bool inExtHandle = allowExtBar && (isInExternalBottomBar(u, v, aspect) || detectExternalCorner(u, v, aspect) >= 0);
+            bool inExtHandle = allowExtBar && (isInExternalDragBar(u, v, aspect) || detectExternalCorner(u, v, aspect) >= 0);
             if (inScreen || inExtHandle) {
                 if (bestT < 0.0f || t < bestT) {
                     bestT = t;

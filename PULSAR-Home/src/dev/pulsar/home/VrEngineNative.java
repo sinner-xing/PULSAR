@@ -14,19 +14,123 @@ public final class VrEngineNative {
     public static final int SLOT_HUD        = 4;
     public static final int MAX_WINDOWS     = 5;
 
-    public static final int STEREO_2D       = 0;
-    public static final int STEREO_HALF_SBS = 1;
-    public static final int STEREO_FULL_SBS = 2;
-    public static final int STEREO_HALF_OU  = 3;
-    public static final int STEREO_FULL_OU  = 4;
-    public static final int STEREO_VR180    = 5;
-    public static final int STEREO_VR360    = 6;
-    public static final int STEREO_VR360_OU = 7;
+    public static final int STEREO_2D              = 0;
+    public static final int STEREO_HALF_SBS        = 1;
+    public static final int STEREO_FULL_SBS        = 2;
+    public static final int STEREO_HALF_OU         = 3;
+    public static final int STEREO_FULL_OU         = 4;
+    public static final int STEREO_VR180           = 5;  // 180 deg Equirect SBS 3D
+    public static final int STEREO_VR360           = 6;  // 360 deg Equirect 2D Mono
+    public static final int STEREO_VR360_OU        = 7;  // 360 deg Equirect Over-Under 3D
+    public static final int STEREO_VR180_2D        = 8;  // 180 deg Equirect 2D Mono
+    public static final int STEREO_VR180_OU        = 9;  // 180 deg Equirect Over-Under 3D
+    public static final int STEREO_VR360_SBS       = 10; // 360 deg Equirect SBS 3D
+    public static final int STEREO_FISHEYE_180_2D  = 11; // 180 deg Equidistant Fisheye 2D
+    public static final int STEREO_FISHEYE_180_SBS = 12; // 180 deg Dual-Fisheye SBS 3D
+    public static final int STEREO_FISHEYE_180_OU  = 13; // 180 deg Dual-Fisheye OU 3D
+    public static final int STEREO_EAC_360_2D      = 14; // 360 deg YouTube 3x2 EAC 2D
+    public static final int STEREO_EAC_360_SBS     = 15; // 360 deg YouTube 3x2 EAC SBS 3D
+    public static final int STEREO_EAC_360_OU      = 16; // 360 deg YouTube 3x2 EAC OU 3D
+    public static final int STEREO_MAX             = 16;
+
+    // video2webxr-style two-axis projection + stereo layout decomposition
+    public static final int PROJ_FLAT        = 0;
+    public static final int PROJ_180         = 1;
+    public static final int PROJ_FISHEYE_180 = 2;
+    public static final int PROJ_360         = 3;
+    public static final int PROJ_EAC_360     = 4;
+
+    public static final int LAYOUT_2D  = 0;
+    public static final int LAYOUT_SBS = 1;
+    public static final int LAYOUT_OU  = 2;
+
+    public static int projectionOf(int stereoMode) {
+        if (stereoMode == STEREO_VR180 || stereoMode == STEREO_VR180_2D || stereoMode == STEREO_VR180_OU) {
+            return PROJ_180;
+        }
+        if (stereoMode >= STEREO_FISHEYE_180_2D && stereoMode <= STEREO_FISHEYE_180_OU) {
+            return PROJ_FISHEYE_180;
+        }
+        if (stereoMode == STEREO_VR360 || stereoMode == STEREO_VR360_OU || stereoMode == STEREO_VR360_SBS) {
+            return PROJ_360;
+        }
+        if (stereoMode >= STEREO_EAC_360_2D && stereoMode <= STEREO_EAC_360_OU) {
+            return PROJ_EAC_360;
+        }
+        return PROJ_FLAT;
+    }
+
+    public static int layoutOf(int stereoMode) {
+        if (stereoMode == STEREO_HALF_SBS || stereoMode == STEREO_FULL_SBS
+                || stereoMode == STEREO_VR180 || stereoMode == STEREO_VR360_SBS
+                || stereoMode == STEREO_FISHEYE_180_SBS || stereoMode == STEREO_EAC_360_SBS) {
+            return LAYOUT_SBS;
+        }
+        if (stereoMode == STEREO_HALF_OU || stereoMode == STEREO_FULL_OU
+                || stereoMode == STEREO_VR180_OU || stereoMode == STEREO_VR360_OU
+                || stereoMode == STEREO_FISHEYE_180_OU || stereoMode == STEREO_EAC_360_OU) {
+            return LAYOUT_OU;
+        }
+        return LAYOUT_2D;
+    }
+
+    public static boolean isFullAspect3d(int stereoMode) {
+        return stereoMode == STEREO_FULL_SBS || stereoMode == STEREO_FULL_OU;
+    }
+
+    public static int combineStereoMode(int proj, int layout, boolean fullAspect) {
+        if (proj == PROJ_180) {
+            if (layout == LAYOUT_SBS) return STEREO_VR180;
+            if (layout == LAYOUT_OU)  return STEREO_VR180_OU;
+            return STEREO_VR180_2D;
+        }
+        if (proj == PROJ_FISHEYE_180) {
+            if (layout == LAYOUT_SBS) return STEREO_FISHEYE_180_SBS;
+            if (layout == LAYOUT_OU)  return STEREO_FISHEYE_180_OU;
+            return STEREO_FISHEYE_180_2D;
+        }
+        if (proj == PROJ_360) {
+            if (layout == LAYOUT_SBS) return STEREO_VR360_SBS;
+            if (layout == LAYOUT_OU)  return STEREO_VR360_OU;
+            return STEREO_VR360;
+        }
+        if (proj == PROJ_EAC_360) {
+            if (layout == LAYOUT_SBS) return STEREO_EAC_360_SBS;
+            if (layout == LAYOUT_OU)  return STEREO_EAC_360_OU;
+            return STEREO_EAC_360_2D;
+        }
+        if (layout == LAYOUT_SBS) return fullAspect ? STEREO_FULL_SBS : STEREO_HALF_SBS;
+        if (layout == LAYOUT_OU)  return fullAspect ? STEREO_FULL_OU : STEREO_HALF_OU;
+        return STEREO_2D;
+    }
+
+    public static String stereoShortName(int stereoMode) {
+        switch (stereoMode) {
+            case STEREO_HALF_SBS:        return "平面·半SBS";
+            case STEREO_FULL_SBS:        return "平面·全SBS";
+            case STEREO_HALF_OU:         return "平面·半OU";
+            case STEREO_FULL_OU:         return "平面·全OU";
+            case STEREO_VR180:           return "180°·左右3D";
+            case STEREO_VR180_2D:        return "180°·2D";
+            case STEREO_VR180_OU:        return "180°·上下3D";
+            case STEREO_FISHEYE_180_2D:  return "鱼眼180°·2D";
+            case STEREO_FISHEYE_180_SBS: return "鱼眼180°·左右3D";
+            case STEREO_FISHEYE_180_OU:  return "鱼眼180°·上下3D";
+            case STEREO_VR360:           return "360°·2D";
+            case STEREO_VR360_SBS:       return "360°·左右3D";
+            case STEREO_VR360_OU:        return "360°·上下3D";
+            case STEREO_EAC_360_2D:      return "EAC360°·2D";
+            case STEREO_EAC_360_SBS:     return "EAC360°·左右3D";
+            case STEREO_EAC_360_OU:      return "EAC360°·上下3D";
+            default:                     return "2D";
+        }
+    }
 
     public static native long create();
-    public static native boolean initSurface(Surface surface, int width, int height);
+    public static native boolean initSurface(Surface surface, int width, int height, android.content.res.AssetManager assets);
     public static native void releaseSurface();
     public static native int getWindowTexture(int slot);
+    static native byte[] readStereoProbe(int slot);
     public static native void setWindowTexMatrix(int slot, float[] matrix16, boolean hasFrame);
     public static native void configureWindow(
         int slot, boolean visible, float yawDeg, float pitchDeg,
@@ -52,8 +156,11 @@ public final class VrEngineNative {
     public static native void setHudButtonRects(float[] rects);
     /** Resets 4-corner resize multipliers back to 1.0 (used on factory reset / explicit width change). */
     public static native void resetWindowScales();
+    /** Resets ray-drag distance offsets back to 0.0 (used on factory reset / explicit distance change). */
+    public static native void resetWindowDistanceOffsets();
     public static native void notifyPointerActivity();
     public static native void endExternalSession();
+    public static native void endExternalGestureSession();
     public static final int CLICK_NONE  = -1;
     public static final int CLICK_OK    = 0;
     public static final int CLICK_DRAG  = 1;
@@ -77,6 +184,20 @@ public final class VrEngineNative {
                                                    float qx, float qy, float qz, float qw,
                                                    float px, float py, float pz);
     public static native void setExternalHandStates(int h0State, int h1State);
+    /**
+     * Feeds one bare-hand update from PLSH v1 (CTRL_GESTURE mode only).
+     * Returns +1 on pinch press edge, -1 on pinch release edge, 0 otherwise.
+     */
+    public static native int feedExternalBareHand(int handIdx, boolean valid, long deviceNs,
+                                                  int gestureFlags, float pinchStrength, float confidence,
+                                                  float aimOx, float aimOy, float aimOz,
+                                                  float aimDx, float aimDy, float aimDz,
+                                                  float[] joints63);
+    /**
+     * Atomically evaluates per-hand bare-hand pinch press/release against that hand's ray & cursor.
+     * Returns float[11]: [outcome, slot, u, v, pressSlot, pressU, pressV, visSlot, visU, visV, holdMs].
+     */
+    public static native float[] handleGesturePinch(int handIdx, boolean pressed);
     public static final int CTRL_GAZE      = 0;
     public static final int CTRL_CF20      = 1;
     public static final int CTRL_GESTURE   = 2;
@@ -97,7 +218,8 @@ public final class VrEngineNative {
     public static native float[] getImuDebug();
     public static native int[] consumeRenderStats();
     public static native void recenter();
-    public static native void renderFrame(float dtSec);
+    public static native int renderFrame(float dtSec, int depthMode, int strength, int position);
+    static native float getDepthInset(int slot);
     public static native float[] getHoveredHit();
     /** Returns float[3]: [hovered(1/0), u, v] specifically for the given window slot. */
     public static native float[] getWindowHoveredHit(int slot);

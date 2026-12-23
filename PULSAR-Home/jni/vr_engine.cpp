@@ -24,6 +24,7 @@ typedef EGLBoolean (EGLAPIENTRYP PFNEGLGETNEXTFRAMEIDANDROIDPROC)(EGLDisplay dpy
 typedef EGLBoolean (EGLAPIENTRYP PFNEGLGETFRAMETIMESTAMPSANDROIDPROC)(EGLDisplay dpy, EGLSurface surface, EGLuint64KHR frameId, EGLint numTimestamps, const EGLint* timestamps, EGLnsecsANDROID* values);
 #endif
 #include <android/log.h>
+#include <android/asset_manager_jni.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
 
@@ -41,11 +42,14 @@ typedef EGLBoolean (EGLAPIENTRYP PFNEGLGETFRAMETIMESTAMPSANDROIDPROC)(EGLDisplay
 #include "click_state.h"
 #include "controller_model.h"
 #include "cv10_optics.h"
+#include "fsr1.h"
 #include "external_pose_state.h"
+#include "gesture_state.h"
 #include "imu_fusion.h"
 #include "math3d.h"
 #include "pulsar_6dof.h"
 #include "spatial_window.h"
+#include "screen_depth.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  "PulsarHome", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "PulsarHome", __VA_ARGS__)
@@ -76,8 +80,8 @@ static constexpr const char* kDomeFrag = R"GLSL(#version 300 es
 precision highp float;
 in vec3 vDir;
 out vec4 fragColor;
-uniform float uTime;
-uniform float uDim; // 1.0 = full Cosmic Observatory home, 0.08 = dark cinema mode
+uniform float uTime; // kept for uniform compatibility; sky is intentionally 100% STATIC (zero motion/dizziness)
+uniform float uDim;  // 1.0 = full Milky Way observatory, 0.14 = dark cinema, 0.0 = pure dark void
 
 float sq(float x) { return x * x; }
 
@@ -87,15 +91,45 @@ float hash31(vec3 p) {
     return fract((p.x + p.y) * p.z);
 }
 
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float vnoise2(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// Lightweight 3-octave static FBM for galactic clouds and dark dust lanes
+float fbm3(vec2 p) {
+    float v = 0.0;
+    float a = 0.52;
+    mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+    for (int i = 0; i < 3; ++i) {
+        v += a * vnoise2(p);
+        p = rot * p * 2.07 + vec2(17.1, 31.7);
+        a *= 0.48;
+    }
+    return v;
+}
+
 // Smooth 360-deg periodic mountain ridge silhouette (zero seams, zero texture fetches)
 float mountainRidge(float ang, float seed) {
     float h = 0.0;
-    h += 0.044 * sin(ang * 2.0 + seed * 1.3);
-    h += 0.030 * cos(ang * 5.0 - seed * 2.1);
-    h += 0.018 * sin(ang * 9.0 + seed * 0.7);
-    h += 0.011 * cos(ang * 15.0 + seed * 3.4);
-    h += 0.006 * sin(ang * 25.0 - seed * 1.9);
-    return max(0.008, 0.052 + h);
+    h += 0.036 * sin(ang * 2.0 + seed * 1.3);
+    h += 0.024 * cos(ang * 5.0 - seed * 2.1);
+    h += 0.014 * sin(ang * 9.0 + seed * 0.7);
+    h += 0.008 * cos(ang * 15.0 + seed * 3.4);
+    h += 0.004 * sin(ang * 25.0 - seed * 1.9);
+    return max(0.006, 0.042 + h);
 }
 
 void main() {
@@ -103,115 +137,127 @@ void main() {
     float y = d.y;
     float ang = atan(d.z, d.x);
 
-    // 1. Rich 4-stop Twilight-to-Cosmos Observatory sky gradient
-    vec3 zenith  = vec3(0.014, 0.024, 0.068);
-    vec3 midSky  = vec3(0.036, 0.068, 0.155);
-    vec3 horizon = vec3(0.095, 0.152, 0.255);
-    vec3 warmRim = vec3(0.220, 0.165, 0.240);
-    vec3 abyss   = vec3(0.012, 0.022, 0.046);
+    // 1. Deep velvety cosmic indigo-obsidian sky gradient (zero motion)
+    vec3 zenith  = vec3(0.007, 0.011, 0.028);
+    vec3 midSky  = vec3(0.016, 0.026, 0.058);
+    vec3 horizon = vec3(0.038, 0.056, 0.104);
+    vec3 abyss   = vec3(0.006, 0.009, 0.022);
 
     vec3 col;
     if (y >= 0.0) {
-        float t1 = smoothstep(0.0, 0.28, y);
-        float t2 = pow(clamp(y, 0.0, 1.0), 0.58);
+        float t1 = smoothstep(0.0, 0.26, y);
+        float t2 = pow(clamp(y, 0.0, 1.0), 0.56);
         col = mix(horizon, midSky, t1);
         col = mix(col, zenith, t2);
-        // Subtle twilight horizon band glow
-        float hGlow = exp(-sq((y - 0.02) * 14.0));
-        col += warmRim * hGlow * 0.34;
+        // Subtle cool-indigo twilight horizon glow
+        float hGlow = exp(-sq((y - 0.015) * 16.0));
+        col += vec3(0.055, 0.068, 0.115) * hGlow * 0.45;
     } else {
-        col = mix(horizon * 0.62, abyss, pow(clamp(-y, 0.0, 1.0), 0.42));
+        col = mix(horizon * 0.52, abyss, pow(clamp(-y, 0.0, 1.0), 0.45));
     }
 
-    // 2. Diagonal Milky Way galactic nebula band
+    // 2. Refined 100% STATIC Milky Way Galaxy spanning across the upper sky
+    float galBandMask = 0.0;
+    if (y > -0.04) {
+        // Tilted galactic frame sweeping diagonally across the front sky (upper-left core framing the giant screen)
+        vec3 galNormal = normalize(vec3(-0.46, 0.78, 0.42));
+        vec3 galX = normalize(cross(vec3(0.0, 1.0, 0.0), galNormal));
+        vec3 galY = normalize(cross(galNormal, galX));
+        vec3 coreWish = normalize(vec3(-0.62, 0.24, -0.75));
+        vec3 galCoreDir = normalize(coreWish - galNormal * dot(coreWish, galNormal));
+
+        float galLat = dot(d, galNormal);
+        float galLon = atan(dot(d, galX), dot(d, galY));
+        vec2 gUv = vec2(galLon * 2.4, galLat * 5.8);
+
+        float cloudA = fbm3(gUv + vec2(1.3, 0.7));
+        float cloudB = fbm3(gUv * 1.9 + vec2(cloudA * 1.4, -2.1));
+        float coreAlign = pow(clamp(dot(d, galCoreDir) * 0.5 + 0.5, 0.0, 1.0), 4.0);
+        float aboveFade = smoothstep(-0.02, 0.16, y);
+
+        float bandBroad = exp(-sq(galLat * 3.0));
+        float bandTight = exp(-sq(galLat * 7.8));
+        float bandCore  = exp(-sq(galLat * 10.5)) * (0.40 + 1.45 * coreAlign);
+
+        // Dark carbonaceous dust rift splitting the Milky Way core & arm
+        float riftNoise = fbm3(vec2(galLon * 4.2 + 3.7, galLat * 9.5 + cloudA * 0.9));
+        float rift = exp(-sq((galLat - (riftNoise - 0.5) * 0.085) * 18.0)) * smoothstep(0.35, 0.70, riftNoise);
+
+        vec3 outerNeb  = vec3(0.068, 0.084, 0.175); // Violet-indigo outer nebula halo
+        vec3 starCloud = vec3(0.185, 0.230, 0.355); // Silver-sapphire star clouds
+        vec3 coreWarm  = vec3(0.42,  0.305, 0.205); // Warm champagne-amber galactic core
+
+        vec3 mw = outerNeb * bandBroad * (0.48 + 0.90 * cloudA) * 0.68
+                + starCloud * bandTight * (0.32 + 1.18 * cloudB) * 0.90
+                + coreWarm * bandCore * (0.45 + 0.85 * cloudA * cloudB) * 0.98;
+        mw *= (1.0 - clamp(rift * 0.76, 0.0, 0.76));
+        col += mw * aboveFade;
+        galBandMask = bandBroad * aboveFade;
+    }
+
+    // 3. Three-layer 100% STATIC crisp astrophotography starfield (zero twinkle / zero rotation)
     if (y > 0.01) {
-        vec3 galNormal = normalize(vec3(0.42, 0.54, -0.73));
-        float galDist = abs(dot(d, galNormal));
-        float galBand = exp(-sq(galDist * 4.5)) * smoothstep(0.02, 0.28, y);
-        float dust = 0.65 + 0.35 * sin(ang * 7.0 + y * 11.0) * cos(ang * 4.0 - y * 6.0);
-        col += vec3(0.065, 0.088, 0.165) * galBand * dust * 0.52;
-    }
+        float skyFade = smoothstep(0.01, 0.15, y);
 
-    // 3. Dual layered volumetric flowing aurora curtains (emerald-cyan + ethereal violet)
-    if (y > 0.02) {
-        float w1 = sin(ang * 2.5 + uTime * 0.14) * 0.08 + cos(ang * 4.5 - uTime * 0.09) * 0.04;
-        float rays1 = 0.55 + 0.45 * sin(ang * 14.0 + uTime * 0.35 + sin(ang * 5.0) * 1.6);
-        float band1 = exp(-sq((y - 0.26 - w1) * 7.2)) * smoothstep(0.04, 0.20, y);
-        col += vec3(0.05, 0.42, 0.44) * band1 * rays1 * 0.44;
-
-        float w2 = cos(ang * 3.0 - uTime * 0.11) * 0.07 + sin(ang * 6.0 + uTime * 0.08) * 0.03;
-        float rays2 = 0.55 + 0.45 * cos(ang * 11.0 - uTime * 0.25);
-        float band2 = exp(-sq((y - 0.36 - w2) * 6.4)) * smoothstep(0.08, 0.26, y);
-        col += vec3(0.22, 0.15, 0.52) * band2 * rays2 * 0.32;
-    }
-
-    // 4. Two-layer crisp colored pinpoint starfield (bright hero stars + dense cosmic dust)
-    if (y > 0.02) {
-        float skyFade = smoothstep(0.02, 0.18, y);
-
-        // Layer A: Bright hero stars with realistic warm/cool tint
-        vec3 p1 = d * 125.0;
+        // Layer A: Planck-tinted hero stars with crisp optical airy halo
+        vec3 p1 = d * 128.0;
         vec3 c1 = floor(p1);
         float h1 = hash31(c1);
-        if (h1 > 0.988) {
+        if (h1 > 0.989) {
             vec3 j1 = vec3(hash31(c1 + 11.7), hash31(c1 + 29.3), hash31(c1 + 53.1)) * 0.5 + 0.25;
             float dist1 = length(fract(p1) - j1);
-            float star1 = smoothstep(0.17, 0.015, dist1);
-            float halo1 = smoothstep(0.38, 0.04, dist1) * 0.25;
-            float tw1 = 0.76 + 0.24 * sin(uTime * 2.1 + h1 * 180.0);
+            float star1 = smoothstep(0.15, 0.012, dist1);
+            float halo1 = smoothstep(0.36, 0.03, dist1) * 0.20;
             float temp = hash31(c1 + 71.9);
-            vec3 sCol = mix(vec3(0.76, 0.88, 1.0), vec3(1.0, 0.92, 0.78), temp);
-            float mag = (h1 - 0.988) / 0.012;
-            col += sCol * (star1 + halo1) * (0.45 + 0.75 * mag) * tw1 * skyFade;
+            vec3 sCol = mix(vec3(0.76, 0.88, 1.0), vec3(1.0, 0.90, 0.74), temp);
+            float mag = (h1 - 0.989) / 0.011;
+            col += sCol * (star1 + halo1) * (0.42 + 0.78 * mag) * skyFade;
         }
 
-        // Layer B: Fine high-PPI background star dust (quantizes <1/255 in dark cinema mode uDim < 0.20)
-        if (uDim >= 0.20) {
-            vec3 p2 = d * 225.0;
+        // Layer B: Fine stars concentrated along the Milky Way band
+        if (uDim >= 0.12) {
+            vec3 p2 = d * 240.0;
             vec3 c2 = floor(p2);
             float h2 = hash31(c2 + 97.3);
-            if (h2 > 0.984) {
+            float thresh2 = mix(0.986, 0.962, galBandMask);
+            if (h2 > thresh2) {
                 vec3 j2 = vec3(hash31(c2 + 19.1), hash31(c2 + 41.7), hash31(c2 + 63.5)) * 0.5 + 0.25;
                 float dist2 = length(fract(p2) - j2);
-                float star2 = smoothstep(0.15, 0.02, dist2);
-                col += vec3(0.72, 0.84, 0.98) * star2 * ((h2 - 0.984) / 0.016) * 0.58 * skyFade;
+                float star2 = smoothstep(0.14, 0.018, dist2);
+                float temp2 = hash31(c2 + 131.7);
+                vec3 sCol2 = mix(vec3(0.74, 0.84, 1.0), vec3(0.98, 0.88, 0.76), temp2 * 0.65);
+                col += sCol2 * star2 * ((h2 - thresh2) / (1.0 - thresh2)) * (0.48 + 0.45 * galBandMask) * skyFade;
+            }
+        }
+
+        // Layer C: Ultra-fine galactic stardust inside the Milky Way band
+        if (uDim >= 0.20 && galBandMask > 0.08) {
+            vec3 p3 = d * 360.0;
+            vec3 c3 = floor(p3);
+            float h3 = hash31(c3 + 211.1);
+            if (h3 > 0.955) {
+                vec3 j3 = vec3(hash31(c3 + 7.3), hash31(c3 + 23.9), hash31(c3 + 59.1)) * 0.5 + 0.25;
+                float dist3 = length(fract(p3) - j3);
+                float star3 = smoothstep(0.18, 0.02, dist3);
+                col += vec3(0.84, 0.88, 0.96) * star3 * galBandMask * 0.28 * skyFade;
             }
         }
     }
 
-    // 5. Soft glowing crescent moon off to upper-right (never intrudes behind main screen)
-    {
-        vec3 moonDir = normalize(vec3(0.56, 0.34, -0.75));
-        float mDot = dot(d, moonDir);
-        if (mDot > 0.96) {
-            float angDist = acos(clamp(mDot, -1.0, 1.0));
-            // Soft moonlight halo
-            float halo = exp(-angDist * 16.0) * 0.22 + exp(-angDist * 55.0) * 0.32;
-            col += vec3(0.68, 0.82, 1.0) * halo;
-            // Crisp lunar disc with gentle crescent shadow
-            float disc = smoothstep(0.0265, 0.0242, angDist);
-            vec3 shadowDir = normalize(moonDir + vec3(-0.016, 0.008, 0.0));
-            float sAng = acos(clamp(dot(d, shadowDir), -1.0, 1.0));
-            float cres = smoothstep(0.020, 0.025, sAng);
-            col = mix(col, vec3(0.95, 0.97, 1.0), disc * (0.14 + 0.86 * cres));
-        }
-    }
-
-    // 6. Distant layered alpine mountain silhouette & valley mist framing the horizon
-    if (y > -0.02 && y < 0.20) {
-        float farH = mountainRidge(ang + 0.8, 1.0) * 1.18 + 0.015;
-        float nearH = mountainRidge(ang, 2.7) * 0.88;
+    // 4. Quiet distant alpine silhouette & soft misty horizon (dark and refined)
+    if (y > -0.02 && y < 0.16) {
+        float farH = mountainRidge(ang + 0.8, 1.0) * 1.15 + 0.010;
+        float nearH = mountainRidge(ang, 2.7) * 0.82;
         float farMask = smoothstep(farH + 0.004, farH - 0.003, y);
         float nearMask = smoothstep(nearH + 0.003, nearH - 0.002, y);
 
-        vec3 farCol  = mix(vec3(0.030, 0.052, 0.105), vec3(0.055, 0.095, 0.165), smoothstep(0.0, farH, y));
-        vec3 nearCol = mix(vec3(0.016, 0.026, 0.054), vec3(0.032, 0.052, 0.095), smoothstep(0.0, nearH, y));
-        col = mix(col, farCol, farMask * 0.86);
+        vec3 farCol  = mix(vec3(0.016, 0.024, 0.048), vec3(0.028, 0.042, 0.078), smoothstep(0.0, farH, y));
+        vec3 nearCol = mix(vec3(0.008, 0.012, 0.026), vec3(0.015, 0.023, 0.044), smoothstep(0.0, nearH, y));
+        col = mix(col, farCol, farMask * 0.88);
         col = mix(col, nearCol, nearMask);
 
-        // Soft luminous twilight mist hugging mountain bases at horizon
-        float mist = exp(-sq(max(0.0, y) * 26.0)) * smoothstep(-0.02, 0.005, y);
-        col += vec3(0.075, 0.140, 0.215) * mist * 0.48;
+        float mist = exp(-sq(max(0.0, y) * 30.0)) * smoothstep(-0.02, 0.005, y);
+        col += vec3(0.036, 0.056, 0.095) * mist * 0.42;
     }
 
     // Alpha = 0.0 marks background sky so foreground HUD/laser alpha composites cleanly over direct screen layer
@@ -235,7 +281,7 @@ precision highp float;
 in vec3 vWorld;
 out vec4 fragColor;
 uniform float uDim;
-uniform float uTime;
+uniform float uTime; // kept for uniform compatibility; floor/lake is intentionally 100% STATIC
 
 float sq(float x) { return x * x; }
 
@@ -247,50 +293,39 @@ void main() {
     float deckRadius = 2.55;
     float onDeck = smoothstep(deckRadius + 0.04, deckRadius - 0.03, dist);
 
-    // --- A. Brushed Obsidian Circular Observatory Terrace (dist <= 2.55m) ---
-    // Subtle dark architectural slate with fine radial seams and concentric rings
-    float radialSeam = smoothstep(0.996, 0.9995, abs(cos(ang * 6.0))) * smoothstep(0.55, 1.1, dist) * 0.28;
+    // --- A. Brushed Obsidian Circular Observatory Terrace (dist <= 2.55m, refined champagne/titanium-ice hairlines) ---
+    float radialSeam = smoothstep(0.9965, 0.9996, abs(cos(ang * 6.0))) * smoothstep(0.60, 1.15, dist) * 0.16;
     vec2 gFine = abs(fract(vWorld.xz * 2.0 - 0.5) - 0.5) / max(fwidth(vWorld.xz * 2.0), vec2(1e-4));
-    float fineGrid = (1.0 - min(min(gFine.x, gFine.y), 1.0)) * 0.11;
+    float fineGrid = (1.0 - min(min(gFine.x, gFine.y), 1.0)) * 0.055;
 
-    float innerRing = smoothstep(0.022, 0.0, abs(dist - 1.15));
-    float midRing   = smoothstep(0.012, 0.0, abs(dist - 1.85)) * 0.35;
-    float rimLed    = smoothstep(0.045, 0.0, abs(dist - 2.48));
-    float rimHalo   = exp(-sq((dist - 2.48) * 5.5)) * 0.38;
+    float innerRing = smoothstep(0.018, 0.0, abs(dist - 1.15));
+    float midRing   = smoothstep(0.010, 0.0, abs(dist - 1.85)) * 0.24;
+    float rimLine   = smoothstep(0.032, 0.0, abs(dist - 2.48));
+    float rimHalo   = exp(-sq((dist - 2.48) * 6.0)) * 0.20;
 
-    // Gentle cool cyan-blue ambient glow cast onto the deck in front of the user (under giant screen)
-    float screenBounce = exp(-sq(vWorld.x * 0.55)) * exp(-sq((vWorld.z + 1.65) * 0.65)) * 0.14;
+    // Gentle cool ambient reflection under main screen
+    float screenBounce = exp(-sq(vWorld.x * 0.55)) * exp(-sq((vWorld.z + 1.65) * 0.65)) * 0.08;
 
-    vec3 deckBase = mix(vec3(0.028, 0.038, 0.062), vec3(0.018, 0.026, 0.044), smoothstep(0.4, 2.5, dist));
+    vec3 deckBase = mix(vec3(0.020, 0.026, 0.042), vec3(0.012, 0.016, 0.028), smoothstep(0.4, 2.5, dist));
     vec3 deckCol = deckBase
-        + vec3(0.14, 0.42, 0.55) * (fineGrid + radialSeam)
-        + vec3(0.24, 0.84, 0.86) * (innerRing * 0.52 + midRing)
-        + vec3(0.28, 0.94, 0.88) * (rimLed * 0.85 + rimHalo)
-        + vec3(0.14, 0.38, 0.62) * screenBounce;
+        + vec3(0.28, 0.36, 0.48) * (fineGrid + radialSeam)
+        + vec3(0.62, 0.72, 0.84) * (innerRing * 0.26 + midRing)
+        + vec3(0.76, 0.72, 0.66) * (rimLine * 0.38 + rimHalo)
+        + vec3(0.18, 0.28, 0.46) * screenBounce;
 
-    // --- B. Tranquil Starlight Alpine Lake Reflection (dist > 2.55m) ---
-    vec3 waterCol = vec3(0.015, 0.026, 0.052);
-    if (uDim >= 0.20) {
-        float rip1 = sin(vWorld.x * 2.8 + vWorld.z * 1.6 + uTime * 0.65);
-        float rip2 = cos(vWorld.x * 1.9 - vWorld.z * 3.1 - uTime * 0.52);
-        float ripple = (rip1 + rip2) * 0.5;
-
-        // Reflected aurora shimmer + moonlight path over dark alpine water
-        float moonPath = exp(-sq(sin(ang - atan(-0.75, 0.56)) * 5.2)) * smoothstep(2.6, 8.0, dist);
-        float ripPos = max(0.0, ripple);
-        float sparkle = ripPos * ripPos * ripPos * ripPos * ripPos * (0.28 + 0.72 * moonPath);
-        float auroraRefl = (0.5 + 0.5 * sin(ang * 3.0 + uTime * 0.16 + ripple * 0.25)) * smoothstep(2.6, 11.0, dist);
-
-        waterCol += vec3(0.04, 0.22, 0.26) * auroraRefl * 0.32
-            + vec3(0.10, 0.11, 0.24) * (0.5 + 0.5 * rip2) * 0.18
-            + vec3(0.42, 0.62, 0.82) * (moonPath * 0.16 + sparkle * 0.22)
-            + vec3(0.18, 0.62, 0.64) * exp(-(dist - deckRadius) * 1.8) * 0.25; // Deck LED reflection on water!
+    // --- B. 100% STILL Dark Mirror Lake reflecting the static Milky Way sheen (dist > 2.55m) ---
+    vec3 waterCol = vec3(0.008, 0.012, 0.026);
+    if (uDim >= 0.16) {
+        float mwRefl = exp(-sq(sin(ang + 2.05) * 2.8)) * smoothstep(2.6, 12.0, dist);
+        float coreRefl = exp(-sq(sin(ang + 2.25) * 4.2)) * smoothstep(3.5, 16.0, dist);
+        waterCol += vec3(0.052, 0.072, 0.135) * mwRefl * 0.50
+            + vec3(0.135, 0.102, 0.072) * coreRefl * 0.36
+            + vec3(0.32, 0.30, 0.28) * exp(-(dist - deckRadius) * 2.2) * 0.14; // subtle terrace rim reflection
     }
 
-    // Blend terrace & lake, then dissolve smoothly into horizon mist
     vec3 col = mix(waterCol, deckCol, onDeck);
     float lakeFade = smoothstep(25.0, 4.5, dist);
-    float alpha = mix(lakeFade * 0.84, 0.94, onDeck);
+    float alpha = mix(lakeFade * 0.86, 0.95, onDeck);
 
     fragColor = vec4(col * uDim, alpha);
 }
@@ -308,16 +343,18 @@ void main() {
 }
 )GLSL";
 
-static constexpr const char* kWinFrag = R"GLSL(#version 300 es
+static constexpr const char* kFsrHeader = R"GLSL(#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
+)GLSL";
+
+static constexpr const char* kWinFrag = R"GLSL(
 in vec2 vUv;
 out vec4 fragColor;
 
-uniform samplerExternalOES uTex;
-uniform mat4 uTexMat;
+uniform float uSharpness;
 uniform int uHasFrame;
-uniform int uStereoMode; // 0=2D, 1=HalfSBS, 2=FullSBS, 3=HalfOU, 4=FullOU, 5=VR180, 6=VR360, 7=VR360_OU
+uniform int uStereoMode; // 0..4=Flat, 5/8/9=VR180 Equirect, 6/7/10=VR360 Equirect, 11..13=Fisheye180, 14..16=EAC360
 uniform int uEye;        // 0=Left, 1=Right
 uniform vec4 uUvCrop;    // (offX, offY, scaleX, scaleY)
 uniform float uHoverAlpha; // 0.0 = hidden (pure cinema), 0..1 = smoothly faded reticle
@@ -338,69 +375,177 @@ void overLayer(inout vec3 dstCol, inout float dstA, vec3 srcCol, float srcA) {
     dstA = newA;
 }
 
+// Exact SDF for a right-pointing equilateral triangle centered at origin (half-height = r * sqrt(3)/2)
+float sdRightTriangle(vec2 p, float r) {
+    const float k = sqrt(3.0);
+    // Rotate counter-clockwise 90 deg so upright equilateral triangle apex points right (+X)
+    vec2 q = vec2(-p.y, p.x);
+    q.x = abs(q.x) - r;
+    q.y = q.y + r / k;
+    if (q.x + k * q.y > 0.0) q = vec2(q.x - k * q.y, -k * q.x - q.y) * 0.5;
+    q.x -= clamp(q.x, -2.0 * r, 0.0);
+    return -length(q) * sign(q.y);
+}
+
 void main() {
     vec2 uv = vUv; // Android top-down UV: (0,0) top-left, (1,1) bottom-right (content mesh extends past [0,1] for external handles)
     vec2 sampleUv = clamp(uv, 0.0, 1.0);
-    if (uStereoMode == 1 || uStereoMode == 2 || uStereoMode == 5) {
-        // Side-by-side stereo split
-        sampleUv.x = sampleUv.x * 0.5 + (uEye == 1 ? 0.5 : 0.0);
-    } else if (uStereoMode == 3 || uStereoMode == 4 || uStereoMode == 7) {
-        // Over-under stereo split (including VR360 3D Top-Bottom)
-        sampleUv.y = sampleUv.y * 0.5 + (uEye == 1 ? 0.5 : 0.0);
+    vec2 cellMin = vec2(0.0), cellMax = vec2(1.0);
+    bool fisheyeOut = false;
+    if (uStereoMode >= 11 && uStereoMode <= 13) {
+        // 180-deg Equidistant Fisheye (dual-circle SBS/OU or mono fisheye)
+        const float kPi = 3.14159265;
+        float lon = (sampleUv.x - 0.5) * kPi;
+        float lat = (0.5 - sampleUv.y) * kPi;
+        float cl = cos(lat);
+        vec3 dir = vec3(cl * sin(lon), sin(lat), -cl * cos(lon));
+        float rho = length(dir.xy);
+        float theta = atan(rho, max(0.0, -dir.z));
+        float r = theta / (0.5 * kPi);
+        if (r > 1.0) {
+            fisheyeOut = true;
+        } else {
+            vec2 d2 = (rho > 1e-5) ? (vec2(dir.x, -dir.y) / rho) : vec2(0.0);
+            sampleUv = vec2(0.5) + d2 * (r * 0.5);
+        }
+    } else if (uStereoMode >= 14 && uStereoMode <= 16) {
+        // YouTube 3x2 Equi-Angular Cubemap (EAC 360)
+        const float kPi = 3.14159265;
+        float lon = (sampleUv.x - 0.5) * (2.0 * kPi);
+        float lat = (0.5 - sampleUv.y) * kPi;
+        float cl = cos(lat);
+        vec3 dir = vec3(cl * sin(lon), sin(lat), -cl * cos(lon));
+        vec3 ad = abs(dir);
+        float col = 1.0, row = 0.0, fu = 0.0, fv = 0.0;
+        if (ad.z >= ad.x && ad.z >= ad.y) {
+            if (dir.z <= 0.0) {
+                col = 1.0; row = 0.0; fu = dir.x / (-dir.z); fv = -dir.y / (-dir.z);
+            } else {
+                col = 1.0; row = 1.0; fu = dir.y / dir.z; fv = -dir.x / dir.z;
+            }
+        } else if (ad.x >= ad.y) {
+            if (dir.x <= 0.0) {
+                col = 0.0; row = 0.0; fu = -dir.z / (-dir.x); fv = -dir.y / (-dir.x);
+            } else {
+                col = 2.0; row = 0.0; fu = dir.z / dir.x; fv = -dir.y / dir.x;
+            }
+        } else {
+            if (dir.y >= 0.0) {
+                col = 2.0; row = 1.0; fu = -dir.z / dir.y; fv = -dir.x / dir.y;
+            } else {
+                col = 0.0; row = 1.0; fu = dir.z / (-dir.y); fv = -dir.x / (-dir.y);
+            }
+        }
+        vec2 face = vec2(atan(fu), atan(fv)) * (2.0 / kPi) + 0.5;
+        cellMin = vec2(col, row) / vec2(3.0, 2.0);
+        cellMax = cellMin + vec2(1.0/3.0, 0.5);
+        sampleUv = mix(cellMin, cellMax, face);
+        if (uStereoMode == 15) {
+            // EAC_LR: plugin maps bottom-up (u,v) -> (1-v,u) before splitting.
+            // SurfaceTexture receives top-down UVs here.
+            sampleUv = vec2(sampleUv.y, 1.0 - sampleUv.x);
+            vec2 oldMin = cellMin;
+            cellMin = vec2(cellMin.y, 1.0 - cellMax.x);
+            cellMax = vec2(cellMax.y, 1.0 - oldMin.x);
+        }
     }
-    sampleUv = uUvCrop.xy + sampleUv * uUvCrop.zw;
+    vec2 region = vec2(1.0);
+    if (uStereoMode == 1 || uStereoMode == 2 || uStereoMode == 5 || uStereoMode == 10
+            || uStereoMode == 12 || uStereoMode == 15) {
+        // Side-by-side stereo split (Flat SBS, VR180 SBS, VR360 SBS, Fisheye180 SBS, EAC360 SBS)
+        region.x = 0.5;
+    } else if (uStereoMode == 3 || uStereoMode == 4 || uStereoMode == 7 || uStereoMode == 9
+            || uStereoMode == 13 || uStereoMode == 16) {
+        // Over-under stereo split (Flat OU, VR180 OU, VR360 OU, Fisheye180 OU, EAC360 OU)
+        region.y = 0.5;
+    }
+    vec2 origin = uUvCrop.xy + float(uEye) * (1.0 - region) * uUvCrop.zw;
+    vec2 extent = region * uUvCrop.zw;
+    vec2 inset = (uStereoMode >= 14 ? vec2(2.0) : 4.0 * (1.0 - region)) / uTexSize;
+    vec2 lower = origin + cellMin * extent + inset;
+    vec2 upper = origin + cellMax * extent - inset;
+    if (uStereoMode >= 14) sampleUv = clamp(origin + sampleUv * extent, lower, upper);
+    else sampleUv = mix(lower, upper, sampleUv);
 
     float aspect = max(0.25, uAspect);
     vec2 sp = (uv - 0.5) * vec2(aspect, 1.0);
     float roomLight = smoothstep(0.18, 0.75, uDim);
 
+    // Derivatives are evaluated before the per-fragment fisheye mask.
+    vec2 dx = dFdx(sampleUv), dy = dFdy(sampleUv);
+    vec2 footprint = max(abs(dx), abs(dy)) * uTexSize;
     vec4 tex = vec4(0.0, 0.0, 0.0, 1.0);
     if (uHasFrame != 0) {
-        // SurfaceTexture transform expects GL bottom-up UV (y flipped)
-        vec4 t = uTexMat * vec4(sampleUv.x, 1.0 - sampleUv.y, 0.0, 1.0);
-        tex = texture(uTex, t.xy);
-        if (uIsHud == 0) {
-            // 4-tap RGSS + subtle luma CAS sharpening for secondary windows & VR180/VR360
-            vec2 dx = clamp(dFdx(t.xy), vec2(-0.003), vec2(0.003));
-            vec2 dy = clamp(dFdy(t.xy), vec2(-0.003), vec2(0.003));
-            vec3 s1 = texture(uTex, clamp(t.xy + 0.375 * dx + 0.125 * dy, 0.0, 1.0)).rgb;
-            vec3 s2 = texture(uTex, clamp(t.xy - 0.125 * dx + 0.375 * dy, 0.0, 1.0)).rgb;
-            vec3 s3 = texture(uTex, clamp(t.xy - 0.375 * dx - 0.125 * dy, 0.0, 1.0)).rgb;
-            vec3 s4 = texture(uTex, clamp(t.xy + 0.125 * dx - 0.375 * dy, 0.0, 1.0)).rgb;
-            vec3 avg = (s1 + s2 + s3 + s4) * 0.25;
-            const vec3 kL = vec3(0.299, 0.587, 0.114);
-            float lm = dot(tex.rgb, kL);
-            float la = dot(avg, kL);
-            float lmin = min(lm, min(min(dot(s1, kL), dot(s2, kL)), min(dot(s3, kL), dot(s4, kL))));
-            float lmax = max(lm, max(max(dot(s1, kL), dot(s2, kL)), max(dot(s3, kL), dot(s4, kL))));
-            float dL = clamp((lm - la) * 0.35, (lmin - lm) * 0.5, (lmax - lm) * 0.5);
-            tex.rgb = clamp(avg + vec3(dL), 0.0, 1.0);
+        if (!fisheyeOut) {
+            if (uSharpness > 0.0 && max(footprint.x, footprint.y) < 1.0) {
+                // Pass 1 at the projected eye resolution. RCAS follows the eye resolve.
+                tex.rgb = easu(sampleUv, lower, upper);
+            } else {
+                vec2 q = sampleUv * uTexSize;
+                vec2 lo = lower * uTexSize + 0.5, hi = upper * uTexSize - 0.5;
+                vec2 a = (0.375*dx + 0.125*dy) * uTexSize;
+                vec2 b = (0.375*dy - 0.125*dx) * uTexSize;
+                tex.rgb = 0.25 * (easuLoad(q+a,lo,hi) + easuLoad(q-a,lo,hi)
+                                + easuLoad(q+b,lo,hi) + easuLoad(q-b,lo,hi));
+            }
         }
     } else if (uIsHud != 0) {
         discard;
     } else {
-        // Smoked-obsidian spatial glass canvas (calm, minimalist luxury surface — zero play icon or grid lines)
+        // Smoked-obsidian spatial glass canvas (100% static — zero moving/drifting light effects)
         vec2 cp = sp / max(vec2(aspect * 0.5, 0.5), vec2(0.25));
         float r2 = dot(cp, cp);
-        vec3 baseEdge = vec3(0.011, 0.014, 0.022);
-        vec3 baseMid  = vec3(0.036, 0.044, 0.062);
+        vec3 baseEdge = vec3(0.010, 0.013, 0.021);
+        vec3 baseMid  = vec3(0.032, 0.040, 0.058);
         vec2 liftCtr = cp - vec2(-0.08, -0.22);
         vec3 bg = mix(baseMid, baseEdge, smoothstep(0.0, 1.45, dot(liftCtr, liftCtr) * 0.85));
 
-        // Ultra-broad, softly drifting ambient volumetric clouds (deep sapphire + muted warm pearl-amethyst)
-        vec2 c1 = vec2(-0.42 + sin(uTime * 0.14) * 0.16, -0.18 + cos(uTime * 0.11) * 0.10);
-        vec2 c2 = vec2( 0.38 + cos(uTime * 0.16) * 0.18,  0.22 + sin(uTime * 0.13) * 0.12);
+        // Subtle static ambient depth clouds (deep sapphire + muted warm pearl-amethyst)
+        vec2 c1 = vec2(-0.38, -0.18);
+        vec2 c2 = vec2( 0.36,  0.22);
         float cloud1 = exp(-dot(cp - c1, cp - c1) * 1.65);
         float cloud2 = exp(-dot(cp - c2, cp - c2) * 1.95);
-        bg += vec3(0.045, 0.088, 0.165) * cloud1 * 0.68;
-        bg += vec3(0.085, 0.072, 0.105) * cloud2 * 0.60;
+        bg += vec3(0.038, 0.072, 0.135) * cloud1 * 0.62;
+        bg += vec3(0.072, 0.062, 0.092) * cloud2 * 0.55;
 
         // Delicate diagonal optical-glass sheen + whisper-fine top inner edge highlight
         float diag = cp.x * 0.62 + cp.y * 0.78;
         float sheen = smoothstep(-0.95, 0.10, diag) * smoothstep(0.75, -0.15, diag) * (1.0 - smoothstep(0.5, 1.5, r2) * 0.45);
-        bg += vec3(0.11, 0.13, 0.17) * sheen * 0.36;
+        bg += vec3(0.11, 0.13, 0.17) * sheen * 0.32;
         float topInner = exp(-sq(clamp(uv.y, 0.0, 1.0) * 26.0)) * (0.65 + 0.35 * (1.0 - abs(clamp(uv.x, 0.0, 1.0) - 0.5) * 1.6));
-        bg += vec3(0.45, 0.52, 0.62) * max(0.0, topInner) * 0.10;
+        bg += vec3(0.45, 0.52, 0.62) * max(0.0, topInner) * 0.09;
+
+        // Sculpted frosted-platinum right-pointing rounded triangle play icon (NO circle / NO ring)
+        if (uStereoMode < 5) {
+            float triScale = min(1.0, aspect * 1.05);
+            vec2 tp = sp - vec2(0.010 * triScale, 0.0); // optical centroid nudged slightly right
+            float triR = 0.086 * triScale;
+            float cornerR = 0.013 * triScale;
+            float triSd = sdRightTriangle(tp, triR) - cornerR;
+            float triShSd = sdRightTriangle(tp - vec2(0.0, 0.011 * triScale), triR) - cornerR;
+
+            float hovDist = length((uHitUv - vec2(0.5)) * vec2(aspect, 1.0));
+            float hovBoost = (uHoverAlpha > 0.01) ? smoothstep(0.18, 0.06, hovDist) * clamp(uHoverAlpha, 0.0, 1.0) : 0.0;
+
+            // Pure diffuse soft backlight halo behind triangle (no ring/circle border!)
+            float backGlow = exp(-dot(tp, tp) * (42.0 / max(0.25, triScale * triScale))) * (0.085 + 0.075 * hovBoost);
+            bg += vec3(0.58, 0.72, 0.88) * backGlow;
+
+            // Soft offset drop shadow for physical glass elevation
+            float shMask = smoothstep(0.022 * triScale, -0.002, triShSd) * 0.55;
+            bg = mix(bg, vec3(0.0), shMask);
+
+            // Machined frosted-platinum vertical gradient + subtle upper-left bevel highlight
+            float triMask = smoothstep(0.0022, -0.0022, triSd);
+            if (triMask > 0.001) {
+                float vGrad = clamp(0.5 - tp.y / (triR * 1.75), 0.0, 1.0);
+                vec3 triCol = mix(vec3(0.70, 0.78, 0.88), vec3(0.96, 0.98, 1.00), vGrad);
+                float bevelTop = smoothstep(-0.009 * triScale, 0.0, triSd) * clamp(0.65 - tp.y * 5.0, 0.0, 1.0);
+                triCol += vec3(0.14, 0.16, 0.18) * bevelTop;
+                triCol = mix(triCol, vec3(1.0, 1.0, 1.0), hovBoost * 0.25);
+                bg = mix(bg, triCol, triMask * mix(0.88, 0.98, hovBoost));
+            }
+        }
 
         // Smooth dim adaptation when lights are off + subtle 1/255 dither to prevent 8-bit dark banding
         bg *= mix(0.48, 1.0, roomLight);
@@ -436,7 +581,8 @@ void main() {
         float topSpec = smoothstep(0.35, 0.0, clamp(uv.y, 0.0, 1.0)) * 0.22;
         vec3 idleRim = vec3(0.46, 0.54, 0.64) + vec3(0.24, 0.28, 0.34) * topSpec;
         vec3 grabRim = mix(vec3(0.55, 0.96, 0.92), vec3(0.98, 0.88, 0.52), isResizeGrab);
-        float rimStrength = mix(mix(0.025, 0.24, roomLight), 0.78, anyGrab);
+        float idleRimBase = mix(0.0, 0.025, smoothstep(0.01, 0.08, uDim));
+        float rimStrength = mix(mix(idleRimBase, 0.24, roomLight), 0.78, anyGrab);
         col = mix(col, mix(idleRim, grabRim, anyGrab), rimMask * rimStrength);
 
         outCol = col;
@@ -476,6 +622,12 @@ void main() {
         bool hovBottomBar = hovBottomBarDirect || ((uHoverAlpha > 0.04) && (hovCorner < 0)
             && (abs(uHitUv.x - 0.5) <= barHalfU)
             && (uHitUv.y >= 0.94 && uHitUv.y <= 1.11));
+        bool hovTopBarDirect = (uHoverAlpha > 0.04) && (hovCorner < 0)
+            && (abs(uHitUv.x - 0.5) <= barHalfU)
+            && (uHitUv.y >= -0.105 && uHitUv.y <= -0.005);
+        bool hovTopBar = hovTopBarDirect || ((uHoverAlpha > 0.04) && (hovCorner < 0)
+            && (abs(uHitUv.x - 0.5) <= barHalfU)
+            && (uHitUv.y >= -0.11 && uHitUv.y <= 0.06));
 
         // External 4-corner curved resize/depth arc strictly OUTSIDE the screen border (sd = 0.022)
         int arcCorner = (isResizeGrab > 0.5) ? int(uGrabbed - 1.5) : hovCorner;
@@ -507,8 +659,10 @@ void main() {
             }
         }
 
-        // External floating bottom drag bar strictly OUTSIDE/BELOW the screen (sp.y = 0.552)
-        if (hovBottomBar || isMoveGrab) {
+        // External floating top & bottom drag bars strictly OUTSIDE the screen (sp.y = +/-0.552)
+        bool grabTopBar = isMoveGrab && (uHitUv.y < 0.5);
+        bool grabBottomBar = isMoveGrab && (uHitUv.y >= 0.5);
+        if (hovBottomBar || grabBottomBar) {
             vec2 gp = sp - vec2(0.0, 0.552);
             vec2 gq = abs(gp) - vec2(min(0.14, aspect * 0.16), 0.0068);
             float gsd = length(max(gq, 0.0)) + min(max(gq.x, gq.y), 0.0) - 0.0068;
@@ -516,10 +670,31 @@ void main() {
             float pillShadow = smoothstep(0.014, 0.0, gsd) * 0.42;
             vec3 pillCol;
             float pAlpha;
-            if (isMoveGrab) {
+            if (grabBottomBar) {
                 pillCol = vec3(0.42, 1.0, 0.90);
                 pAlpha = 0.98;
             } else if (hovBottomBarDirect) {
+                pillCol = vec3(0.95, 0.98, 1.0);
+                pAlpha = clamp(uHoverAlpha, 0.0, 1.0) * 0.96;
+            } else {
+                pillCol = vec3(0.84, 0.90, 0.96);
+                pAlpha = clamp(uHoverAlpha, 0.0, 1.0) * 0.56;
+            }
+            overLayer(outCol, outA, vec3(0.01, 0.02, 0.04), pillShadow * pAlpha);
+            overLayer(outCol, outA, pillCol, pill * pAlpha);
+        }
+        if (hovTopBar || grabTopBar) {
+            vec2 gp = sp - vec2(0.0, -0.552);
+            vec2 gq = abs(gp) - vec2(min(0.14, aspect * 0.16), 0.0068);
+            float gsd = length(max(gq, 0.0)) + min(max(gq.x, gq.y), 0.0) - 0.0068;
+            float pill = smoothstep(0.0022, -0.0012, gsd);
+            float pillShadow = smoothstep(0.014, 0.0, gsd) * 0.42;
+            vec3 pillCol;
+            float pAlpha;
+            if (grabTopBar) {
+                pillCol = vec3(0.42, 1.0, 0.90);
+                pAlpha = 0.98;
+            } else if (hovTopBarDirect) {
                 pillCol = vec3(0.95, 0.98, 1.0);
                 pAlpha = clamp(uHoverAlpha, 0.0, 1.0) * 0.96;
             } else {
@@ -721,6 +896,70 @@ public:
     GLuint vaoFloor = 0, vboFloor = 0;
     GLuint vaoRay = 0, vboRay = 0;
     GLuint vaoEmpty = 0;
+    ScreenDepth depth;
+    int presentedDepthSlot = -1;
+    float presentedDepthInset = 0.f;
+    GLuint probeProgram = 0, probeFbo = 0;
+    // Inspect the unprojected OES frame only on source/projection changes.
+    bool readStereoProbe(int slot, uint8_t* rgba) {
+        GLuint texture;
+        float matrix[16];
+        {
+            std::lock_guard<std::mutex> lock(stateMu);
+            if (!windows[slot].hasFrame) return false;
+            texture = windows[slot].oesTexId;
+            std::memcpy(matrix, texMats[slot], sizeof(matrix));
+        }
+        if (!probeProgram) {
+            probeProgram = linkProgram(kWarpVertShader, kDepthCapture);
+            GLint linked = 0;
+            glGetProgramiv(probeProgram, GL_LINK_STATUS, &linked);
+            if (!linked) {
+                glDeleteProgram(probeProgram);
+                probeProgram = 0;
+                return false;
+            }
+            glGenFramebuffers(1, &probeFbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, probeFbo);
+            GLuint color;
+            glGenRenderbuffers(1, &color);
+            glBindRenderbuffer(GL_RENDERBUFFER, color);
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 64, 64);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glDeleteRenderbuffers(1, &color); // attachment owns the remaining reference
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, probeFbo);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            return false;
+        }
+        glViewport(0, 0, 64, 64);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_BLEND);
+        glUseProgram(probeProgram);
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, texture);
+        glUniform1i(glGetUniformLocation(probeProgram, "uSource"), 2);
+        glUniformMatrix4fv(glGetUniformLocation(probeProgram, "uMatrix"), 1, GL_FALSE, matrix);
+        glUniform4f(glGetUniformLocation(probeProgram, "uCrop"), 0, 0, 1, 1);
+        glUniform2f(glGetUniformLocation(probeProgram, "uScale"), 1, 1);
+        glBindVertexArray(vaoEmpty);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        return glGetError() == GL_NO_ERROR;
+    }
+    uint64_t sourceFrames[kMaxWindows] = {};
+    struct {
+        GLuint program = 0, texture = 0, fbo = 0;
+        GLint matrix, size, crop, grid;
+        EasuSize output{};
+        int slot = -1;
+        uint64_t frame = 0;
+        SpatialWindow source;
+    } easu;
+
     GLsync prevFrameSync = nullptr;
 
     // Optional EGL_ANDROID_get_frame_timestamps hooks for real external display present intervals
@@ -753,6 +992,7 @@ public:
         float curvature = -1.0f;
         float effDist = -1.0f;
         int stereoMode = -1;
+        float verticalFov = 0.f;
         bool valid = false;
     };
     CachedWinMesh winMeshes[kMaxWindows];
@@ -761,8 +1001,8 @@ public:
     struct { GLint uVP = -1, uTime = -1, uDim = -1; } locDome;
     struct { GLint uVP = -1, uDim = -1, uTime = -1; } locFloor;
     struct {
-        GLint uMVP = -1, uTexMat = -1, uHasFrame = -1, uStereoMode = -1, uEye = -1;
-        GLint uUvCrop = -1, uHoverAlpha = -1, uAspect = -1, uHitUv = -1;
+        GLint uSharpness = -1, uMVP = -1, uTexMat = -1, uHasFrame = -1, uStereoMode = -1, uEye = -1;
+        GLint uTexSize = -1, uUvCrop = -1, uHoverAlpha = -1, uAspect = -1, uHitUv = -1;
         GLint uIsHud = -1, uTime = -1, uGrabbed = -1, uDim = -1, uTex = -1;
     } locWin;
     struct { GLint uVP = -1, uColor = -1; } locRay;
@@ -789,7 +1029,9 @@ public:
         GLint uLeftEye = -1, uRightEye = -1, uDist = -1, uDisp = -1;
         GLint uCenterShift = -1, uSharpness = -1, uDim = -1, uEnableDistort = -1, uCv10Rotate = -1;
         GLint uHasSecondaryWin = -1, uHasEyeFg = -1, uTimewarpMat = -1;
-        GLint uDirectTex = -1, uDirectActive = -1, uDirectTexMat = -1, uDirectTexSize = -1;
+        GLint uScreenDepth = -1, uDepthParams = -1, uDepthInset = -1;
+        GLint uEasuTex = -1, uEasuActive = -1;
+        GLint uDirectTex = -1, uDirectSlot = -1, uDirectTexMat = -1, uDirectTexSize = -1;
         GLint uDirectEyeOrigL = -1, uDirectEyeOrigR = -1, uDirectRayRot = -1;
         GLint uDirectGeom = -1, uDirectStereoMode = -1, uDirectSwapEyes = -1;
         GLint uDirectUvCrop = -1, uDirectHover = -1, uDirectGrabbed = -1;
@@ -850,6 +1092,10 @@ public:
 
     // External PULSAR PoseBridge 6DoF state (monotonic-clock expiry + P0-C timing telemetry)
     ExternalPoseState extPose;
+    BareHandState bareHands;
+    float gesturePressLastPhoneU[2] = {0.5f, 0.5f};
+    float gesturePressLastPhoneV[2] = {0.5f, 0.5f};
+    bool gesturePressHasPhoneEnd[2] = {false, false};
     RenderTimingStats renderStats;
     int activeTrackingState = 0; // 0=3DoF/idle, 1=PULSAR Head 6DoF, 2=PULSAR Head+Hand 6DoF, 3=Waiting PULSAR
 
@@ -1085,6 +1331,7 @@ public:
         pressState[1].reset();
         cf20PressState.reset();
         cf20PressHasPhoneEnd = false;
+        gesturePressHasPhoneEnd[0] = gesturePressHasPhoneEnd[1] = false;
         cf20LiveHit = HandHit{};
         cf20StickY = 0.0f;
         cf20IdleSec = 0.0f;
@@ -1175,7 +1422,7 @@ public:
                 const auto& gw = windows[hit.slot];
                 bool isContent = (!gw.isHud && gw.stereoMode < STEREO_VR180);
                 int hitCorner = isContent ? detectWindowResizeCorner(hit.u, hit.v, gw.aspect) : -1;
-                bool hitBottomBar = isContent && (hitCorner < 0) && isInWindowBottomDragBar(hit.u, hit.v, gw.aspect);
+                bool hitBottomBar = isContent && (hitCorner < 0) && isInWindowDragBar(hit.u, hit.v, gw.aspect);
                 bool canGrab = (!isHudBtn) && (gw.isHud || hitCorner >= 0 || hitBottomBar);
                 if (canGrab) {
                     if (grabSlot >= 0 && grabSlot < kMaxWindows) {
@@ -1400,7 +1647,7 @@ public:
                 const auto& gw = windows[hit.slot];
                 bool isContent = (!gw.isHud && gw.stereoMode < STEREO_VR180);
                 int hitCorner = isContent ? detectWindowResizeCorner(hit.u, hit.v, gw.aspect) : -1;
-                bool hitBottomBar = isContent && (hitCorner < 0) && isInWindowBottomDragBar(hit.u, hit.v, gw.aspect);
+                bool hitBottomBar = isContent && (hitCorner < 0) && isInWindowDragBar(hit.u, hit.v, gw.aspect);
                 bool allowGrab = (!isHudBtn) && (gw.isHud || hitCorner >= 0 || hitBottomBar);
                 if (!allowGrab) {
                     // Interior screen clicks & HUD buttons MUST NEVER initiate window dragging (zero click vs drag conflict!)
@@ -1571,6 +1818,176 @@ public:
             }
             if (pressTraceHand == handIdx) {
                 pressTraceLeft = 0;
+            }
+            return res;
+        }
+    }
+
+    // Atomically evaluates bare-hand pinch press/release in CTRL_GESTURE mode.
+    // Strictly mutually exclusive with 6DoF physical controllers and CF20.
+    ControllerActionResult handleGesturePinch(int handIdx, bool pressed) {
+        ControllerActionResult res{};
+        res.handIdx = handIdx;
+        if (handIdx < 0 || handIdx > 1) {
+            res.outcome = CLICK_EMPTY;
+            return res;
+        }
+        int64_t nowNs = ExternalPoseState::monotonicNowNs();
+        std::lock_guard<std::mutex> lk(stateMu);
+        if (controlMode != CTRL_GESTURE) {
+            res.outcome = CLICK_EMPTY;
+            return res;
+        }
+        ExternalPoseState::Sampled ext = extPose.sample(nowNs);
+        Vec3 hp = (cinemaLockMode == kLockFixed0Dof) ? Vec3{0, 0, 0}
+                : (ext.headLive ? ext.headP : lastHeadP);
+        Quat hq = ext.headLive ? ext.headQ : lastHeadQ;
+        Quat rQ = extPose.headEver ? extPose.recenterQ : Quat::identity();
+        Vec3 rP = extPose.headEver ? extPose.recenterP : Vec3{0, 0, 0};
+        BareHandState::Sampled gest = bareHands.sample(nowNs, hp, hq, rQ, rP, extPose.recenterSeq);
+
+        if (pressed) {
+            pressState[handIdx].reset();
+            pressState[handIdx].pressNs = nowNs;
+            gesturePressHasPhoneEnd[handIdx] = false;
+
+            if (!gest.handLive[handIdx]) {
+                HandHit preVis{};
+                int preVisOwner = -1;
+                queryPreEventVisibleCursorLocked(handIdx, -1, preVis, preVisOwner);
+                pressState[handIdx].lostDuringPress = true;
+                res.outcome = CLICK_LOST;
+                res.visSlot = preVis.slot;
+                res.visU = preVis.u;
+                res.visV = preVis.v;
+                return res;
+            }
+
+            Vec3 curOrig = gest.aimOrigin[handIdx];
+            Vec3 curDir = gest.aimDir[handIdx];
+            HandHit hit{};
+            castRayLocked(curOrig, curDir, hp, hit.slot, hit.u, hit.v, hit.worldHit);
+            handLiveHit[handIdx] = hit;
+            lastActiveHand = handIdx;
+
+            HandHit preVis{};
+            int preVisOwner = -1;
+            queryPreEventVisibleCursorLocked(handIdx, hit.slot, preVis, preVisOwner);
+
+            pressState[handIdx].active = true;
+            pressState[handIdx].startedOnHit = (hit.slot >= 0);
+            pressState[handIdx].startedWith6DofHand = true;
+            pressState[handIdx].pressSlot = hit.slot;
+            pressState[handIdx].pressU = hit.u;
+            pressState[handIdx].pressV = hit.v;
+            if (hit.slot == 0 && hit.u >= 0.0f && hit.u <= 1.0f && hit.v >= 0.0f && hit.v <= 1.0f) {
+                gesturePressLastPhoneU[handIdx] = hit.u;
+                gesturePressLastPhoneV[handIdx] = hit.v;
+                gesturePressHasPhoneEnd[handIdx] = true;
+            }
+
+            if (hit.slot >= 0 && hit.slot < kMaxWindows) {
+                windows[hit.slot].hovered = true;
+                windows[hit.slot].hitU = hit.u;
+                windows[hit.slot].hitV = hit.v;
+                hoveredWin = hit.slot;
+                hoveredU = hit.u;
+                hoveredV = hit.v;
+
+                bool isHudBtn = (hit.slot == kSlotHud) && isHudButtonAtLocked(hit.u, hit.v);
+                const auto& gw = windows[hit.slot];
+                bool isContent = (!gw.isHud && gw.stereoMode < STEREO_VR180);
+                int hitCorner = isContent ? detectWindowResizeCorner(hit.u, hit.v, gw.aspect) : -1;
+                bool hitBottomBar = isContent && (hitCorner < 0) && isInWindowDragBar(hit.u, hit.v, gw.aspect);
+                bool canGrab = (!isHudBtn) && (gw.isHud || hitCorner >= 0 || hitBottomBar);
+                if (canGrab) {
+                    if (grabSlot >= 0 && grabSlot < kMaxWindows) {
+                        windows[grabSlot].grabbed = false;
+                        windows[grabSlot].resizing = false;
+                        windows[grabSlot].resizeCorner = -1;
+                    }
+                    grabHand = handIdx;
+                    grabSlot = hit.slot;
+                    grabActive = false;
+                    grabEverMoved = false;
+                    grabIsResize = (hitCorner >= 0);
+                    grabDidDepth = false;
+                    grabCorner = hitCorner;
+                    grabResizeStartWidth = gw.effectiveWidth();
+                    grabResizeStartLocal = gw.localPoint(hit.u, hit.v);
+                    grabPressNs = nowNs;
+                    grabU = hit.u;
+                    grabV = hit.v;
+                    grabHitDist = std::max(0.25f, (hit.worldHit - curOrig).len());
+                    Vec3 anchor = (gw.followHead ? hp : Vec3{0, 0, 0}) + gw.worldOffset;
+                    grabStartDirFromAnchor = (hit.worldHit - anchor).normalized();
+                }
+            }
+
+            res.outcome = CLICK_NONE;
+            res.slot = hit.slot;
+            res.u = hit.u;
+            res.v = hit.v;
+            res.pressSlot = hit.slot;
+            res.pressU = hit.u;
+            res.pressV = hit.v;
+            res.visSlot = preVis.slot;
+            res.visU = preVis.u;
+            res.visV = preVis.v;
+            return res;
+        } else {
+            bool wasDragged = (grabHand == handIdx && grabEverMoved);
+            HandHit releaseHit{};
+            if (gest.handLive[handIdx]) {
+                castRayLocked(gest.aimOrigin[handIdx], gest.aimDir[handIdx], hp,
+                              releaseHit.slot, releaseHit.u, releaseHit.v, releaseHit.worldHit);
+                handLiveHit[handIdx] = releaseHit;
+            }
+            if (!wasDragged && pressState[handIdx].active && pressState[handIdx].pressSlot == 0
+                && pressState[handIdx].pressU >= 0.0f && pressState[handIdx].pressU <= 1.0f
+                && pressState[handIdx].pressV >= 0.0f && pressState[handIdx].pressV <= 1.0f
+                && gesturePressHasPhoneEnd[handIdx]
+                && (releaseHit.slot != 0 || releaseHit.u < 0.0f || releaseHit.u > 1.0f
+                    || releaseHit.v < 0.0f || releaseHit.v > 1.0f)) {
+                releaseHit.slot = 0;
+                releaseHit.u = std::max(0.015f, std::min(0.985f, gesturePressLastPhoneU[handIdx]));
+                releaseHit.v = std::max(0.015f, std::min(0.985f, gesturePressLastPhoneV[handIdx]));
+            }
+
+            HandHit preVis{};
+            int preVisOwner = -1;
+            int visHintSlot = (pressState[handIdx].pressSlot >= 0) ? pressState[handIdx].pressSlot : releaseHit.slot;
+            queryPreEventVisibleCursorLocked(handIdx, visHintSlot, preVis, preVisOwner);
+
+            res = resolveControllerRelease(
+                handIdx, nowNs, pressState[handIdx],
+                gest.handLive[handIdx], true, wasDragged, releaseHit, preVis);
+
+            if (res.outcome == CLICK_OK && res.slot >= 0 && res.slot < kMaxWindows) {
+                windows[res.slot].hovered = true;
+                windows[res.slot].hitU = res.u;
+                windows[res.slot].hitV = res.v;
+                hoveredWin = res.slot;
+                hoveredU = res.u;
+                hoveredV = res.v;
+            }
+
+            pressState[handIdx].reset();
+            gesturePressHasPhoneEnd[handIdx] = false;
+            if (grabHand == handIdx) {
+                if (grabSlot >= 0 && grabSlot < kMaxWindows) {
+                    windows[grabSlot].grabbed = false;
+                    windows[grabSlot].resizing = false;
+                    windows[grabSlot].resizeCorner = -1;
+                }
+                grabHand = -1;
+                grabSlot = -1;
+                grabActive = false;
+                grabEverMoved = false;
+                grabIsResize = false;
+                grabDidDepth = false;
+                grabCorner = -1;
+                dragTraceLeft = 0;
             }
             return res;
         }
@@ -1815,19 +2232,45 @@ public:
             }
         }
 
-        initGlResources();
+        if (!initGlResources()) {
+            releaseEgl();
+            return false;
+        }
         LOGI("EGL initialized: %dx%d (eye FBO %dx%d, presTs=%d)",
              surfaceW, surfaceH, eyeW, eyeH, hasEglFrameTimestamps ? 1 : 0);
         return true;
     }
 
-    void initGlResources() {
+    bool initGlResources() {
         progDome  = linkProgram(kDomeVert,  kDomeFrag);
         progFloor = linkProgram(kFloorVert, kFloorFrag);
-        progWin   = linkProgram(kWinVert,   kWinFrag);
+        const std::string easuShader = std::string(kFsrHeader) + kEasu;
+        progWin   = linkProgram(kWinVert, (easuShader + kWinFrag).c_str());
         progRay   = linkProgram(kRayVert,   kRayFrag);
         progModel = linkProgram(kModelVert, kModelFrag);
-        progWarp  = linkProgram(kWarpVertShader, kWarpFragShader);
+        progWarp  = linkProgram(kWarpVertShader, (std::string(kFsrHeader) + kRcas + kWarpFragShader).c_str());
+        easu.program = linkProgram(kWarpVertShader, (easuShader + kDirectEasu).c_str());
+        for (GLuint p : {progWin, progWarp, easu.program}) {
+            GLint linked = 0;
+            glGetProgramiv(p, GL_LINK_STATUS, &linked);
+            if (!linked) return false;
+        }
+        glUseProgram(easu.program);
+        glUniform1i(glGetUniformLocation(easu.program, "uTex"), 2);
+        easu.matrix = glGetUniformLocation(easu.program, "uTexMat");
+        easu.size = glGetUniformLocation(easu.program, "uTexSize");
+        easu.crop = glGetUniformLocation(easu.program, "uCrop");
+        easu.grid = glGetUniformLocation(easu.program, "uGrid");
+        glGenFramebuffers(1, &easu.fbo);
+        glGenTextures(1, &easu.texture);
+        glBindTexture(GL_TEXTURE_2D, easu.texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        locWin.uSharpness = glGetUniformLocation(progWin, "uSharpness");
+        locWarp.uEasuTex = glGetUniformLocation(progWarp, "uEasuTex");
+        locWarp.uEasuActive = glGetUniformLocation(progWarp, "uEasuActive");
 
         // Cache all shader uniform locations once (zero per-frame glGetUniformLocation calls)
         locDome.uVP   = glGetUniformLocation(progDome, "uVP");
@@ -1843,6 +2286,7 @@ public:
         locWin.uHasFrame   = glGetUniformLocation(progWin, "uHasFrame");
         locWin.uStereoMode = glGetUniformLocation(progWin, "uStereoMode");
         locWin.uEye        = glGetUniformLocation(progWin, "uEye");
+        locWin.uTexSize    = glGetUniformLocation(progWin, "uTexSize");
         locWin.uUvCrop     = glGetUniformLocation(progWin, "uUvCrop");
         locWin.uHoverAlpha = glGetUniformLocation(progWin, "uHoverAlpha");
         locWin.uAspect     = glGetUniformLocation(progWin, "uAspect");
@@ -1874,8 +2318,11 @@ public:
         locWarp.uHasSecondaryWin  = glGetUniformLocation(progWarp, "uHasSecondaryWin");
         locWarp.uHasEyeFg         = glGetUniformLocation(progWarp, "uHasEyeFg");
         locWarp.uTimewarpMat      = glGetUniformLocation(progWarp, "uTimewarpMat");
+        locWarp.uScreenDepth = glGetUniformLocation(progWarp, "uScreenDepth");
+        locWarp.uDepthParams = glGetUniformLocation(progWarp, "uDepthParams");
+        locWarp.uDepthInset = glGetUniformLocation(progWarp, "uDepthInset");
         locWarp.uDirectTex        = glGetUniformLocation(progWarp, "uDirectTex");
-        locWarp.uDirectActive     = glGetUniformLocation(progWarp, "uDirectActive");
+        locWarp.uDirectSlot       = glGetUniformLocation(progWarp, "uDirectSlot");
         locWarp.uDirectTexMat     = glGetUniformLocation(progWarp, "uDirectTexMat");
         locWarp.uDirectTexSize    = glGetUniformLocation(progWarp, "uDirectTexSize");
         locWarp.uDirectEyeOrigL   = glGetUniformLocation(progWarp, "uDirectEyeOrigL");
@@ -2066,12 +2513,12 @@ public:
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m.ibo);
         }
 
-        // Dynamic ray ribbon VAO (pre-allocate 6-vertex x 5-float buffer for camera-facing beam quad)
+        // Dynamic ray & 3D bare-hand skeleton ribbon VAO (pre-allocate up to 64 quads x 6 verts x 5 floats)
         glGenVertexArrays(1, &vaoRay);
         glBindVertexArray(vaoRay);
         glGenBuffers(1, &vboRay);
         glBindBuffer(GL_ARRAY_BUFFER, vboRay);
-        glBufferData(GL_ARRAY_BUFFER, sizeof(float) * 30, nullptr, GL_DYNAMIC_DRAW);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(float) * 30 * 64, nullptr, GL_DYNAMIC_DRAW);
         glEnableVertexAttribArray(0);
         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 20, nullptr);
         glEnableVertexAttribArray(1);
@@ -2094,6 +2541,50 @@ public:
         }
 
         glBindVertexArray(0);
+        return true;
+    }
+
+    bool prepareEasu(int slot, const SpatialWindow& w, const float* matrix,
+                     uint64_t frame, EasuSize out) {
+        const auto& src = easu.source;
+        bool resize = out.w != easu.output.w || out.h != easu.output.h;
+        // Every SurfaceTexture matrix update increments sourceFrames.
+        if (!resize && easu.slot == slot && easu.frame == frame &&
+            src.texW == w.texW && src.texH == w.texH && src.stereoMode == w.stereoMode &&
+            src.cropOffX == w.cropOffX && src.cropOffY == w.cropOffY &&
+            src.cropScaleX == w.cropScaleX && src.cropScaleY == w.cropScaleY) return true;
+
+        glBindFramebuffer(GL_FRAMEBUFFER, easu.fbo);
+        if (resize) {
+            glActiveTexture(GL_TEXTURE5);
+            glBindTexture(GL_TEXTURE_2D, easu.texture);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, out.w, out.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, easu.texture, 0);
+            GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+            if (status != GL_FRAMEBUFFER_COMPLETE) {
+                LOGE("FSR EASU framebuffer %dx%d incomplete: %#x", out.w, out.h, status);
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                return false;
+            }
+            easu.output = out;
+        }
+        glDisable(GL_BLEND);
+        glDisable(GL_DEPTH_TEST);
+        glViewport(0, 0, out.w, out.h);
+        glUseProgram(easu.program);
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, w.oesTexId);
+        glUniformMatrix4fv(easu.matrix, 1, GL_FALSE, matrix);
+        glUniform2f(easu.size, w.texW, w.texH);
+        glUniform4f(easu.crop, w.cropOffX, w.cropOffY, w.cropScaleX, w.cropScaleY);
+        glUniform2f(easu.grid, isSbsStereoMode(w.stereoMode) ? 2 : 1, isOuStereoMode(w.stereoMode) ? 2 : 1);
+        glBindVertexArray(vaoEmpty);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        easu.slot = slot;
+        easu.frame = frame;
+        easu.source = w;
+        return true;
     }
 
     void uploadPendingControllerAssets() {
@@ -2219,10 +2710,11 @@ public:
         auto& m = winMeshes[slot];
         const float effWidth = win.effectiveWidth();
         const float effDist = win.effectiveDistance();
-        const bool isSphere = (win.stereoMode >= STEREO_VR180);
-        const int meshMode = isSphere ? win.stereoMode : 0;
+        const bool isSphere = isSphereStereoMode(win.stereoMode);
+        const int meshMode = isSphere ? (isHalf180StereoMode(win.stereoMode) ? 180 : 360) : 0;
+        const float verticalFov = win.sphereVerticalFov();
         if (m.valid && m.stereoMode == meshMode
-            && (isSphere || (std::fabs(m.width - effWidth) < 1e-4f
+            && (isSphere ? m.verticalFov == verticalFov : (std::fabs(m.width - effWidth) < 1e-4f
                              && std::fabs(m.aspect - win.aspect) < 1e-4f
                              && std::fabs(m.curvature - win.curvature) < 1e-4f
                              && std::fabs(m.effDist - effDist) < 1e-4f))) {
@@ -2232,17 +2724,17 @@ public:
         // Build curved/flat/sphere mesh vertices (5 floats: x,y,z,u,v) only when geometry actually changed
         std::vector<float> verts;
         std::vector<uint16_t> idxs;
-        const int segX = isSphere ? 40 : (win.isHud ? 28 : 32);
-        const int segY = isSphere ? 24 : (win.isHud ? 2 : 12);
+        const int segX = isSphere ? 60 : (win.isHud ? 28 : 32);
+        const int segY = isSphere ? 40 : (win.isHud ? 2 : 12);
         verts.reserve((segX + 1) * (segY + 1) * 5);
         idxs.reserve(segX * segY * 6);
 
         if (isSphere) {
             float radius = 12.0f;
-            float spanLon = (win.stereoMode == STEREO_VR180) ? PI : (2.0f * PI);
+            float spanLon = isHalf180StereoMode(win.stereoMode) ? PI : (2.0f * PI);
             for (int iy = 0; iy <= segY; ++iy) {
                 float v = (float)iy / segY;
-                float lat = (0.5f - v) * PI; // +pi/2 top .. -pi/2 bottom
+                float lat = (0.5f - v) * verticalFov;
                 float cl = std::cos(lat), sl = std::sin(lat);
                 for (int ix = 0; ix <= segX; ++ix) {
                     float u = (float)ix / segX;
@@ -2287,18 +2779,19 @@ public:
         m.curvature = win.curvature;
         m.effDist = effDist;
         m.stereoMode = meshMode;
+        m.verticalFov = verticalFov;
         m.valid = true;
     }
 
     void drawWindowMesh(int slot, const SpatialWindow& win, const float texMat[16],
                         const Mat4& vp, const Vec3& headPos, int eye,
-                        float hudAlpha, float contentAlpha, float tSec, float dimVal) {
+                        float hudAlpha, float contentAlpha, float tSec, float dimVal, float sharpness) {
         if (!win.visible) return;
         ensureWindowMesh(slot, win);
         const bool isSphere = isSphereStereoMode(win.stereoMode);
 
         Mat4 model = isSphere
-            ? Mat4::fromQuatTrans(Quat::identity(), headPos)
+            ? Mat4::fromQuatTrans(win.sphereOrientation(), headPos)
             : Mat4::fromQuatTrans(win.orientation(), win.center(headPos));
         Mat4 mvp = vp * model;
 
@@ -2308,6 +2801,7 @@ public:
         glUniform1i(locWin.uHasFrame, win.hasFrame ? 1 : 0);
         glUniform1i(locWin.uStereoMode, win.stereoMode);
         glUniform1i(locWin.uEye, win.swapEyes ? (1 - eye) : eye);
+        glUniform2f(locWin.uTexSize, win.texW, win.texH);
         glUniform4f(locWin.uUvCrop, win.cropOffX, win.cropOffY, win.cropScaleX, win.cropScaleY);
         float hoverA = win.hovered ? (win.isHud ? hudAlpha : contentAlpha) : 0.0f;
         glUniform1f(locWin.uHoverAlpha, hoverA);
@@ -2317,6 +2811,7 @@ public:
         glUniform1f(locWin.uTime, tSec);
         glUniform1f(locWin.uGrabbed, win.resizing ? (2.0f + static_cast<float>(std::max(0, win.resizeCorner))) : (win.grabbed ? 1.0f : 0.0f));
         glUniform1f(locWin.uDim, dimVal);
+        glUniform1f(locWin.uSharpness, sharpness);
 
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, win.oesTexId);
@@ -2332,7 +2827,7 @@ public:
         }
     }
 
-    void renderFrame(float dtSec) {
+    void renderFrame(float dtSec, int depthMode, int strength, int position) {
         if (eglDisplay == EGL_NO_DISPLAY || eglSurface == EGL_NO_SURFACE) return;
         // 1-frame GPU fence pacing: wait for previous frame to finish BEFORE sampling pose so queue depth stays <= 1
         // without blocking CPU/GPU overlap via end-of-frame glFinish().
@@ -2364,6 +2859,7 @@ public:
         Vec3 secRayOrig{0, 0, 0}, secRayDir{0, 0, -1};
         int directSlot = -1;
         SpatialWindow directWin{};
+        uint64_t directFrame = 0;
         float directTexMat[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
         bool usedExtHeadThisFrame = false;
         uint32_t usedExtHeadSeq = 0;
@@ -2393,6 +2889,11 @@ public:
         bool snapHandLive[2] = {false, false};
         Quat snapHandQ[2] = {Quat::identity(), Quat::identity()};
         Vec3 snapHandP[2] = {{0, 0, 0}, {0, 0, 0}};
+        bool snapGestLive[2] = {false, false};
+        bool snapGestJointsValid[2] = {false, false};
+        bool snapGestPinchActive[2] = {false, false};
+        float snapGestPinchStrength[2] = {0.0f, 0.0f};
+        Vec3 snapGestJoints[2][kBareHandJointCount] = {};
         ControllerModelBinding snapCtrlBinding[2];
         bool snapCtrlPreviewEnabled = false;
         Vec3 snapMeshCenter[2][2] = {{{0,0,0},{0,0,0}}, {{0,0,0},{0,0,0}}};
@@ -2402,8 +2903,8 @@ public:
             std::lock_guard<std::mutex> lk(stateMu);
             ExternalPoseState::Sampled ext = extPose.sample(frameStartNs);
             bool extHeadLive = ext.headLive;
-            bool h0Live = ext.handLive[0];
-            bool h1Live = ext.handLive[1];
+            bool physH0Live = (controlMode == CTRL_6DOF_DUAL) && ext.handLive[0];
+            bool physH1Live = (controlMode == CTRL_6DOF_DUAL) && ext.handLive[1];
 
             if (cinemaLockMode == kLockFixed0Dof) {
                 // Absolute 0DoF Cinema Lock: weld screen dead-center with ZERO pixel jitter or sway!
@@ -2413,7 +2914,7 @@ public:
             } else if (extHeadLive) {
                 headQ = ext.headQ;
                 headP = ext.headP;
-                activeTrackingState = (h0Live || h1Live) ? 2 : 1;
+                activeTrackingState = (physH0Live || physH1Live) ? 2 : 1;
                 usedExtHeadThisFrame = true;
                 usedExtHeadSeq = ext.headPoseSeq;
                 usedRecenterSeq = ext.recenterSeq;
@@ -2499,16 +3000,30 @@ public:
                 hasPrevGimbalYaw = false;
             }
 
-            // Pointer ray policy:
-            // - When PULSAR 6DoF session is active (extSessionActive): COMPLETELY disable all virtual head-gaze
-            //   rings & virtual touchpad beams! Only real 6DoF controller(s) can hover/cast/draw rays.
-            // - When NO 6DoF session is active (standalone 3DoF without physical controller):
-            //   use Phone Touchpad (while sliding) or clean HUD head-gaze ring as controller-less helper.
+            // Pointer ray policy (strictly mutually exclusive across Gaze / CF20 / Gesture / 6DoF Dual):
+            // - CTRL_GESTURE: ONLY bare-hand rays & skeletons (physical controllers ignored).
+            // - CTRL_6DOF_DUAL: ONLY 6DoF physical controllers when PULSAR session is active.
+            // - CTRL_CF20 / CTRL_GAZE: standalone single-remote or head-gaze.
             touchpadIdleSec = std::min(99.0f, touchpadIdleSec + dtSec);
-            bool has6DofHand = (h0Live || h1Live);
-            bool extSessionActive = extHeadLive || has6DofHand;
+            BareHandState::Sampled gest{};
+            if (controlMode == CTRL_GESTURE) {
+                Quat rQ = extPose.headEver ? extPose.recenterQ : Quat::identity();
+                Vec3 rP = extPose.headEver ? extPose.recenterP : Vec3{0.0f, 0.0f, 0.0f};
+                gest = bareHands.sample(frameStartNs, headP, headQ, rQ, rP, extPose.recenterSeq);
+            }
+            bool has6DofHand = (physH0Live || physH1Live);
+            bool hasGestHand = (controlMode == CTRL_GESTURE) && (gest.handLive[0] || gest.handLive[1]);
+            bool extSessionActive = extHeadLive || has6DofHand || hasGestHand;
             bool use6DofHands = (controlMode == CTRL_6DOF_DUAL) && has6DofHand;
-            bool use6DofRayMode = (controlMode == CTRL_6DOF_DUAL) && extSessionActive;
+            bool use6DofRayMode = (controlMode == CTRL_6DOF_DUAL) && (extHeadLive || has6DofHand);
+            bool useGestureHands = hasGestHand;
+            bool useDualHands = use6DofHands || useGestureHands;
+            bool activeHandLive[2] = {
+                useGestureHands ? gest.handLive[0] : (use6DofHands ? physH0Live : false),
+                useGestureHands ? gest.handLive[1] : (use6DofHands ? physH1Live : false)
+            };
+            bool h0Live = activeHandLive[0];
+            bool h1Live = activeHandLive[1];
             bool cf20Live = (controlMode == CTRL_CF20) && cf20Pose.isLive(frameStartNs);
             Quat cf20WorldQ = cf20Live ? cf20Pose.worldOrientation() : Quat::identity();
             Vec3 cf20Dir = cf20Live ? cf20WorldQ.rotate({0, 0, -1}).normalized() : Vec3{0, 0, -1};
@@ -2547,16 +3062,21 @@ public:
             }
             bool gazeVisible = gazeAllowed && (!hudCollapsed || gazeLookDownReveal);
             bool touchpadLive = (!use6DofRayMode && !cf20Live && !gazeAllowed && controlMode != CTRL_GESTURE && touchpadIdleSec < 3.0f);
-            bool hasActivePointer = use6DofHands || cf20Live || gazeVisible || touchpadLive;
+            bool hasActivePointer = useDualHands || cf20Live || gazeVisible || touchpadLive;
 
             // Update per-hand ray motion activity timestamps (so an actively moving hand seamlessly
             // claims cursor ownership over a resting hand on the same window BEFORE press!)
             Vec3 curHandOrig[2] = {{0, 0, 0}, {0, 0, 0}};
             Vec3 curHandDir[2] = {{0, 0, -1}, {0, 0, -1}};
             for (int h = 0; h < 2; ++h) {
-                if (ext.handLive[h]) {
-                    curHandOrig[h] = handRayOriginLocked(ext, h);
-                    curHandDir[h] = ext.handQ[h].rotate({0, 0, -1}).normalized();
+                if (activeHandLive[h]) {
+                    if (useGestureHands) {
+                        curHandOrig[h] = gest.aimOrigin[h];
+                        curHandDir[h] = gest.aimDir[h];
+                    } else {
+                        curHandOrig[h] = handRayOriginLocked(ext, h);
+                        curHandDir[h] = ext.handQ[h].rotate({0, 0, -1}).normalized();
+                    }
                     if (hasPrevHandRay[h]) {
                         float dotD = std::max(-1.0f, std::min(1.0f, curHandDir[h].dot(prevHandRayDir[h])));
                         float angDeg = std::acos(dotD) / DEG2RAD;
@@ -2577,7 +3097,7 @@ public:
 
             // Track mid-press tracking loss independently per hand (never affects the other hand)
             for (int h = 0; h < 2; ++h) {
-                if (pressState[h].active && (extSessionActive || pressState[h].startedWith6DofHand) && !ext.handLive[h]) {
+                if (pressState[h].active && (extSessionActive || pressState[h].startedWith6DofHand) && !activeHandLive[h]) {
                     if (!pressState[h].lostDuringPress) {
                         pressState[h].lostDuringPress = true;
                         pushDiagLocked(
@@ -2590,7 +3110,7 @@ public:
                 }
             }
 
-            // Update 6DoF Ray Grab & Drag state using exact closed-form spherical solver
+            // Update 6DoF / Gesture Ray Grab & Drag state using exact closed-form spherical solver
             // (zero press jump when still, zero smoothing lag, grabbed UV stays locked under the ray!)
             bool grabJustStarted = false;
             const char* grabStartReason = "";
@@ -2598,7 +3118,7 @@ public:
             float grabWinBeforeDy = 0.0f, grabWinBeforeDp = 0.0f, grabWinBeforeDist = 0.0f;
             if (grabHand >= 0 && grabSlot >= 0 && grabSlot < kMaxWindows) {
                 bool isCf20Grab = (grabHand == kGrabHandCf20);
-                bool grabSourceLive = isCf20Grab ? cf20Live : (use6DofHands && grabHand <= 1 && ext.handLive[grabHand]);
+                bool grabSourceLive = isCf20Grab ? cf20Live : (useDualHands && grabHand <= 1 && activeHandLive[grabHand]);
                 if (!grabSourceLive || !windows[grabSlot].visible) {
                     pushDiagLocked(
                         "GRAB_LOST fId=%llu hand=%d slot=%s wasActive=%d handLive=%d winVis=%d track=%d live=(%d,%d)",
@@ -2623,7 +3143,7 @@ public:
                         ? Cf20PoseState::virtualHandOrigin(headP, lastHeadYawRad, cf20WorldQ)
                         : curHandOrig[grabHand];
                     Vec3 gDir = isCf20Grab ? cf20Dir : curHandDir[grabHand];
-                    float gStickY = isCf20Grab ? cf20StickY : grabStickY[grabHand];
+                    float gStickY = isCf20Grab ? cf20StickY : (use6DofHands ? grabStickY[grabHand] : 0.0f);
                     Vec3 anchor = (gw.followHead ? headP : Vec3{0, 0, 0}) + gw.worldOffset;
                     Vec3 vLocalPre = Vec3{0.0f, 0.0f, -gw.effectiveDistance()} + gw.localPoint(grabU, grabV);
                     float rPre = std::max(0.25f, vLocalPre.len());
@@ -2689,7 +3209,7 @@ public:
 
             int primaryHandIdx = -1;
             int secHandIdx = -1;
-            if (use6DofHands) {
+            if (useDualHands) {
                 primaryHandIdx = h1Live ? 1 : 0;
                 rayOrig = curHandOrig[primaryHandIdx];
                 rayDir = curHandDir[primaryHandIdx];
@@ -2713,12 +3233,12 @@ public:
                 rayOrig = headP;
                 rayDir = headQ.rotate({0, 0, -1}).normalized();
             } else {
-                // No pointer source (gaze off/hidden, gesture placeholder, or 6DoF connected without live controller)
+                // No pointer source (gaze off/hidden, gesture idle, or 6DoF connected without live controller)
                 rayOrig = {0.0f, 0.0f, 0.0f};
                 rayDir = {0.0f, 0.0f, -1.0f};
             }
             beamOrig = rayOrig;
-            if (!use6DofHands && !cf20Live && !touchpadLive && gazeVisible) {
+            if (!useDualHands && !cf20Live && !touchpadLive && gazeVisible) {
                 // Visible laser starts from a lower-right 'hand' point so it is a readable line (not end-on)
                 beamOrig = headP + headQ.rotate({0.13f, -0.17f, -0.40f});
             }
@@ -2735,11 +3255,19 @@ public:
             bool anyContentHit = false;
             for (int i = 0; i < kMaxWindows; ++i) windows[i].hovered = false;
 
-            if (use6DofHands) {
+            if (useDualHands) {
                 // Cast rays independently per hand so left & right hands NEVER overwrite each other's hit
                 for (int h = 0; h < 2; ++h) {
-                    if (ext.handLive[h]) {
-                        handLiveHit[h] = castHandRayLocked(ext, h, headP);
+                    if (activeHandLive[h]) {
+                        HandHit hh{};
+                        castRayLocked(curHandOrig[h], curHandDir[h], headP, hh.slot, hh.u, hh.v, hh.worldHit);
+                        handLiveHit[h] = hh;
+                        if (useGestureHands && pressState[h].active && pressState[h].pressSlot == 0
+                            && hh.slot == 0 && hh.u >= 0.0f && hh.u <= 1.0f && hh.v >= 0.0f && hh.v <= 1.0f) {
+                            gesturePressLastPhoneU[h] = hh.u;
+                            gesturePressLastPhoneV[h] = hh.v;
+                            gesturePressHasPhoneEnd[h] = true;
+                        }
                     } else {
                         handLiveHit[h] = HandHit{};
                     }
@@ -2757,12 +3285,12 @@ public:
                 // active grab hand > single pressing hand > actively moving hand > lastActiveHand.
                 // When hands point at DIFFERENT windows, BOTH windows display their own hand's visible cursor!
                 int priCursorHand = selectPrimaryCursorHand(
-                    ext.handLive, handLiveHit, pressState, grabHand, grabActive, lastActiveHand, handMotionNs);
+                    activeHandLive, handLiveHit, pressState, grabHand, grabActive, lastActiveHand, handMotionNs);
                 curPriCursorHand = priCursorHand;
                 int lowCursorHand = 1 - priCursorHand;
 
                 WindowCursorAssign assign = resolveWindowCursorAssignments(
-                    ext.handLive, handLiveHit, pressState, grabHand, grabSlot, grabActive, grabU, grabV, priCursorHand);
+                    activeHandLive, handLiveHit, pressState, grabHand, grabSlot, grabActive, grabU, grabV, priCursorHand);
                 for (int i = 0; i < kMaxWindows; ++i) {
                     if (assign.hovered[i]) {
                         windows[i].hovered = true;
@@ -2773,11 +3301,11 @@ public:
                         else anyContentHit = true;
                     }
                 }
-                if (ext.handLive[priCursorHand] && handLiveHit[priCursorHand].slot >= 0) {
+                if (activeHandLive[priCursorHand] && handLiveHit[priCursorHand].slot >= 0) {
                     bestIdx = handLiveHit[priCursorHand].slot;
                     bestU = handLiveHit[priCursorHand].u;
                     bestV = handLiveHit[priCursorHand].v;
-                } else if (ext.handLive[lowCursorHand] && handLiveHit[lowCursorHand].slot >= 0) {
+                } else if (activeHandLive[lowCursorHand] && handLiveHit[lowCursorHand].slot >= 0) {
                     bestIdx = handLiveHit[lowCursorHand].slot;
                     bestU = handLiveHit[lowCursorHand].u;
                     bestV = handLiveHit[lowCursorHand].v;
@@ -2820,7 +3348,7 @@ public:
             }
 
             bool standaloneGaze = gazeVisible;
-            if (anyHudHit || rayDegPerSec > 10.0f || use6DofHands || cf20Awake || standaloneGaze) {
+            if (anyHudHit || rayDegPerSec > 10.0f || useDualHands || cf20Awake || standaloneGaze) {
                 pointerIdleSec = 0.0f;
             } else {
                 pointerIdleSec = std::min(60.0f, pointerIdleSec + dtSec);
@@ -2831,10 +3359,10 @@ public:
                 standaloneGaze
                 || screenInteractEnabled
                 || windows[2].hovered /* PC Desktop */
-                || use6DofHands
+                || useDualHands
                 || cf20Awake
                 || touchpadLive
-                || (!use6DofRayMode && !pureCinemaMode && windows[0].hovered /* Phone Screen */));
+                || (!use6DofRayMode && controlMode != CTRL_GESTURE && !pureCinemaMode && windows[0].hovered /* Phone Screen */));
             float contentTarget = (anyContentHit && allowScreenCursor && (standaloneGaze || cf20Awake || pointerIdleSec < 2.5f))
                 ? 1.0f : 0.0f;
 
@@ -2848,6 +3376,8 @@ public:
 
             if (use6DofRayMode) {
                 rayBeamAlpha = use6DofHands ? 0.88f : 0.0f;
+            } else if (controlMode == CTRL_GESTURE) {
+                rayBeamAlpha = useGestureHands ? 0.86f : 0.0f;
             } else if (cf20Live) {
                 float beamTarget = cf20Awake ? 0.85f : 0.0f;
                 float beamRate = (beamTarget > rayBeamAlpha) ? 12.0f : 3.5f;
@@ -2872,6 +3402,7 @@ public:
                 if (windows[cand].visible && windows[cand].hasFrame && windows[cand].stereoMode < STEREO_VR180) {
                     directSlot = cand;
                     directWin = windows[cand];
+                    directFrame = sourceFrames[cand];
                     std::memcpy(directTexMat, texMats[cand], sizeof(directTexMat));
                     break;
                 }
@@ -2893,7 +3424,7 @@ public:
             snapContentReticleAlpha = contentReticleAlpha;
             snapRayBeamAlpha = rayBeamAlpha;
             std::memcpy(snapHudBounds, hudActiveBounds, sizeof(snapHudBounds));
-            snapDrawPrimaryBeam = (use6DofHands || cf20Live || touchpadLive || gazeVisible) && (rayBeamAlpha > 0.01f);
+            snapDrawPrimaryBeam = (useDualHands || cf20Live || touchpadLive || gazeVisible) && (rayBeamAlpha > 0.01f);
             snapPriHitSlot = priHitSlot;
             snapPriGrabbing = grabActive && (
                 (cf20Live && grabHand == kGrabHandCf20) ||
@@ -3008,8 +3539,8 @@ public:
             lastCommitted.headPoseSeq = usedExtHeadSeq;
             lastCommitted.priCursorHand = curPriCursorHand;
             for (int h = 0; h < 2; ++h) {
-                lastCommitted.handLive[h] = ext.handLive[h];
-                lastCommitted.handHostNs[h] = ext.handLastHostNs[h];
+                lastCommitted.handLive[h] = activeHandLive[h];
+                lastCommitted.handHostNs[h] = useGestureHands ? gest.lastHostNs[h] : ext.handLastHostNs[h];
                 lastCommitted.handRayOrig[h] = curHandOrig[h];
                 lastCommitted.handRayDir[h] = curHandDir[h];
                 lastCommitted.handHit[h] = handLiveHit[h];
@@ -3065,6 +3596,15 @@ public:
                 snapHandLive[h] = (controlMode == CTRL_6DOF_DUAL) && ext.handLive[h];
                 snapHandQ[h] = ext.handQ[h];
                 snapHandP[h] = ext.handP[h];
+                snapGestLive[h] = (controlMode == CTRL_GESTURE) && gest.handLive[h];
+                snapGestJointsValid[h] = snapGestLive[h] && gest.jointsValid[h];
+                snapGestPinchActive[h] = snapGestLive[h] && gest.pinchActive[h];
+                snapGestPinchStrength[h] = snapGestLive[h] ? gest.pinchStrength[h] : 0.0f;
+                if (snapGestJointsValid[h]) {
+                    for (int j = 0; j < kBareHandJointCount; ++j) {
+                        snapGestJoints[h][j] = gest.joints[h][j];
+                    }
+                }
                 snapCtrlBinding[h] = ctrlBinding[h];
                 for (int k = 0; k < 2; ++k) {
                     if (ctrlMeshCpu[h][k].valid) {
@@ -3076,6 +3616,14 @@ public:
             }
             snapCtrlPreviewEnabled = ctrlPreviewEnabled;
         } // stateMu unlocked!
+
+        depth.update(depthMode, directSlot, directWin, directTexMat, directFrame, vaoEmpty);
+
+        EasuSize out{};
+        if (directSlot >= 0 && snapOptics.sharpness > 0.f) {
+            out = directEasuSize(directWin, std::min(surfaceW / 2, surfaceH), snapOptics.distortionEnabled);
+            if (out.w && !prepareEasu(directSlot, directWin, directTexMat, directFrame, out)) return;
+        }
 
         // Upload any newly loaded FBX controller meshes / textures on GL thread
         uploadPendingControllerAssets();
@@ -3099,8 +3647,10 @@ public:
                 }
             }
         }
-        const bool hasEyeFg = hasSecondaryWin || drawAnyModel || snapDrawPrimaryBeam;
-        const bool useFastBg = shouldUseFastBgEyePass(directSlot >= 0, hasSecondaryWin, drawAnyModel, snapDrawPrimaryBeam)
+        const bool drawAnyGestureSkeleton = snapGestJointsValid[0] || snapGestJointsValid[1];
+        const bool hasEyeFg = hasSecondaryWin || drawAnyModel || drawAnyGestureSkeleton || snapDrawPrimaryBeam;
+        const bool useFastBg = shouldUseFastBgEyePass(directSlot >= 0, hasSecondaryWin,
+                                                      drawAnyModel || drawAnyGestureSkeleton, snapDrawPrimaryBeam)
                             && (bgEyeFbo[0] != 0 && bgEyeFbo[1] != 0);
         Mat4 proj = Mat4::perspective(snapOptics.fovYDeg * DEG2RAD, 1.0f, 0.05f, 100.0f);
 
@@ -3116,11 +3666,17 @@ public:
             if (cacheHit) {
                 bgCacheFramesAgo++;
             } else {
+                const bool pureDark = isPureDarkBackdrop(snapCinemaDim);
                 glDisable(GL_DEPTH_TEST);
                 glDepthMask(GL_FALSE);
                 for (int eye = 0; eye < 2; ++eye) {
                     glBindFramebuffer(GL_FRAMEBUFFER, bgEyeFbo[eye]);
                     glViewport(0, 0, bgEyeW, bgEyeH);
+                    if (pureDark) {
+                        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                        glClear(GL_COLOR_BUFFER_BIT);
+                        continue;
+                    }
                     glClearColor(0.01f, 0.015f, 0.03f, 0.0f);
                     glClear(GL_COLOR_BUFFER_BIT);
 
@@ -3171,12 +3727,13 @@ public:
                     break;
                 }
             }
-            const bool skipBackdrop = shouldSkipHomeBackdrop(hasOpaqueFull360);
+            const bool pureDark = isPureDarkBackdrop(snapCinemaDim);
+            const bool skipBackdrop = shouldSkipHomeBackdrop(hasOpaqueFull360) || pureDark;
             glEnable(GL_DEPTH_TEST);
             for (int eye = 0; eye < 2; ++eye) {
             glBindFramebuffer(GL_FRAMEBUFFER, eyeMsaaSamples > 0 ? eyeMsaaFbo[eye] : eyeFbo[eye]);
             glViewport(0, 0, eyeW, eyeH);
-            glClearColor(0.01f, 0.015f, 0.03f, 0.0f); // alpha=0 -> background
+            glClearColor(pureDark ? 0.0f : 0.01f, pureDark ? 0.0f : 0.015f, pureDark ? 0.0f : 0.03f, 0.0f); // alpha=0 -> background
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
             float eyeSign = (eye == 0) ? -0.5f : 0.5f;
@@ -3224,8 +3781,8 @@ public:
                     for (int i = 0; i < kSlotHud; ++i) {
                         if (i == directSlot) continue;
                         if (isSphereStereoMode(snapWindows[i].stereoMode) != drawSpheres) continue;
-                        drawWindowMesh(i, snapWindows[i], snapTexMats[i], vp, headP, eye,
-                                       snapHudReticleAlpha, snapContentReticleAlpha, snapTimeSec, snapCinemaDim);
+                        drawWindowMesh(i, snapWindows[i], snapTexMats[i], vp, drawSpheres ? eyePos : headP, eye,
+                                       snapHudReticleAlpha, snapContentReticleAlpha, snapTimeSec, snapCinemaDim, snapOptics.sharpness);
                     }
                 }
             }
@@ -3273,12 +3830,12 @@ public:
                 }
             }
 
-            // 3f. Laser ray beam(s) starting from Bn_trigger_back surface (no fake controller wand lines!)
-            if (snapDrawPrimaryBeam) {
+            // 3f. 3D Bare-Hand Skeleton (CTRL_GESTURE) & Laser ray beam(s)
+            if (snapDrawPrimaryBeam || drawAnyGestureSkeleton) {
                 glEnable(GL_BLEND);
                 glDepthMask(GL_FALSE);
                 if (hasSecondaryWin) {
-                    // Tag laser ray alpha = 1.0 (> 0.62) so Pass 4 composites ray ON TOP of both Main Screen & Direct HUD
+                    // Tag ray/skeleton alpha = 1.0 (> 0.62) so Pass 4 composites ON TOP of both Main Screen & Direct HUD
                     glBlendColor(0.0f, 0.0f, 0.0f, 1.0f);
                     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_CONSTANT_ALPHA, GL_ZERO);
                 } else {
@@ -3289,6 +3846,93 @@ public:
                 glBindVertexArray(vaoRay);
                 glBindBuffer(GL_ARRAY_BUFFER, vboRay);
 
+                if (drawAnyGestureSkeleton) {
+                    Vec3 camUp = headQ.rotate({0.0f, 1.0f, 0.0f}).normalized();
+                    float batchVerts[30 * 64];
+                    for (int h = 0; h < 2; ++h) {
+                        if (!snapGestJointsValid[h]) continue;
+                        // 1) Batched 23 bone segments per hand
+                        int boneQuads = 0;
+                        for (int e = 0; e < kBareHandBoneCount; ++e) {
+                            Vec3 pA = snapGestJoints[h][kBareHandBoneEdges[e][0]];
+                            Vec3 pB = snapGestJoints[h][kBareHandBoneEdges[e][1]];
+                            Vec3 cp0{}, cp1{};
+                            bool clipped = false;
+                            if (clipRaySegmentToEyeNearPlane(eyePos, headQ, pA, pB, 0.08f, cp0, cp1, clipped)) {
+                                float wBone = (e >= 20) ? 0.0026f : 0.0034f;
+                                if (buildLaserBeamRibbonQuad(eyePos, cp0, cp1, wBone, wBone, batchVerts + boneQuads * 30)) {
+                                    boneQuads++;
+                                }
+                            }
+                        }
+                        if (boneQuads > 0) {
+                            // Left hand cyan-mint, Right hand warm-azure; brighten toward emerald when pinching
+                            float ps = snapGestPinchStrength[h];
+                            float rCol = (h == 0) ? (0.30f + 0.12f * ps) : (0.98f - 0.56f * ps);
+                            float gCol = (h == 0) ? (0.92f + 0.08f * ps) : (0.72f + 0.28f * ps);
+                            float bCol = (h == 0) ? (0.84f + 0.08f * ps) : (0.44f + 0.46f * ps);
+                            glUniform4f(locRay.uColor, rCol, gCol, bCol, 0.90f);
+                            glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(float) * 30 * boneQuads, batchVerts);
+                            glDrawArrays(GL_TRIANGLES, 0, 6 * boneQuads);
+                        }
+
+                        // 2) Batched 21 joint nodes (non-pinch tips vs highlighted thumb/index tips)
+                        int nodeQuads = 0;
+                        for (int j = 0; j < kBareHandJointCount; ++j) {
+                            if (j == 4 || j == 8) continue;
+                            Vec3 p = snapGestJoints[h][j];
+                            float rad = (j == 0) ? 0.0085f : 0.0055f;
+                            Vec3 cp0{}, cp1{};
+                            bool clipped = false;
+                            if (clipRaySegmentToEyeNearPlane(eyePos, headQ, p - camUp * rad, p + camUp * rad, 0.08f, cp0, cp1, clipped)) {
+                                if (buildLaserBeamRibbonQuad(eyePos, cp0, cp1, rad, rad, batchVerts + nodeQuads * 30)) {
+                                    nodeQuads++;
+                                }
+                            }
+                        }
+                        if (nodeQuads > 0) {
+                            glUniform4f(locRay.uColor, 0.85f, 0.96f, 1.00f, 0.94f);
+                            glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(float) * 30 * nodeQuads, batchVerts);
+                            glDrawArrays(GL_TRIANGLES, 0, 6 * nodeQuads);
+                        }
+
+                        // 3) Thumb tip (4) & Index tip (8) pinch highlight orbs + live pinch bridge line
+                        int tipQuads = 0;
+                        float ps = snapGestPinchStrength[h];
+                        bool pa = snapGestPinchActive[h];
+                        float tipRad = pa ? 0.0095f : (0.0065f + 0.0025f * ps);
+                        for (int j : {4, 8}) {
+                            Vec3 p = snapGestJoints[h][j];
+                            Vec3 cp0{}, cp1{};
+                            bool clipped = false;
+                            if (clipRaySegmentToEyeNearPlane(eyePos, headQ, p - camUp * tipRad, p + camUp * tipRad, 0.08f, cp0, cp1, clipped)) {
+                                if (buildLaserBeamRibbonQuad(eyePos, cp0, cp1, tipRad, tipRad, batchVerts + tipQuads * 30)) {
+                                    tipQuads++;
+                                }
+                            }
+                        }
+                        if (ps > 0.35f) {
+                            Vec3 cp0{}, cp1{};
+                            bool clipped = false;
+                            if (clipRaySegmentToEyeNearPlane(eyePos, headQ, snapGestJoints[h][4], snapGestJoints[h][8], 0.08f, cp0, cp1, clipped)) {
+                                if (buildLaserBeamRibbonQuad(eyePos, cp0, cp1, 0.0032f, 0.0032f, batchVerts + tipQuads * 30)) {
+                                    tipQuads++;
+                                }
+                            }
+                        }
+                        if (tipQuads > 0) {
+                            glUniform4f(locRay.uColor,
+                                        pa ? 0.32f : 1.00f,
+                                        pa ? 1.00f : (0.86f + 0.14f * ps),
+                                        pa ? 0.78f : (0.35f + 0.45f * ps),
+                                        0.98f);
+                            glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(float) * 30 * tipQuads, batchVerts);
+                            glDrawArrays(GL_TRIANGLES, 0, 6 * tipQuads);
+                        }
+                    }
+                }
+
+                if (snapDrawPrimaryBeam) {
                 Vec3 cp0{}, cp1{};
                 bool clipped = false;
                 if (clipRaySegmentToEyeNearPlane(eyePos, headQ, beamOrig, snapRayEnd, 0.08f, cp0, cp1, clipped)) {
@@ -3323,6 +3967,7 @@ public:
                             glDrawArrays(GL_TRIANGLES, 0, 6);
                         }
                     }
+                }
                 }
                 glDepthMask(GL_TRUE);
             }
@@ -3436,15 +4081,33 @@ public:
         glBindTexture(GL_TEXTURE_EXTERNAL_OES,
                       directSlot >= 0 ? directWin.oesTexId : snapWindows[0].oesTexId);
         glUniform1i(locWarp.uDirectTex, 2);
+        glActiveTexture(GL_TEXTURE5);
+        glBindTexture(GL_TEXTURE_2D, easu.texture);
+        glUniform1i(locWarp.uEasuTex, 5);
+        glUniform1i(locWarp.uEasuActive, out.w != 0);
 
         glActiveTexture(GL_TEXTURE3);
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, snapWindows[kSlotHud].oesTexId);
         glUniform1i(locWarp.uHudTex, 3);
 
+        glActiveTexture(GL_TEXTURE4);
+        glBindTexture(GL_TEXTURE_2D, depth.texture);
+        glUniform1i(locWarp.uScreenDepth, 4);
+        DepthProjection projection(strength, position);
+        const float inset = depth.status == 2 ? projection.inset() : 0.f;
+        glUniform1f(locWarp.uDepthInset, inset);
+        if (depth.status == 2) {
+            DepthRegion r(directWin.aspect);
+            glUniform4f(locWarp.uDepthParams, projection.shift, projection.convergence, r.scaleX(), r.scaleY());
+        } else {
+            glUniform4f(locWarp.uDepthParams, 0, 0, 0, 0);
+        }
+
         Vec3 eyePosL = headP_warp + headQ_warp.rotate({-0.5f * snapOptics.ipdMeters, 0.0f, 0.0f});
         Vec3 eyePosR = headP_warp + headQ_warp.rotate({ 0.5f * snapOptics.ipdMeters, 0.0f, 0.0f});
 
         // Bind Direct Single-Pass Compositor Layer 1 (Primary Content Screen)
+        glUniform1i(locWarp.uDirectSlot, directSlot);
         if (directSlot >= 0) {
             Quat winQ = directWin.orientation();
             Quat invWinQ = winQ.conj();
@@ -3461,11 +4124,10 @@ public:
             };
             float R = directWin.effectiveRadius();
 
-            glUniform1i(locWarp.uDirectActive, 1);
             glUniformMatrix4fv(locWarp.uDirectTexMat, 1, GL_FALSE, directTexMat);
             glUniform2f(locWarp.uDirectTexSize,
-                        static_cast<float>(std::max(640, directWin.texW)),
-                        static_cast<float>(std::max(360, directWin.texH)));
+                        static_cast<float>(directWin.texW),
+                        static_cast<float>(directWin.texH));
             glUniform3f(locWarp.uDirectEyeOrigL, origL.x, origL.y, origL.z);
             glUniform3f(locWarp.uDirectEyeOrigR, origR.x, origR.y, origR.z);
             glUniformMatrix3fv(locWarp.uDirectRayRot, 1, GL_FALSE, directRot3);
@@ -3477,8 +4139,6 @@ public:
             float directHoverA = directWin.hovered ? snapContentReticleAlpha : 0.0f;
             glUniform3f(locWarp.uDirectHover, directHoverA, directWin.hitU, directWin.hitV);
             glUniform1f(locWarp.uDirectGrabbed, directWin.resizing ? (2.0f + static_cast<float>(std::max(0, directWin.resizeCorner))) : (directWin.grabbed ? 1.0f : 0.0f));
-        } else {
-            glUniform1i(locWarp.uDirectActive, 0);
         }
 
         // Bind Direct Single-Pass Compositor Layer 2 (Native Floating VR HUD at 2x Retina 3200x1440 -> CV10 LCD!)
@@ -3559,6 +4219,10 @@ public:
 
         {
             std::lock_guard<std::mutex> lk(stateMu);
+            if (swapOk == EGL_TRUE) {
+                presentedDepthSlot = directSlot;
+                presentedDepthInset = inset;
+            }
             int64_t prevStart = renderStats.lastFrameStartNs;
             int64_t dtUs = (prevStart > 0 && frameStartNs > prevStart)
                 ? ((frameStartNs - prevStart) / 1000LL) : 0;
@@ -3599,6 +4263,15 @@ public:
                         (long long)usedExtHeadAgeMs,
                         atwStatusTag(atwRes.status), atwRes.angleDeg,
                         headStepDeg, consecutiveHeadReuse);
+                    if (depth.status == 2) {
+                        const auto& t = depth.last;
+                        pushDiagLocked("DEPTH mode=%d slot=%d src=%llu map=%llu readMs=%.2f waitMs=%.2f "
+                                       "inferMs=%.2f uploadWaitMs=%.2f totalMs=%.2f ageMs=%.2f",
+                            depthMode, directSlot, (unsigned long long)directFrame, (unsigned long long)t.seq,
+                            (t.readyNs-t.captureNs)/1e6, (t.startNs-t.readyNs)/1e6,
+                            (t.doneNs-t.startNs)/1e6, (t.uploadNs-t.doneNs)/1e6,
+                            (t.uploadNs-t.captureNs)/1e6, (submitMonoNs-t.captureNs)/1e6);
+                    }
                 }
             }
         }
@@ -3606,6 +4279,9 @@ public:
     }
 
     void releaseEgl() {
+        depth.release();
+        probeProgram = probeFbo = 0;
+        easu = {};
         if (eglDisplay != EGL_NO_DISPLAY) {
             if (prevFrameSync != nullptr && eglContext != EGL_NO_CONTEXT) {
                 glDeleteSync(prevFrameSync);
@@ -3662,8 +4338,10 @@ JNIEXPORT jlong JNICALL Java_dev_pulsar_home_VrEngineNative_create(JNIEnv*, jcla
 }
 
 JNIEXPORT jboolean JNICALL Java_dev_pulsar_home_VrEngineNative_initSurface(
-    JNIEnv* env, jclass, jobject surface, jint w, jint h) {
+    JNIEnv* env, jclass, jobject surface, jint w, jint h, jobject assets) {
     if (!ph::gEngine || !surface) return JNI_FALSE;
+    ph::gEngine->depth.assets = AAssetManager_fromJava(env, assets);
+    if (!ph::gEngine->depth.assets) return JNI_FALSE;
     ANativeWindow* win = ANativeWindow_fromSurface(env, surface);
     if (!win) return JNI_FALSE;
     return ph::gEngine->initEgl(win, w, h) ? JNI_TRUE : JNI_FALSE;
@@ -3671,6 +4349,15 @@ JNIEXPORT jboolean JNICALL Java_dev_pulsar_home_VrEngineNative_initSurface(
 
 JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_releaseSurface(JNIEnv*, jclass) {
     if (ph::gEngine) ph::gEngine->releaseEgl();
+}
+
+JNIEXPORT jbyteArray JNICALL Java_dev_pulsar_home_VrEngineNative_readStereoProbe(
+    JNIEnv* env, jclass, jint slot) {
+    uint8_t pixels[64 * 64 * 4];
+    if (!ph::gEngine || slot < 0 || slot > 1 || !ph::gEngine->readStereoProbe(slot, pixels)) return nullptr;
+    auto bytes = env->NewByteArray(sizeof(pixels));
+    if (bytes) env->SetByteArrayRegion(bytes, 0, sizeof(pixels), reinterpret_cast<jbyte*>(pixels));
+    return bytes;
 }
 
 JNIEXPORT jint JNICALL Java_dev_pulsar_home_VrEngineNative_getWindowTexture(JNIEnv*, jclass, jint slot) {
@@ -3686,6 +4373,8 @@ JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_setWindowTexMatrix(
         env->GetFloatArrayRegion(mat, 0, 16, ph::gEngine->texMats[slot]);
     }
     ph::gEngine->windows[slot].hasFrame = (hasFrame == JNI_TRUE);
+    if (!hasFrame) ++ph::gEngine->windows[slot].sourceRevision;
+    ++ph::gEngine->sourceFrames[slot];
 }
 
 JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_configureWindow(
@@ -3834,6 +4523,14 @@ JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_resetWindowScales(JNI
     }
 }
 
+JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_resetWindowDistanceOffsets(JNIEnv*, jclass) {
+    if (!ph::gEngine) return;
+    std::lock_guard<std::mutex> lk(ph::gEngine->stateMu);
+    for (int i = 0; i < ph::kMaxWindows; ++i) {
+        ph::gEngine->windows[i].resetDistanceOffset();
+    }
+}
+
 JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_notifyPointerActivity(JNIEnv*, jclass) {
     if (!ph::gEngine) return;
     std::lock_guard<std::mutex> lk(ph::gEngine->stateMu);
@@ -3844,6 +4541,7 @@ JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_endExternalSession(JN
     if (!ph::gEngine) return;
     std::lock_guard<std::mutex> lk(ph::gEngine->stateMu);
     ph::gEngine->extPose.endSession();
+    ph::gEngine->bareHands.clear();
     ph::gEngine->clearAllInteractionStateLocked();
     ph::gEngine->prevHandLiveDiag[0] = ph::gEngine->prevHandLiveDiag[1] = false;
     ph::gEngine->prevHandStateDiag[0] = ph::gEngine->prevHandStateDiag[1] = 0;
@@ -3852,6 +4550,73 @@ JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_endExternalSession(JN
     ph::gEngine->prevRenderedTrackState = -1;
     ph::gEngine->prevCadenceHeadSeq = 0;
     ph::gEngine->consecutiveHeadReuse = 0;
+}
+
+JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_endExternalGestureSession(JNIEnv*, jclass) {
+    if (!ph::gEngine) return;
+    std::lock_guard<std::mutex> lk(ph::gEngine->stateMu);
+    ph::gEngine->bareHands.clear();
+    if (ph::gEngine->controlMode == ph::CTRL_GESTURE) {
+        ph::gEngine->clearAllInteractionStateLocked();
+    }
+}
+
+JNIEXPORT jint JNICALL Java_dev_pulsar_home_VrEngineNative_feedExternalBareHand(
+    JNIEnv* env, jclass, jint handIdx, jboolean valid, jlong deviceNs, jint gestureFlags,
+    jfloat pinchStrength, jfloat confidence,
+    jfloat aimOx, jfloat aimOy, jfloat aimOz,
+    jfloat aimDx, jfloat aimDy, jfloat aimDz,
+    jfloatArray joints63) {
+    if (!ph::gEngine || handIdx < 0 || handIdx > 1) return 0;
+    ph::Vec3 joints[ph::kBareHandJointCount] = {};
+    const ph::Vec3* jointsPtr = nullptr;
+    if (valid == JNI_TRUE && joints63 != nullptr && env->GetArrayLength(joints63) >= ph::kBareHandJointCount * 3) {
+        jfloat raw[ph::kBareHandJointCount * 3] = {};
+        env->GetFloatArrayRegion(joints63, 0, ph::kBareHandJointCount * 3, raw);
+        for (int j = 0; j < ph::kBareHandJointCount; ++j) {
+            joints[j] = {raw[j * 3], raw[j * 3 + 1], raw[j * 3 + 2]};
+        }
+        jointsPtr = joints;
+    }
+    int64_t nowNs = ph::ExternalPoseState::monotonicNowNs();
+    std::lock_guard<std::mutex> lk(ph::gEngine->stateMu);
+    // Strict mutual exclusion: reject bare-hand feeds outside CTRL_GESTURE mode
+    if (ph::gEngine->controlMode != ph::CTRL_GESTURE) return 0;
+    bool lostWhilePinching = false;
+    int edge = ph::gEngine->bareHands.feed(
+        nowNs, handIdx, valid == JNI_TRUE, static_cast<int64_t>(deviceNs),
+        static_cast<uint32_t>(gestureFlags), pinchStrength, confidence,
+        {aimOx, aimOy, aimOz}, {aimDx, aimDy, aimDz}, jointsPtr, lostWhilePinching);
+    if (lostWhilePinching || (valid != JNI_TRUE && ph::gEngine->pressState[handIdx].active)) {
+        ph::gEngine->pressState[handIdx].lostDuringPress = true;
+        if (ph::gEngine->grabHand == handIdx) {
+            if (ph::gEngine->grabSlot >= 0 && ph::gEngine->grabSlot < ph::kMaxWindows) {
+                ph::gEngine->windows[ph::gEngine->grabSlot].grabbed = false;
+                ph::gEngine->windows[ph::gEngine->grabSlot].resizing = false;
+                ph::gEngine->windows[ph::gEngine->grabSlot].resizeCorner = -1;
+            }
+            ph::gEngine->grabHand = -1;
+            ph::gEngine->grabSlot = -1;
+            ph::gEngine->grabActive = false;
+            ph::gEngine->grabEverMoved = false;
+            ph::gEngine->grabIsResize = false;
+            ph::gEngine->grabDidDepth = false;
+            ph::gEngine->grabCorner = -1;
+        }
+    }
+    return edge;
+}
+
+JNIEXPORT jfloatArray JNICALL Java_dev_pulsar_home_VrEngineNative_handleGesturePinch(
+    JNIEnv* env, jclass, jint handIdx, jboolean pressed) {
+    jfloat outArr[11] = {-1.0f, -1.0f, 0.5f, 0.5f, -1.0f, 0.5f, 0.5f, -1.0f, 0.5f, 0.5f, 0.0f};
+    if (ph::gEngine) {
+        ph::ControllerActionResult r = ph::gEngine->handleGesturePinch(handIdx, pressed == JNI_TRUE);
+        r.toFloatArray(outArr);
+    }
+    jfloatArray out = env->NewFloatArray(11);
+    env->SetFloatArrayRegion(out, 0, 11, outArr);
+    return out;
 }
 
 JNIEXPORT jfloatArray JNICALL Java_dev_pulsar_home_VrEngineNative_handleControllerButton(
@@ -3932,6 +4697,8 @@ JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_feedExternalHand6Dof(
     if (!ph::gEngine || handIdx < 0 || handIdx > 1) return;
     int64_t nowNs = ph::ExternalPoseState::monotonicNowNs();
     std::lock_guard<std::mutex> lk(ph::gEngine->stateMu);
+    // Strict mutual exclusion: physical 6DoF controllers cannot feed poses in CTRL_GESTURE mode
+    if (ph::gEngine->controlMode == ph::CTRL_GESTURE) return;
     ph::gEngine->extPose.feedHand(nowNs, handIdx, valid == JNI_TRUE, {qx, qy, qz, qw}, {px, py, pz});
 }
 
@@ -3939,6 +4706,7 @@ JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_setExternalHandStates
     JNIEnv*, jclass, jint h0State, jint h1State) {
     if (!ph::gEngine) return;
     std::lock_guard<std::mutex> lk(ph::gEngine->stateMu);
+    if (ph::gEngine->controlMode == ph::CTRL_GESTURE) return;
     ph::gEngine->extPose.setHandTrackStates(h0State, h1State);
 }
 
@@ -3978,6 +4746,16 @@ JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_setControlMode(JNIEnv
         ph::gEngine->controlMode = clamped;
         ph::gEngine->gazeMode = (clamped == ph::CTRL_GAZE);
         ph::gEngine->clearAllInteractionStateLocked();
+        ph::gEngine->bareHands.clear();
+        if (clamped == ph::CTRL_GESTURE) {
+            // Mutual exclusion: invalidate physical 6DoF controller poses and CF20 state immediately
+            for (int h = 0; h < 2; ++h) {
+                ph::gEngine->extPose.hands[h].valid = false;
+                ph::gEngine->extPose.hands[h].trackState = 0;
+                ph::gEngine->extPose.hands[h].lastHostNs = 0;
+            }
+            ph::gEngine->cf20Pose.disconnect();
+        }
     }
 }
 
@@ -4129,6 +4907,7 @@ JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_recenter(JNIEnv*, jcl
         ph::gEngine->windows[i].resetDrag();
     }
     ph::gEngine->extPose.recenter();
+    ph::gEngine->bareHands.resetRayFilters();
     ph::gEngine->lastHeadYawRad = 0.0f;
     ph::gEngine->lastHeadPitchDeg = 0.0f;
     ph::gEngine->lastHeadQ = ph::Quat::identity();
@@ -4137,8 +4916,18 @@ JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_recenter(JNIEnv*, jcl
     ph::gEngine->cf20Pose.recenterToHeadYaw(0.0f);
 }
 
-JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_renderFrame(JNIEnv*, jclass, jfloat dtSec) {
-    if (ph::gEngine) ph::gEngine->renderFrame(dtSec);
+JNIEXPORT jint JNICALL Java_dev_pulsar_home_VrEngineNative_renderFrame(
+    JNIEnv*, jclass, jfloat dtSec, jint mode, jint strength, jint position) {
+    if (!ph::gEngine) return 0;
+    ph::gEngine->renderFrame(dtSec, mode, strength, position);
+    return ph::gEngine->depth.status;
+}
+
+JNIEXPORT jfloat JNICALL Java_dev_pulsar_home_VrEngineNative_getDepthInset(
+    JNIEnv*, jclass, jint slot) {
+    if (!ph::gEngine) return 0.f;
+    std::lock_guard<std::mutex> lk(ph::gEngine->stateMu);
+    return slot == ph::gEngine->presentedDepthSlot ? ph::gEngine->presentedDepthInset : 0.f;
 }
 
 JNIEXPORT jfloatArray JNICALL Java_dev_pulsar_home_VrEngineNative_getHoveredHit(JNIEnv* env, jclass) {

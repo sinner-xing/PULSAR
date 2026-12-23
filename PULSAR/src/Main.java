@@ -26,7 +26,7 @@ public final class Main extends Activity {
         return session==null?null:session.latestPose();
     }
     private CheckBox tracing;
-    private Button marker, stopBridge;
+    private Button marker, stopBridge, tracking, handPreview, homeTab, debugTab;
     private volatile Trace active;
     private volatile Live activeLive;
     private volatile boolean enabled;
@@ -51,8 +51,8 @@ public final class Main extends Activity {
         return result;
     }
     private static final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private LinearLayout panel,screen;
-    private ScrollView scroll;
+    private LinearLayout panel,screen,tabs;
+    private ScrollView home,scroll;
     private BareView preview;
     private boolean bareMode;
     private TextView output, captureStatus;
@@ -117,13 +117,39 @@ public final class Main extends Activity {
         calibrating=false;video=true;fusion=true;frameCount=18000; // ~20 min continuous 6DoF session
         selectEndpoint();
     }
+    private void startHandPreview(){
+        bridgeMode=false;handTest=false;calibrating=false;
+        video=true;fusion=true;frameCount=225;
+        selectEndpoint(true);
+    }
+    private void stopTracking(){
+        Live l=activeLive;
+        if(l!=null && l.streamOnly){
+            l.requestStop=true;
+            tracking.setEnabled(false);
+            Log.i("Pulsar","用户停止 6DoF 联动 ns="+System.nanoTime());
+            showCaptureStatus("正在停止 6DoF 追踪",muted);
+        }
+        else Toast.makeText(this,"当前未运行 6DoF 追踪",Toast.LENGTH_SHORT).show();
+    }
     private byte[] archive;
 
     private void busy(boolean value) {
+        tracking.setEnabled(!value);
+        if(!value){
+            tracking.setText("启动 6DoF 追踪");
+            tracking.setOnClickListener(v->startBridgeMode());
+        }
+        if(handPreview!=null)handPreview.setEnabled(!value);
         for (int i=0;i<panel.getChildCount();i++) {
             View view=panel.getChildAt(i);
             if (view instanceof Button && view!=marker && view!=stopBridge) view.setEnabled(!value);
         }
+    }
+    private void setupError(String message){
+        bridgeMode=bareMode=false;
+        showCaptureStatus(message,0xffff9797);
+        report(message);
     }
     private void failed(Exception e) {
         Log.e("Pulsar","操作失败",e);
@@ -135,7 +161,7 @@ public final class Main extends Activity {
         if (code!=CAMERA_FOR_USB) return;
         if (grants.length==1 && grants[0]==android.content.pm.PackageManager.PERMISSION_GRANTED)
             selectEndpoint(bareMode);
-        else report("未获得相机权限，无法访问含视频接口的 USB 套件");
+        else setupError("未获得相机权限，无法访问含视频接口的 USB 套件");
     }
     private void selectEndpoint() {
         selectEndpoint(false);
@@ -145,7 +171,7 @@ public final class Main extends Activity {
         captureStatus.setVisibility(View.GONE);
         output.setText("");
         UsbManager manager=getSystemService(UsbManager.class);
-        if (manager==null) { report("未提供 USB 服务"); return; }
+        if (manager==null) { setupError("未提供 USB 服务"); return; }
         ArrayList<Capture> choices=new ArrayList<>();
         ArrayList<String> names=new ArrayList<>();
         for (UsbDevice device:manager.getDeviceList().values()) {
@@ -162,7 +188,11 @@ public final class Main extends Activity {
                 }
             }
         }
-        if (choices.isEmpty()) { report("没有 12d1:3a09 的 HID 中断输入端点，请记录 USB 接口列表"); return; }
+        if (choices.isEmpty()) {
+            setupError("未找到 6DoF 套件，请检查 USB 连接");
+            report("没有 12d1:3a09 的 HID 中断输入端点，请记录 USB 接口列表");
+            return;
+        }
         if (checkSelfPermission(android.Manifest.permission.CAMERA)!=android.content.pm.PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{android.Manifest.permission.CAMERA},CAMERA_FOR_USB);
             return;
@@ -176,7 +206,7 @@ public final class Main extends Activity {
                         PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_ONE_SHOT);
                 if (result == null) throw new IllegalStateException("无法请求 USB 权限");
                 manager.requestPermission(pending.device, result);
-            } catch (RuntimeException ex) { pending = null; failed(ex); }
+            } catch (RuntimeException ex) { usbRequestFailed(ex); }
             return;
         }
         new AlertDialog.Builder(this).setTitle(calibrating?"查询套件标定 · 不写设备参数":video?"启动双目视频与 HID，不保存画面":"临时接管 HID 接口 2 · 读取 256 次")
@@ -189,8 +219,14 @@ public final class Main extends Activity {
                             PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_ONE_SHOT);
                     if (result==null) throw new IllegalStateException("无法请求 USB 权限");
                     manager.requestPermission(pending.device,result);
-                } catch (RuntimeException ex) { pending=null; failed(ex); }
-            }).show();
+                } catch (RuntimeException ex) { usbRequestFailed(ex); }
+            }).setOnCancelListener(d->bridgeMode=bareMode=false).show();
+    }
+    private void usbRequestFailed(RuntimeException ex){
+        pending=null;
+        bridgeMode=bareMode=false;
+        showCaptureStatus("请求 USB 权限失败，详见调试页",0xffff9797);
+        failed(ex);
     }
     private void capture() {
         Capture session=pending;
@@ -198,7 +234,7 @@ public final class Main extends Activity {
         UsbManager manager=getSystemService(UsbManager.class);
         if (!manager.hasPermission(session.device)) {
             busy(false);
-            report("未获得 USB 权限");
+            setupError("未获得 USB 权限");
             return;
         }
         if(calibrating){
@@ -221,7 +257,7 @@ public final class Main extends Activity {
         seconds.setText("点击后倒计时 3 秒");
         boolean repeatHands=video && fusion && handTest && !bridgeMode;
         AlertDialog dialog=new AlertDialog.Builder(this)
-                .setTitle(bareMode?"裸手双目预览 · 约 15 秒":bridgeMode?"6DoF 联动采集":repeatHands?"双手采集 · 15 秒":"准备采集")
+                .setTitle(bareMode?"手势追踪 · 约 15 秒":bridgeMode?"6DoF 联动采集":repeatHands?"双手采集 · 15 秒":"准备采集")
                 .setView(seconds)
                 .setPositiveButton("开始采集",null)
                 .setNegativeButton("取消",(d,w)->d.cancel())
@@ -294,15 +330,18 @@ public final class Main extends Activity {
         super.onStop();
     }
     private void startCapture(UsbManager manager,Capture session){
-        showCaptureStatus("采集中",0xffffd27a);
+        showCaptureStatus(bridgeMode&&!enabled?"正在启动 6DoF 追踪":"采集中",0xffffd27a);
         captureStatus.setKeepScreenOn(!bridgeMode);
         if(video){
             final boolean isBridge=bridgeMode;
+            final boolean ordinaryTracking=isBridge&&!enabled;
             bridgeMode=false;
             final BareView display=bareMode?new BareView(this):null;
             bareMode=false;
             if(display!=null){
                 preview=display;
+                tabs.setVisibility(View.GONE);
+                home.setVisibility(View.GONE);
                 scroll.setVisibility(View.GONE);
                 screen.addView(display,new LinearLayout.LayoutParams(-1,0,1));
             }
@@ -327,6 +366,13 @@ public final class Main extends Activity {
                             try(HandRun hands=useHands?new HandRun(getExternalFilesDir(null),t,live.config,isBridge):null){
                                 if(live!=null)live.hands=hands;
                                 activeHands=hands;
+                                if(isBridge)runOnUiThread(()->{
+                                    tracking.setText("停止追踪");
+                                    tracking.setOnClickListener(v->stopTracking());
+                                    tracking.setEnabled(true);
+                                    if(ordinaryTracking)showCaptureStatus(hands==null?
+                                            "仅追踪头显 · 缺少手柄标定":"头显与手柄追踪已启动",mint);
+                                });
                                 String summary=KitStream.run(manager,session,t,live,!fusion && optical,hands,fusion&&isBridge);
                                 if(bare!=null)return summary+"\n"+bare.finish();
                                 return hands==null?summary:summary+hands.finish();
@@ -341,8 +387,8 @@ public final class Main extends Activity {
                     runOnUiThread(()->{
                         captureStatus.setKeepScreenOn(false);
                         if(fusion && !result.contains("SLAM OK"))
-                            showCaptureStatus("采集失败 · SLAM 未成功，详见下方结果",0xffff9797);
-                        else showCaptureStatus("采集完成",mint);
+                            showCaptureStatus("采集失败 · SLAM 未成功，详见调试页",0xffff9797);
+                        else showCaptureStatus(ordinaryTracking?"6DoF 追踪已停止":"采集完成",mint);
                         busy(false);
                         report(result);
                         finishHandDialog();
@@ -380,7 +426,8 @@ public final class Main extends Activity {
         if(preview!=null){
             screen.removeView(preview);
             preview=null;
-            scroll.setVisibility(View.VISIBLE);
+            tabs.setVisibility(View.VISIBLE);
+            selectTab(homeTab.isSelected());
         }
         if(showHandResult!=null){
             showHandResult.run();
@@ -423,7 +470,7 @@ public final class Main extends Activity {
     @Override protected void onActivityResult(int code,int result,Intent data) {
         super.onActivityResult(code,result,data);
         if (code==USB) {
-            if (pending==null) { busy(false); report("USB 授权会话已失效"); return; }
+            if (pending==null) { busy(false); setupError("USB 授权会话已失效"); return; }
             capture();
             return;
         }
@@ -494,6 +541,68 @@ public final class Main extends Activity {
             }
         }
     }
+    private void selectTab(boolean showHome){
+        home.setVisibility(showHome?View.VISIBLE:View.GONE);
+        scroll.setVisibility(showHome?View.GONE:View.VISIBLE);
+        homeTab.setSelected(showHome);
+        debugTab.setSelected(!showHome);
+        homeTab.setTextColor(showHome?mint:muted);
+        debugTab.setTextColor(showHome?muted:mint);
+        homeTab.setTypeface(showHome?Typeface.DEFAULT_BOLD:Typeface.DEFAULT);
+        debugTab.setTypeface(showHome?Typeface.DEFAULT:Typeface.DEFAULT_BOLD);
+    }
+    private Button tab(String text,boolean showHome){
+        Button b=new Button(this,null,android.R.attr.borderlessButtonStyle);
+        b.setText(text);
+        b.setTextSize(16);
+        b.setOnClickListener(v->selectTab(showHome));
+        tabs.addView(b,new LinearLayout.LayoutParams(0,dp(60),1));
+        return b;
+    }
+    private Button homeButton(LinearLayout actions,String text,int background,int foreground){
+        Button b=new Button(this);
+        b.setAllCaps(false);
+        b.setText(text);
+        b.setTextSize(18);
+        b.setTextColor(foreground);
+        android.graphics.drawable.GradientDrawable shape=new android.graphics.drawable.GradientDrawable();
+        shape.setColor(new android.content.res.ColorStateList(
+                new int[][]{{-android.R.attr.state_enabled},{}},new int[]{0xff46556a,background}));
+        shape.setCornerRadius(dp(16));
+        b.setBackground(new android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(0x33ffffff),shape,null));
+        b.setStateListAnimator(null);
+        b.setMinWidth(dp(300));
+        LinearLayout.LayoutParams row=new LinearLayout.LayoutParams(-2,dp(60));
+        row.setMargins(0,dp(6),0,dp(6));
+        actions.addView(b,row);
+        return b;
+    }
+    private void buildHome(boolean hasPreview){
+        home=new ScrollView(this);
+        home.setFillViewport(true);
+        screen.addView(home,new LinearLayout.LayoutParams(-1,0,1));
+        LinearLayout actions=new LinearLayout(this);
+        actions.setOrientation(LinearLayout.VERTICAL);
+        actions.setGravity(Gravity.CENTER);
+        actions.setPadding(dp(20),dp(24),dp(20),dp(24));
+        home.addView(actions);
+        TextView title=new TextView(this);
+        title.setText("PULSAR");
+        title.setGravity(Gravity.CENTER);
+        title.setLetterSpacing(.18f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextSize(32);
+        title.setTextColor(white);
+        title.setPadding(0,0,0,dp(28));
+        actions.addView(title);
+        tracking=homeButton(actions,"启动 6DoF 追踪",mint,0xff0b1220);
+        tracking.setOnClickListener(v->startBridgeMode());
+        if(hasPreview){
+            handPreview=homeButton(actions,"启动手势",0xff21344e,white);
+            handPreview.setOnClickListener(v->startHandPreview());
+        }
+    }
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         screen=new LinearLayout(this);
@@ -512,12 +621,20 @@ public final class Main extends Activity {
         captureStatus.setPadding(dp(16),dp(16),dp(16),dp(16));
         captureStatus.setVisibility(View.GONE);
         screen.addView(captureStatus);
+        boolean hasPreview=new File(getApplicationInfo().nativeLibraryDir,"libbare.so").isFile();
+        buildHome(hasPreview);
         scroll = new ScrollView(this);
-        screen.addView(scroll);
+        screen.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
         panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setPadding(dp(22),dp(18),dp(22),dp(24));
         scroll.addView(panel);
+        tabs=new LinearLayout(this);
+        tabs.setBackgroundColor(0xff121f32);
+        screen.addView(tabs);
+        homeTab=tab("首页",true);
+        debugTab=tab("调试",false);
+        selectTab(true);
         setContentView(screen);
         label("P U L S A R     /     09",15,mint).setTypeface(Typeface.MONOSPACE);
         label("追踪输入与自检",28,white).setTypeface(Typeface.DEFAULT_BOLD);
@@ -531,23 +648,9 @@ public final class Main extends Activity {
             if(t!=null)t.marker=System.nanoTime();
             Toast.makeText(this,t==null?"没有运行中的追踪":"已标记",Toast.LENGTH_SHORT).show();
         });
-        button("启动 6DoF 联动服务 · 推送给 PULSAR-Home",v->startBridgeMode());
-        stopBridge=button("停止 6DoF 联动",v->{
-            Live l=activeLive;
-            if(l!=null && l.streamOnly){
-                l.requestStop=true;
-                Log.i("Pulsar","用户停止 6DoF 联动 ns="+System.nanoTime());
-                showCaptureStatus("正在停止 6DoF 联动",muted);
-            }
-            else Toast.makeText(this,"当前未运行 6DoF 联动",Toast.LENGTH_SHORT).show();
-        });
-        if(new File(getApplicationInfo().nativeLibraryDir,"libbare.so").isFile()){
-            button("裸手双目预览 · 21 点 · 约 15 秒",v->{
-                bridgeMode=false;handTest=false;calibrating=false;
-                video=true;fusion=true;frameCount=225;
-                selectEndpoint(true);
-            });
-        }
+        button("启动 6DoF 联动服务",v->startBridgeMode());
+        stopBridge=button("停止 6DoF 联动",v->stopTracking());
+        if(hasPreview)button("裸手双目追踪 · 21 点 · 约 15 秒",v->startHandPreview());
         button("本机标定 · 运动验证 15 秒",v->calibrated(225,false));
         button("本机标定 · 连续融合 120 秒",v->calibrated(1800,false));
         button("双手光学与惯性融合 · 15 秒",v->calibrated(225,true));

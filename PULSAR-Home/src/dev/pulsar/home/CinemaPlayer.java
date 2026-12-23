@@ -2,6 +2,8 @@ package dev.pulsar.home;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
 import android.media.MediaPlayer;
 import android.media.TimedText;
 import android.net.Uri;
@@ -64,7 +66,7 @@ public final class CinemaPlayer {
     private final Context ctx;
     private MediaPlayer player;
     private volatile boolean prepared;
-    private int videoW = 1920, videoH = 1080;
+    private volatile int videoW = 1920, videoH = 1080;
     private volatile int cachedDurationMs = 0;
     private String currentMediaKey = null;
     private long lastResumeSaveMs = 0;
@@ -75,47 +77,65 @@ public final class CinemaPlayer {
     private final List<SubCue> externalSubs = new ArrayList<>();
     private volatile String embeddedSubText = "";
     private volatile boolean subtitlesEnabled = true;
+    private volatile AudioDeviceInfo preferredAudioDevice = null;
 
     public CinemaPlayer(Context ctx) {
         this.ctx = ctx.getApplicationContext();
     }
 
-    /**
-     * Auto-detects 3D stereo layout from filename or URL (e.g. HSBS / Full-SBS / OU / VR180 / VR360).
-     * Returns -1 when no recognizable 3D tag is present so user's current setting is kept.
-     */
+    /** Routes local 3D Cinema MediaPlayer audio to a specific device (e.g. CV10 USB/HDMI or phone speaker; null = system default). */
+    public synchronized boolean setPreferredAudioDevice(AudioDeviceInfo device) {
+        this.preferredAudioDevice = device;
+        if (player == null) return true;
+        try {
+            return player.setPreferredDevice(device);
+        } catch (Throwable t) {
+            Log.w(TAG, "setPreferredDevice failed: " + t.getMessage());
+            return false;
+        }
+    }
+
+    // English format codes must be whole tokens (beach, House and table are titles).
+    private static boolean tag(String name, String codes) {
+        return Pattern.compile("(?<![a-z0-9])(?:" + codes + ")(?![a-z0-9])").matcher(name).find();
+    }
+
+    static boolean explicitSize(String name) {
+        String s = name.toLowerCase(Locale.ROOT);
+        return tag(s, "(?:half|full)[ _-]?(?:sbs|ou|tb)|[hf](?:sbs|ou|tb)")
+            || s.contains("半宽") || s.contains("半高") || s.contains("全宽") || s.contains("全高");
+    }
+
     public static int detectStereoModeFromName(String name) {
         if (name == null || name.isEmpty()) return -1;
         String s = name.toLowerCase(Locale.ROOT);
-        boolean has360 = s.contains("vr360") || s.contains("360°") || s.contains("360度")
-            || s.contains("_360") || s.contains(".360.");
-        boolean hasOu = s.contains("half-ou") || s.contains("half_ou") || s.contains("hou")
-            || s.contains("full-ou") || s.contains("full_ou") || s.contains("fou")
-            || s.contains("上下") || s.contains("_ou") || s.contains(".ou.")
-            || s.contains("_tb") || s.contains(".tb.") || s.contains("tab") || s.contains("over-under");
-        if (has360) {
-            return (hasOu || s.contains("3d")) ? VrEngineNative.STEREO_VR360_OU : VrEngineNative.STEREO_VR360;
+        boolean ou = tag(s, "(?:half[ _-]?|full[ _-]?|h|f)?(?:ou|tb)|tab|over[ _-]under")
+                || s.contains("上下") || s.contains("全高") || s.contains("半高");
+        boolean sbs = tag(s, "(?:half[ _-]?|full[ _-]?|h|f)?sbs|sxs|lr")
+                || s.contains("左右") || s.contains("全宽") || s.contains("半宽");
+        boolean mono = tag(s, "mono|2d");
+        if (tag(s, "fisheye(?:180)?|mkx") || s.contains("鱼眼")) {
+            if (ou) return VrEngineNative.STEREO_FISHEYE_180_OU;
+            return mono ? VrEngineNative.STEREO_FISHEYE_180_2D : VrEngineNative.STEREO_FISHEYE_180_SBS;
         }
-        if (s.contains("vr180") || s.contains("180°") || s.contains("180度")
-                || s.contains("_180x180") || s.contains("180_sbs")) {
-            return VrEngineNative.STEREO_VR180;
+        if (tag(s, "eac(?:360)?")) {
+            if (ou) return VrEngineNative.STEREO_EAC_360_OU;
+            return sbs ? VrEngineNative.STEREO_EAC_360_SBS : VrEngineNative.STEREO_EAC_360_2D;
         }
-        if (s.contains("full-sbs") || s.contains("full_sbs") || s.contains("full sbs")
-                || s.contains("fsbs") || s.contains("左右全宽") || s.contains("全宽")) {
-            return VrEngineNative.STEREO_FULL_SBS;
+        if (tag(s, "cubemap")) return -1;
+        if (tag(s, "(?:vr)?360") || s.contains("360°") || s.contains("360度")) {
+            if (ou || (tag(s, "3d") && !sbs)) return VrEngineNative.STEREO_VR360_OU;
+            return sbs ? VrEngineNative.STEREO_VR360_SBS : VrEngineNative.STEREO_VR360;
         }
-        if (s.contains("half-sbs") || s.contains("half_sbs") || s.contains("hsbs")
-                || s.contains("左右半宽") || s.contains("半宽") || s.contains("左右")
-                || s.contains(".sbs") || s.contains("_sbs") || s.contains("sxs")) {
-            return VrEngineNative.STEREO_HALF_SBS;
+        if (tag(s, "(?:vr)?180|180x180") || s.contains("180°") || s.contains("180度")) {
+            if (ou) return VrEngineNative.STEREO_VR180_OU;
+            return mono ? VrEngineNative.STEREO_VR180_2D : VrEngineNative.STEREO_VR180;
         }
-        if (s.contains("full-ou") || s.contains("full_ou") || s.contains("fou")
-                || s.contains("上下全高") || s.contains("全高")) {
-            return VrEngineNative.STEREO_FULL_OU;
-        }
-        if (hasOu) {
-            return VrEngineNative.STEREO_HALF_OU;
-        }
+        if (mono) return VrEngineNative.STEREO_2D;
+        if (sbs) return tag(s, "(?:full[ _-]?|f)sbs") || s.contains("全宽")
+            ? VrEngineNative.STEREO_FULL_SBS : VrEngineNative.STEREO_HALF_SBS;
+        if (ou) return tag(s, "(?:full[ _-]?|f)(?:ou|tb)") || s.contains("全高")
+            ? VrEngineNative.STEREO_FULL_OU : VrEngineNative.STEREO_HALF_OU;
         return -1;
     }
 
@@ -148,6 +168,13 @@ public final class CinemaPlayer {
         currentAudioPos = 0;
         try {
             player = new MediaPlayer();
+            player.setAudioAttributes(new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                .build());
+            if (preferredAudioDevice != null) {
+                try { player.setPreferredDevice(preferredAudioDevice); } catch (Throwable ignored) {}
+            }
             player.setSurface(surface);
             if (uri != null) {
                 player.setDataSource(ctx, uri);
@@ -156,7 +183,7 @@ public final class CinemaPlayer {
             }
             player.setLooping(true);
             player.setOnVideoSizeChangedListener((mp, w, h) -> {
-                if (w > 0 && h > 0) {
+                if (mp == player && w > 0 && h > 0) {
                     videoW = w;
                     videoH = h;
                     if (cb != null) cb.onVideoAspect(computeAspect(w, h, stereoMode));
@@ -345,7 +372,7 @@ public final class CinemaPlayer {
         if (stereoMode == VrEngineNative.STEREO_FULL_SBS) return raw * 0.5f;
         if (stereoMode == VrEngineNative.STEREO_FULL_OU)  return raw * 2.0f;
         // Half-SBS and Half-OU keep original 16:9 / 21:9 aspect ratio
-        return Math.max(0.5f, Math.min(3.0f, raw));
+        return raw;
     }
 
     public float currentAspect(int stereoMode) {

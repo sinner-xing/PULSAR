@@ -19,6 +19,7 @@
 !/*/src/**/*.cpp
 !/PULSAR/src/HandWeight.ld
 !/*/jni/
+!/PULSAR-Home/jni/FSR-LICENSE.txt
 !/*/jni/**/*.cpp
 !/*/jni/**/*.h
 !/*/res/

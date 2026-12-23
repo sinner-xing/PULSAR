@@ -19,7 +19,7 @@ final class BareView extends View {
     BareView(Context context){
         super(context);
         setBackgroundColor(0xff0b1220);
-        setContentDescription("裸手双目实时预览");
+        setContentDescription("裸手双目实时追踪");
     }
 
     synchronized void show(byte[] images,float[] result,float[][] world,boolean hasPose,

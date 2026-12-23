@@ -28,7 +28,8 @@ public final class HomePrefs {
     public static final boolean DEF_FORCE_PORTRAIT    = false;
     public static final boolean DEF_PHONE_CROP_169    = true;
     public static final boolean DEF_PHONE_SWAP_EYES   = false;
-    public static final int     DEF_STEREO_MODE       = VrEngineNative.STEREO_HALF_SBS;
+    public static final boolean DEF_PHONE_THEATER     = false;
+    public static final int     DEF_STEREO_MODE       = VrEngineNative.STEREO_2D;
     public static final boolean DEF_SWAP_EYES         = false;
     public static final boolean DEF_REQUIRE_PULSAR    = false;
     public static final boolean DEF_GAZE_MODE         = false;
@@ -36,6 +37,9 @@ public final class HomePrefs {
     public static final String  DEF_CF20_ADDRESS      = "";
     public static final boolean DEF_SCREEN_INTERACT   = false;
     public static final boolean DEF_HZ90              = true;
+    public static final int     AUDIO_OUT_GLASSES     = 0;
+    public static final int     AUDIO_OUT_PHONE       = 1;
+    public static final int     DEF_AUDIO_OUTPUT      = AUDIO_OUT_GLASSES;
     public static final String  DEF_PC_HOST           = "192.168.1.100";
     public static final int     DEF_PC_PORT           = 19090;
     public static final String  DEF_CINEMA_URL        = "";
@@ -56,6 +60,7 @@ public final class HomePrefs {
     public boolean forcePortrait    = DEF_FORCE_PORTRAIT;
     public boolean phoneCrop169     = DEF_PHONE_CROP_169;
     public boolean phoneSwapEyes    = DEF_PHONE_SWAP_EYES;
+    public boolean phoneTheaterMode = DEF_PHONE_THEATER;
     public int     cinemaStereoMode = DEF_STEREO_MODE;
     public boolean cinemaSwapEyes   = DEF_SWAP_EYES;
     public boolean requirePulsar    = DEF_REQUIRE_PULSAR;
@@ -64,6 +69,7 @@ public final class HomePrefs {
     public String  cf20Address      = DEF_CF20_ADDRESS;
     public boolean screenInteract   = DEF_SCREEN_INTERACT;
     public boolean hz90Preferred    = DEF_HZ90;
+    public int     audioOutputMode  = DEF_AUDIO_OUTPUT;
     public String  savedPcHost      = DEF_PC_HOST;
     public int     savedPcPort      = DEF_PC_PORT;
     public String  savedCinemaUrl   = DEF_CINEMA_URL;
@@ -92,6 +98,7 @@ public final class HomePrefs {
         p.forcePortrait     = sp.getBoolean("forcePortrait", DEF_FORCE_PORTRAIT);
         p.phoneCrop169      = sp.getBoolean("phoneCrop169", DEF_PHONE_CROP_169);
         p.phoneSwapEyes     = sp.getBoolean("phoneSwapEyes", DEF_PHONE_SWAP_EYES);
+        p.phoneTheaterMode  = sp.getBoolean("phoneTheaterMode", DEF_PHONE_THEATER);
         p.cinemaStereoMode  = sp.getInt("cinemaStereoMode", DEF_STEREO_MODE);
         p.cinemaSwapEyes    = sp.getBoolean("cinemaSwapEyes", DEF_SWAP_EYES);
         p.requirePulsar     = sp.getBoolean("requirePulsar", DEF_REQUIRE_PULSAR);
@@ -103,6 +110,7 @@ public final class HomePrefs {
         if (p.cf20Address == null) p.cf20Address = DEF_CF20_ADDRESS;
         p.screenInteract    = sp.getBoolean("screenInteract", DEF_SCREEN_INTERACT);
         p.hz90Preferred     = sp.getBoolean("hz90Preferred", DEF_HZ90);
+        p.audioOutputMode   = Math.max(0, Math.min(1, sp.getInt("audioOutputMode", DEF_AUDIO_OUTPUT)));
         p.savedPcHost       = sp.getString("savedPcHost", DEF_PC_HOST);
         p.savedPcPort       = sp.getInt("savedPcPort", DEF_PC_PORT);
         p.savedCinemaUrl    = sp.getString("savedCinemaUrl", DEF_CINEMA_URL);
@@ -129,6 +137,7 @@ public final class HomePrefs {
             .putBoolean("forcePortrait", s.forcePortrait)
             .putBoolean("phoneCrop169", s.phoneCrop169)
             .putBoolean("phoneSwapEyes", s.phoneSwapEyes)
+            .putBoolean("phoneTheaterMode", s.phoneTheaterMode)
             .putInt("cinemaStereoMode", s.cinemaStereoMode)
             .putBoolean("cinemaSwapEyes", s.cinemaSwapEyes)
             .putBoolean("requirePulsar", s.requirePulsar)
@@ -137,6 +146,7 @@ public final class HomePrefs {
             .putString("cf20Address", s.cf20Address == null ? "" : s.cf20Address)
             .putBoolean("screenInteract", s.screenInteract)
             .putBoolean("hz90Preferred", s.hz90Preferred)
+            .putInt("audioOutputMode", s.audioOutputMode)
             .putString("savedPcHost", s.savedPcHost)
             .putInt("savedPcPort", s.savedPcPort)
             .putString("savedCinemaUrl", s.savedCinemaUrl)
@@ -161,6 +171,7 @@ public final class HomePrefs {
         s.forcePortrait        = p.forcePortrait;
         s.phoneCrop169         = p.phoneCrop169;
         s.phoneSwapEyes        = p.phoneSwapEyes;
+        s.phoneTheaterMode     = p.phoneTheaterMode;
         s.cinemaStereoMode     = p.cinemaStereoMode;
         s.cinemaSwapEyes       = p.cinemaSwapEyes;
         s.requirePulsar        = p.requirePulsar;
@@ -169,6 +180,7 @@ public final class HomePrefs {
         s.cf20Address          = p.cf20Address == null ? "" : p.cf20Address;
         s.screenInteract       = p.screenInteract;
         s.hz90Preferred        = p.hz90Preferred;
+        s.audioOutputMode      = p.audioOutputMode;
         s.savedPcHost          = p.savedPcHost;
         s.savedPcPort          = p.savedPcPort;
         s.savedCinemaUrl       = p.savedCinemaUrl;
@@ -192,6 +204,7 @@ public final class HomePrefs {
             s.rollLock             = DEF_ROLL_LOCK;
             s.predictLeadMs        = DEF_PREDICT_LEAD_MS;
             s.screenInteract       = DEF_SCREEN_INTERACT;
+            s.phoneTheaterMode     = DEF_PHONE_THEATER;
             saveFromService(ctx, s);
             return load(ctx);
         }
@@ -212,6 +225,7 @@ public final class HomePrefs {
                 .putBoolean("rollLock", DEF_ROLL_LOCK)
                 .putFloat("predictLeadMs", DEF_PREDICT_LEAD_MS)
                 .putBoolean("screenInteract", DEF_SCREEN_INTERACT)
+                .putBoolean("phoneTheaterMode", DEF_PHONE_THEATER)
                 .apply();
         }
         return def;

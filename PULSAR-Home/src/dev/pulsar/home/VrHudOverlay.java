@@ -35,6 +35,7 @@ public final class VrHudOverlay {
     public static final int DRAWER_PC     = 3;
     public static final int DRAWER_PULSAR = 4;
     public static final int DRAWER_CONFIG = 5;
+    public static final int DRAWER_DEPTH  = 6;
 
     public interface Actions {
         void onTogglePhoneScreen();
@@ -42,12 +43,16 @@ public final class VrHudOverlay {
         void onSetPhonePreset(boolean portrait916);
         void onPhoneSwipe(boolean up);
         void onPhoneBack();
+        void onPhoneHome();
         void onCycleCinemaLockMode();
         void onToggleScreenInteract();
-        void onSetPhoneStereoMode(int mode);
+        void onProjection(boolean phone, int projection);
+        void onLayout(boolean phone, int layout);
+        void onFullSize(boolean phone, int mode);
         void onTogglePhoneSwapEyes();
         void onTogglePhoneCrop169();
         void onTogglePhoneScreenDim();
+        void onTogglePhoneTheaterMode();
 
         void onPlayVideoUri(Uri uri, String title);
         void onOpenSystemVideoPicker();
@@ -57,7 +62,6 @@ public final class VrHudOverlay {
         void onCinemaCycleAudioTrack();
         void onCinemaToggleSubtitles();
         void onAdjustVolume(int step);
-        void onSetStereoMode(int mode);
         void onToggleSwapEyes();
         void onToggleCinemaDim();
 
@@ -72,12 +76,16 @@ public final class VrHudOverlay {
         void onReconnectCf20();
 
         void onSetRefreshMode(boolean hz90);
+        void onToggleAudioOutput();
         void onAdjustIpd(float deltaMm);
         void onAdjustDist(float deltaM);
         void onAdjustWidth(float deltaM);
         void onAdjustCurve(float delta);
         void onToggleDistortion();
         void onCycleSharpness();
+        void onDepthMode(int mode);
+        void onDepthStrength(int delta);
+        void onDepthPosition(int delta);
         void onResetDefaults();
         void onToggleDebugLogging();
         void onMarkDebugAnomaly();
@@ -90,6 +98,8 @@ public final class VrHudOverlay {
         public int phoneStereoMode = VrEngineNative.STEREO_2D;
         public boolean phoneSwapEyes = false;
         public boolean phoneCrop169 = true;
+        public boolean phoneTheaterMode = false;
+        public boolean cinemaWinVisible = false;
         public int cinemaLockMode = VrEngineNative.LOCK_SPACE; // 0=空间悬停, 1=云台柔跟, 2=绝对锁屏0DoF
         public boolean cinemaPlaying;
         public String cinemaTitle = "未选择本地视频";
@@ -106,10 +116,14 @@ public final class VrHudOverlay {
         public String pcHost = "192.168.1.100";
         public int pcPort = HomePrefs.DEF_PC_PORT;
         public boolean hz90 = true;
+        public int audioOutputMode = HomePrefs.DEF_AUDIO_OUTPUT;
+        public boolean glassesAudioDetected = false;
         public float ipdMm = HomePrefs.DEF_IPD_MM;
         public float screenDist = 2.4f;
         public float screenWidth = 2.4f;
         public float screenCurve = 0.35f;
+        public int depthMode, depthStrength, depthPosition;
+        public String depthSummary = "已关闭";
         public float sharpness = HomePrefs.DEF_SHARPNESS;
         public boolean distortion = true;
         public boolean requirePulsar = false;
@@ -131,6 +145,10 @@ public final class VrHudOverlay {
         public boolean hand2Ok = false;
         public int pulsarHz = 0;
         public float headX, headY, headZ;
+        public boolean gestureConnected = false;
+        public boolean gestureHand0Ok = false;
+        public boolean gestureHand1Ok = false;
+        public int gestureHz = 0;
     }
 
     private static final class ButtonItem {
@@ -192,7 +210,9 @@ public final class VrHudOverlay {
     private final SimpleDateFormat clockFmt = new SimpleDateFormat("HH:mm", Locale.ROOT);
 
     private static final String[] STEREO_NAMES = {
-        "2D", "半SBS", "全SBS", "半OU", "全OU", "VR180", "VR360", "360-3D"
+        "2D", "半SBS", "全SBS", "半OU", "全OU",
+        "180° SBS", "360° 2D", "360° OU", "180° 2D", "180° OU", "360° SBS",
+        "鱼眼 2D", "鱼眼 SBS", "鱼眼 OU", "EAC 2D", "EAC SBS", "EAC OU"
     };
     private static final String[] LOCK_NAMES = {
         "空间悬停", "云台柔跟", "绝对锁屏"
@@ -228,9 +248,8 @@ public final class VrHudOverlay {
     public synchronized void setCollapsed(boolean c) {
         if (this.collapsed != c) {
             this.collapsed = c;
-            if (c) {
-                activeDrawer = DRAWER_NONE;
-                showCtrlGuide = false;
+            if (!c && activeDrawer == DRAWER_CINEMA) {
+                refreshLocalVideosAsync();
             }
             this.dirty = true;
         }
@@ -453,41 +472,47 @@ public final class VrHudOverlay {
         // --- Bottom Dock Bar (y = 540..692) ---
         float dockY1 = 556, dockY2 = 682;
         float startX = 76;
-        float btnW = 226, gap = 18;
+        float gap = 18;
         int psm = Math.max(0, Math.min(STEREO_NAMES.length - 1, status.phoneStereoMode));
         String phoneSub = (psm != VrEngineNative.STEREO_2D)
             ? ("3D · " + STEREO_NAMES[psm])
-            : (status.phoneCapturing ? (status.phonePortrait ? "投屏中 · 竖屏" : "投屏中 · 横屏") : "自适应横竖屏");
+            : (status.phoneTheaterMode
+                ? "影院巨幕"
+                : (status.phoneCapturing ? (status.phonePortrait ? "竖屏投屏" : "横屏投屏") : "未投屏"));
+        String cinemaStereo = STEREO_NAMES[Math.max(0, Math.min(STEREO_NAMES.length - 1, status.stereoMode))];
+        String cinemaSub = status.cinemaPlaying ? ("播放中 · " + cinemaStereo) : cinemaStereo;
         String ctrlSub;
         if (status.controlMode == VrEngineNative.CTRL_GAZE) {
             ctrlSub = "注视操作";
         } else if (status.controlMode == VrEngineNative.CTRL_CF20) {
             ctrlSub = status.cf20Connected ? (status.cf20Battery >= 0 ? ("CF20 " + status.cf20Battery + "%") : "CF20在线") : "CF20待连";
         } else if (status.controlMode == VrEngineNative.CTRL_GESTURE) {
-            ctrlSub = "手势规划中";
+            ctrlSub = status.gestureConnected
+                ? ("手势 " + (status.gestureHand0Ok ? "L" : "-") + (status.gestureHand1Ok ? "R" : "-"))
+                : "手势待连";
         } else {
             ctrlSub = status.pulsarConnected ? "6DoF在线" : "6DoF手柄";
         }
         String[][] dockSpec = {
-            {"dock_home",   "主屏",   status.phoneCapturing ? "投屏中" : "手机巨幕"},
-            {"dock_phone",  "手机App", phoneSub},
-            {"dock_cinema", "3D影院", STEREO_NAMES[Math.max(0, Math.min(STEREO_NAMES.length - 1, status.stereoMode))]},
-            {"dock_pc",     "PC桌面", status.pcConnected ? "已连接" : "未连接"},
+            {"dock_phone",  "投屏",   phoneSub},
+            {"dock_cinema", "3D影院", cinemaSub},
             {"dock_pulsar", "操控模式", ctrlSub},
-            {"dock_cfg",    "设置",   (status.hz90 ? "90Hz" : "70Hz") + " · " + String.format(Locale.ROOT, "%.0fmm", status.ipdMm)}
+            {"dock_depth", "2D 转 3D", status.depthMode == VrHostService.DEPTH_OFF ? "关闭"
+                : (status.depthMode == VrHostService.DEPTH_CPU ? "CPU" : "GPU") + " · " + status.depthStrength + "%"},
+            {"dock_cfg",    "设置",   (status.hz90 ? "90Hz" : "70Hz") + " · " + String.format(Locale.ROOT, "%.0fmm", status.ipdMm)},
+            {"dock_hide",   "▼ 收起", "记住当前页"}
         };
-        int[] drawerMap = {DRAWER_NONE, DRAWER_PHONE, DRAWER_CINEMA, DRAWER_PC, DRAWER_PULSAR, DRAWER_CONFIG};
+        int[] drawerMap = {DRAWER_PHONE, DRAWER_CINEMA, DRAWER_PULSAR, DRAWER_DEPTH, DRAWER_CONFIG, -1};
+        float btnW = (W - startX * 2 - gap * (dockSpec.length - 1)) / dockSpec.length;
         for (int i = 0; i < dockSpec.length; i++) {
             float x1 = startX + i * (btnW + gap);
             RectF r = new RectF(x1, dockY1, x1 + btnW, dockY2);
             final int idx = i;
-            boolean active = (i == 0 && activeDrawer == DRAWER_NONE)
-                || (i > 0 && activeDrawer == drawerMap[i])
-                || (i == 4 && status.pulsarConnected);
-            buttons.add(new ButtonItem(dockSpec[i][0], dockSpec[i][1], dockSpec[i][2], r, active, i == 4 && status.pulsarConnected, () -> {
-                if (idx == 0) {
-                    activeDrawer = DRAWER_NONE;
-                    actions.onTogglePhoneScreen();
+            boolean isPulsarAccent = (i == 2 && status.pulsarConnected);
+            boolean active = (drawerMap[i] >= 0 && activeDrawer == drawerMap[i]) || isPulsarAccent;
+            buttons.add(new ButtonItem(dockSpec[i][0], dockSpec[i][1], dockSpec[i][2], r, active, isPulsarAccent, () -> {
+                if (drawerMap[idx] < 0) {
+                    setCollapsed(true);
                 } else {
                     toggleDrawer(drawerMap[idx]);
                 }
@@ -497,73 +522,65 @@ public final class VrHudOverlay {
         // --- Upper Interactive Drawer (y = 128..516) ---
         if (activeDrawer == DRAWER_PHONE) {
             int lm = Math.max(0, Math.min(2, status.cinemaLockMode));
-            addRowButtons(168, new String[][]{
-                {"ph_cap", status.phoneCapturing ? "停止投屏" : "开启投屏", "自适应横竖屏"},
+            // Row 1: Core cast & theater controls (5 buttons)
+            boolean backToCast = status.cinemaWinVisible && status.phoneCapturing;
+            String capTitle = backToCast ? "切回投屏" : (status.phoneCapturing ? "停止投屏" : "开启投屏");
+            String capSub = backToCast ? "离开本地影院" : "自适应横竖屏";
+            Runnable capAct = backToCast ? actions::onTogglePhoneScreen : actions::onTogglePhoneCapture;
+            addRowButtons(168, 92, new String[][]{
+                {"ph_cap", capTitle, capSub},
+                {"ph_theater", status.phoneTheaterMode ? "影院巨幕: 开" : "影院巨幕: 关", status.phoneTheaterMode ? "7.5m 极暗巨幕" : "推远放大·纯黑背景"},
                 {"ph_dim", status.phoneScreenDim ? "极暗省电: 开" : "极暗省电: 关", status.phoneScreenDim ? "平板极暗·眼镜原亮" : "压低背光不挡投屏"},
                 {"ph_lock", "稳定: " + LOCK_NAMES[lm], LOCK_SUBS[lm]},
-                {"ph_back", "◀ 返回", "系统 Back"},
-                {"ph_center", "◎ 视角居中", "重置正前方"}
-            }, new boolean[]{status.phoneCapturing, status.phoneScreenDim, lm != VrEngineNative.LOCK_SPACE, false, false},
-            new Runnable[]{
-                actions::onTogglePhoneCapture,
+                {"ph_cursor", status.screenInteract ? "光标: 自动隐" : "光标: 仅菜单", status.screenInteract ? "2.5s淡出" : "纯净观影"}
+            }, new boolean[]{
+                status.phoneCapturing, status.phoneTheaterMode, status.phoneScreenDim,
+                lm != VrEngineNative.LOCK_SPACE, status.screenInteract
+            }, new Runnable[]{
+                capAct,
+                actions::onTogglePhoneTheaterMode,
                 actions::onTogglePhoneScreenDim,
                 actions::onCycleCinemaLockMode,
-                actions::onPhoneBack,
-                () -> { actions.onRecenter(); showToast("视角已居中"); }
+                actions::onToggleScreenInteract
             });
-            // Row 2: Live YouTube / Bilibili 3D split-screen format switching!
-            addRowButtons(280, new String[][]{
-                {"p3d_0", "2D 原画", "退出 3D"},
-                {"p3d_1", "左右半宽", "Half-SBS"},
-                {"p3d_2", "左右全宽", "Full-SBS"},
-                {"p3d_3", "上下半高", "Half-OU"},
-                {"p3d_4", "上下全高", "Full-OU"},
-                {"p3d_5", "VR180", "180° 左右3D"}
-            }, new boolean[]{
-                status.phoneStereoMode == 0, status.phoneStereoMode == 1, status.phoneStereoMode == 2,
-                status.phoneStereoMode == 3, status.phoneStereoMode == 4, status.phoneStereoMode == 5
-            }, new Runnable[]{
-                () -> { actions.onSetPhoneStereoMode(0); showToast("投屏已切回 2D 原画"); },
-                () -> { actions.onSetPhoneStereoMode(1); showToast("投屏 3D: 左右半宽 (Half-SBS)"); },
-                () -> { actions.onSetPhoneStereoMode(2); showToast("投屏 3D: 左右全宽 (Full-SBS)"); },
-                () -> { actions.onSetPhoneStereoMode(3); showToast("投屏 3D: 上下半高 (Half-OU)"); },
-                () -> { actions.onSetPhoneStereoMode(4); showToast("投屏 3D: 上下全高 (Full-OU)"); },
-                () -> { actions.onSetPhoneStereoMode(5); showToast("投屏 3D: VR180 立体半球"); }
-            });
-            // Row 3: Context-aware (hide 3D-only options while in 2D mode)
+            addStereoRows(true, 268);
+            // Row 3: Fixed 4 spacious slots (Collapse lives directly on the Dock!)
             if (status.phoneStereoMode == VrEngineNative.STEREO_2D) {
-                addRowButtons(392, new String[][]{
-                    {"p3d_6", "VR360 全景", "2D 球面"},
-                    {"p3d_7", "VR360 3D", "上下 3D 球面"},
-                    {"ph_cursor", status.screenInteract ? "光标: 自动隐" : "光标: 仅菜单", status.screenInteract ? "2.5s淡出" : "纯净观影"}
-                }, new boolean[]{
-                    false, false, status.screenInteract
-                }, new Runnable[]{
-                    () -> { actions.onSetPhoneStereoMode(6); showToast("投屏 3D: VR360 全景"); },
-                    () -> { actions.onSetPhoneStereoMode(7); showToast("投屏 3D: VR360 上下立体全景"); },
-                    actions::onToggleScreenInteract
+                addRowButtons(406, 86, new String[][]{
+                    {"ph_home", "⌂ 手机桌面", "返回平板主屏"},
+                    {"ph_c_dim", status.cinemaDim ? "暗场: 开" : "暗场: 关", "切换银河/暗场"},
+                    {"ph_back", "◀ 返回", "系统 Back"},
+                    {"ph_center", "◎ 视角居中", "重置正前方"}
+                }, new boolean[]{false, status.cinemaDim, false, false}, new Runnable[]{
+                    actions::onPhoneHome,
+                    actions::onToggleCinemaDim,
+                    actions::onPhoneBack,
+                    actions::onRecenter
+                });
+            } else if (VrEngineNative.projectionOf(status.phoneStereoMode) != VrEngineNative.PROJ_FLAT) {
+                addRowButtons(406, 86, new String[][]{
+                    {"p3d_swap", status.phoneSwapEyes ? "左右眼互换" : "正常眼序", "纠正反向景深"},
+                    {"ph_back", "◀ 返回", "系统 Back"},
+                    {"ph_center", "◎ 视角居中", "重置正前方"}
+                }, new boolean[]{status.phoneSwapEyes, false, false}, new Runnable[]{
+                    actions::onTogglePhoneSwapEyes, actions::onPhoneBack, actions::onRecenter
                 });
             } else {
-                addRowButtons(392, new String[][]{
-                    {"p3d_6", "VR360 全景", "2D 球面"},
-                    {"p3d_7", "VR360 3D", "上下 3D 球面"},
+                addRowButtons(406, 86, new String[][]{
                     {"p3d_swap", status.phoneSwapEyes ? "左右眼: 互换" : "左右眼: 正常", "纠正景深反了"},
                     {"p3d_crop", status.phoneCrop169 ? "16:9去黑边:开" : "全屏铺满:开", "对齐 16:10/长屏"},
-                    {"ph_cursor", status.screenInteract ? "光标: 自动隐" : "光标: 仅菜单", status.screenInteract ? "2.5s淡出" : "纯净观影"}
-                }, new boolean[]{
-                    status.phoneStereoMode == 6, status.phoneStereoMode == 7,
-                    status.phoneSwapEyes, status.phoneCrop169, status.screenInteract
-                }, new Runnable[]{
-                    () -> { actions.onSetPhoneStereoMode(6); showToast("投屏 3D: VR360 全景"); },
-                    () -> { actions.onSetPhoneStereoMode(7); showToast("投屏 3D: VR360 上下立体全景"); },
+                    {"ph_back", "◀ 返回", "系统 Back"},
+                    {"ph_center", "◎ 视角居中", "重置正前方"}
+                }, new boolean[]{status.phoneSwapEyes, status.phoneCrop169, false, false}, new Runnable[]{
                     actions::onTogglePhoneSwapEyes,
                     actions::onTogglePhoneCrop169,
-                    actions::onToggleScreenInteract
+                    actions::onPhoneBack,
+                    actions::onRecenter
                 });
             }
         } else if (activeDrawer == DRAWER_CINEMA) {
             // Row 1 (below interactive seek bar): Playback + Swap Eyes + Audio Track + Subtitles + Dim
-            addRowButtons(206, 86, new String[][]{
+            addRowButtons(206, 74, new String[][]{
                 {"cin_pp", status.cinemaPlaying ? "⏸ 暂停" : "▶ 播放", "影院控制"},
                 {"cin_rw", "⏪ -15秒", "快退"},
                 {"cin_ff", "⏩ +15秒", "快进"},
@@ -581,17 +598,7 @@ public final class VrHudOverlay {
                 actions::onCinemaToggleSubtitles,
                 actions::onToggleCinemaDim
             });
-            // Row 2: 8 stereo projection modes
-            String[][] st = new String[STEREO_NAMES.length][];
-            boolean[] stAct = new boolean[STEREO_NAMES.length];
-            Runnable[] stRun = new Runnable[STEREO_NAMES.length];
-            for (int i = 0; i < STEREO_NAMES.length; i++) {
-                final int m = i;
-                st[i] = new String[]{ "st_" + i, STEREO_NAMES[i], null };
-                stAct[i] = (status.stereoMode == i);
-                stRun[i] = () -> { actions.onSetStereoMode(m); showToast("投影模式: " + STEREO_NAMES[m]); };
-            }
-            addRowButtons(304, 82, st, stAct, stRun);
+            addStereoRows(false, 288);
             // Row 3: Up to 3 recent local videos + System Picker + Volume -/+
             int recentCount = Math.min(3, localVideos.size());
             int totalSlots = Math.max(1, recentCount) + 3;
@@ -619,7 +626,7 @@ public final class VrHudOverlay {
             vRun[slotIdx++] = () -> actions.onAdjustVolume(-1);
             vids[slotIdx] = new String[]{"cin_vol_p", "🔊 音量 +", "媒体音量"};
             vRun[slotIdx] = () -> actions.onAdjustVolume(1);
-            addRowButtons(398, 88, vids, vAct, vRun);
+            addRowButtons(424, 80, vids, vAct, vRun);
         } else if (activeDrawer == DRAWER_PC) {
             addRowButtons(252, new String[][]{
                 {"pc_conn", status.pcConnected ? "断开 PC 桌面" : "连接 PC 桌面", status.pcHost + ":" + status.pcPort},
@@ -646,10 +653,14 @@ public final class VrHudOverlay {
                         ? "已连 · 建议静置/画8字校准"
                         : (status.cf20Battery >= 0 ? ("已连 · 电量" + status.cf20Battery + "%") : "已连 · 单遥控器独立操作"))
                     : status.cf20Status;
+                String gestSub = status.gestureConnected
+                    ? ((status.gestureHand0Ok ? "左✓" : "左-") + " " + (status.gestureHand1Ok ? "右✓" : "右-")
+                        + (status.gestureHz > 0 ? (" · " + status.gestureHz + "Hz") : ""))
+                    : "需 PULSAR 启动手势";
                 addRowButtons(198, 102, new String[][]{
                     {"cm_gaze", "注视操作", "无外设 · 盯1秒点击"},
                     {"cm_cf20", "CF20 遥控器", cf20Sub},
-                    {"cm_gest", "手势(规划中)", "裸手追踪待上线"},
+                    {"cm_gest", "手势操作", gestSub},
                     {"cm_6dof", "6DoF 双手柄", status.pulsarHead6Dof ? ("PULSAR " + status.pulsarHz + "Hz") : "需 PULSAR 套件"}
                 }, new boolean[]{
                     cm == VrEngineNative.CTRL_GAZE,
@@ -671,7 +682,7 @@ public final class VrHudOverlay {
                         {"ctrl_guide", "📖 操作说明", "查看注视操控说明"}
                     }, new boolean[]{false, status.screenInteract, lm != VrEngineNative.LOCK_SPACE, false},
                     new Runnable[]{
-                        () -> { actions.onRecenter(); showToast("视角已居中"); },
+                        actions::onRecenter,
                         actions::onToggleScreenInteract,
                         actions::onCycleCinemaLockMode,
                         () -> { showCtrlGuide = true; dirty = true; }
@@ -691,17 +702,24 @@ public final class VrHudOverlay {
                                 actions.onReconnectCf20();
                             }
                         },
-                        () -> { actions.onRecenter(); showToast("视角与 CF20 射线已回正"); },
+                        actions::onRecenter,
                         actions::onCycleCinemaLockMode,
                         () -> { showCtrlGuide = true; dirty = true; }
                     });
                 } else if (cm == VrEngineNative.CTRL_GESTURE) {
+                    String gLaunchSub = status.gestureConnected
+                        ? ("在线 " + (status.gestureHz > 0 ? (status.gestureHz + "Hz") : "已连"))
+                        : "打开后点「启动手势」";
                     addRowButtons(328, 102, new String[][]{
-                        {"gest_rec", "◎ 头部视角居中", "重置正前方视野"},
-                        {"ctrl_guide", "📖 操作说明", "查看手势功能规划"}
-                    }, new boolean[]{false, false},
+                        {"gest_launch", "打开 PULSAR", gLaunchSub},
+                        {"gest_rec", "◎ 头部视角居中", "重置 6DoF 与手部原点"},
+                        {"gest_lock", "稳定: " + LOCK_NAMES[lm], LOCK_SUBS[lm]},
+                        {"ctrl_guide", "📖 操作说明", "查看裸手手势指南"}
+                    }, new boolean[]{status.gestureConnected, false, lm != VrEngineNative.LOCK_SPACE, false},
                     new Runnable[]{
-                        () -> { actions.onRecenter(); showToast("视角已居中"); },
+                        actions::onLaunchPulsar,
+                        actions::onRecenter,
+                        actions::onCycleCinemaLockMode,
                         () -> { showCtrlGuide = true; dirty = true; }
                     });
                 } else {
@@ -717,47 +735,74 @@ public final class VrHudOverlay {
                     new Runnable[]{
                         actions::onLaunchPulsar,
                         actions::onToggleRequirePulsar,
-                        () -> { actions.onRecenter(); showToast("视角原点已重置"); },
+                        actions::onRecenter,
                         () -> { showCtrlGuide = true; dirty = true; }
                     });
                 }
             }
+        } else if (activeDrawer == DRAWER_DEPTH) {
+            int mode = status.depthMode;
+            addRowButtons(168, 92, new String[][]{
+                {"depth_off", "关闭", "原始画面"},
+                {"depth_cpu", "CPU 估深", "处理器"},
+                {"depth_gpu", "GPU 估深", "图形处理器"}
+            }, new boolean[]{mode == VrHostService.DEPTH_OFF, mode == VrHostService.DEPTH_CPU,
+                mode == VrHostService.DEPTH_GPU}, new Runnable[]{
+                () -> actions.onDepthMode(VrHostService.DEPTH_OFF),
+                () -> actions.onDepthMode(VrHostService.DEPTH_CPU),
+                () -> actions.onDepthMode(VrHostService.DEPTH_GPU)
+            });
+            String strength = "当前 " + status.depthStrength + "%";
+            String position = "当前 " + (status.depthPosition > 0 ? "+" : "") + status.depthPosition;
+            addRowButtons(276, 88, new String[][]{
+                {"depth_less", "深度 −5%", strength}, {"depth_more", "深度 +5%", strength}
+            }, new boolean[]{false, false}, new Runnable[]{
+                () -> actions.onDepthStrength(-5), () -> actions.onDepthStrength(5)
+            });
+            addRowButtons(380, 96, new String[][]{
+                {"depth_back", "出屏 −5 · 推远", position}, {"depth_front", "出屏 +5 · 拉近", position}
+            }, new boolean[]{false, false}, new Runnable[]{
+                () -> actions.onDepthPosition(-5), () -> actions.onDepthPosition(5)
+            });
         } else if (activeDrawer == DRAWER_CONFIG) {
-            String sharpSub = status.sharpness < 0.05f ? "关闭"
-                : (status.sharpness < 0.48f ? "柔和 35%" : (status.sharpness < 0.82f ? "标准 65%" : "锐利 100%"));
-            addRowButtons(168, new String[][]{
+            int sharpPercent = Math.round(status.sharpness * 100f);
+            String sharpSub = sharpPercent == 0 ? "关闭" : sharpPercent == 35 ? "柔和 35%"
+                : sharpPercent == 65 ? "标准 65%" : sharpPercent == 100 ? "锐利 100%" : sharpPercent + "%";
+            addRowButtons(168, 92, new String[][]{
                 {"cfg_90", "90Hz 高刷", "CV10 PC 模式"},
                 {"cfg_70", "70Hz 标准", "兼容模式"},
                 {"cfg_ipd_m", "瞳距 IPD -", String.format(Locale.ROOT, "%.1f mm", status.ipdMm)},
                 {"cfg_ipd_p", "瞳距 IPD +", "55~80 mm"},
                 {"cfg_sharp", "画面锐度", sharpSub},
                 {"cfg_dist", status.distortion ? "畸变校正: 开" : "畸变校正: 关", "CV10 色散"}
-            }, new boolean[]{status.hz90, !status.hz90, false, false, status.sharpness >= 0.05f, status.distortion},
+            }, new boolean[]{status.hz90, !status.hz90, false, false, sharpPercent > 0, status.distortion},
             new Runnable[]{
-                () -> { actions.onSetRefreshMode(true); showToast("已发送 CV10 90Hz 指令"); },
-                () -> { actions.onSetRefreshMode(false); showToast("已切换 70Hz 指令"); },
+                () -> actions.onSetRefreshMode(true),
+                () -> actions.onSetRefreshMode(false),
                 () -> actions.onAdjustIpd(-1.0f),
                 () -> actions.onAdjustIpd(1.0f),
                 actions::onCycleSharpness,
                 actions::onToggleDistortion
             });
-            addRowButtons(280, new String[][]{
+            boolean audioPhone = (status.audioOutputMode == HomePrefs.AUDIO_OUT_PHONE);
+            String audioSub = audioPhone ? "手机/平板扬声器" : (status.glassesAudioDetected ? "CV10 眼镜(已连)" : "眼镜优先");
+            addRowButtons(276, 92, new String[][]{
                 {"cfg_dm", "屏幕拉近", String.format(Locale.ROOT, "%.1f m", status.screenDist)},
                 {"cfg_dp", "屏幕推远", "1.2~10.0 m"},
                 {"cfg_wm", "屏幕缩小", String.format(Locale.ROOT, "宽 %.1f m", status.screenWidth)},
                 {"cfg_wp", "屏幕放大", "1.2~10.0 m"},
                 {"cfg_cv", String.format(Locale.ROOT, "弧度 %.0f%%", status.screenCurve * 100), "循环切换"},
-                {"cfg_hide", "▼ 收起菜单", "纯净观影"}
-            }, new boolean[]{false, false, false, false, false, false},
+                {"cfg_aud", audioPhone ? "声音: 手机" : "声音: 眼镜", audioSub}
+            }, new boolean[]{false, false, false, false, false, !audioPhone && status.glassesAudioDetected},
             new Runnable[]{
                 () -> actions.onAdjustDist(-0.4f),
                 () -> actions.onAdjustDist(0.4f),
                 () -> actions.onAdjustWidth(-0.4f),
                 () -> actions.onAdjustWidth(0.4f),
                 () -> actions.onAdjustCurve(0.2f),
-                () -> setCollapsed(true)
+                actions::onToggleAudioOutput
             });
-            addRowButtons(392, new String[][]{
+            addRowButtons(384, 92, new String[][]{
                 {"cfg_reset", "↺ 恢复默认参数", "双击确认 · 保留视角"},
                 {"dbg_toggle", status.debugLogging ? "● 调试日志: 开" : "调试日志: 关", "默认关闭 · 写日志"},
                 {"dbg_mark", "⚑ 标记异常时刻", "在日志中打点"},
@@ -824,6 +869,44 @@ public final class VrHudOverlay {
         }
     }
 
+    private void addStereoRows(boolean phone, float y) {
+        int mode = phone ? status.phoneStereoMode : status.stereoMode;
+        int projection = VrEngineNative.projectionOf(mode);
+        int layout = VrEngineNative.layoutOf(mode);
+        String prefix = phone ? "p_" : "c_";
+        String[] names = {"平面", "VR180", "鱼眼 180°", "VR360", "EAC 360°"};
+        String[][] items = new String[names.length][];
+        boolean[] active = new boolean[names.length];
+        Runnable[] clicks = new Runnable[names.length];
+        for (int i = 0; i < names.length; i++) {
+            final int proj = i;
+            items[i] = new String[]{prefix + "proj_" + i, names[i]};
+            active[i] = projection == i;
+            clicks[i] = () -> actions.onProjection(phone, proj);
+        }
+        addRowButtons(y, 60, items, active, clicks);
+        boolean sized = projection == VrEngineNative.PROJ_FLAT && layout != VrEngineNative.LAYOUT_2D;
+        int n = sized ? 4 : 3;
+        items = new String[n][];
+        active = new boolean[n];
+        clicks = new Runnable[n];
+        String[] labels = {"2D 单眼", "左右 3D · SBS", "上下 3D · OU"};
+        for (int i = 0; i < labels.length; ++i) {
+            final int split = i;
+            items[i] = new String[]{prefix + "lay_" + i, labels[i]};
+            active[i] = layout == i;
+            clicks[i] = () -> actions.onLayout(phone, split);
+        }
+        if (sized) {
+            boolean full = VrEngineNative.isFullAspect3d(mode);
+            String axis = layout == VrEngineNative.LAYOUT_SBS ? "宽" : "高";
+            items[3] = new String[]{prefix + "size", (full ? "全" : "半") + axis + " · 切换比例"};
+            active[3] = full;
+            clicks[3] = () -> actions.onFullSize(phone, VrEngineNative.combineStereoMode(projection, layout, !full));
+        }
+        addRowButtons(y+68, 60, items, active, clicks);
+    }
+
     private void addRowButtons(float y, String[][] items, boolean[] active, Runnable[] actionsArr) {
         addRowButtons(y, 96, items, active, actionsArr);
     }
@@ -884,16 +967,20 @@ public final class VrHudOverlay {
             String sub = "";
             switch (activeDrawer) {
                 case DRAWER_PHONE:
-                    header = "手机投屏与实时 3D 切换（YouTube / B站）";
-                    sub = status.phoneCapturing
-                        ? ("投屏运行中 · 当前格式: " + STEREO_NAMES[Math.max(0, Math.min(STEREO_NAMES.length - 1, status.phoneStereoMode))]
-                            + (status.phoneStereoMode != 0 && status.phoneCrop169 ? " · 16:9去黑边对位" : ""))
-                        : "点击「开启投屏」拉入 YouTube/B站，全屏分屏片源可直接在此切 3D";
+                    header = "投屏控制台";
+                    sub = (status.phoneCapturing ? "投屏运行中" : "未开启投屏")
+                        + (status.phoneTheaterMode ? " · 影院巨幕" : "")
+                        + " · " + VrEngineNative.stereoShortName(status.phoneStereoMode)
+                        + (status.phoneStereoMode != 0 && VrEngineNative.projectionOf(status.phoneStereoMode) == VrEngineNative.PROJ_FLAT && status.phoneCrop169 ? " · 16:9去黑边" : "");
                     break;
-                case DRAWER_CINEMA:
-                    header = "3D 巨幕影院 · " + status.cinemaTitle;
-                    sub = "支持 2D / 左右 3D (SBS) / 上下 3D (OU) / VR180 / VR360";
+                case DRAWER_CINEMA: {
+                    String shortT = status.cinemaTitle != null && status.cinemaTitle.length() > 14
+                        ? status.cinemaTitle.substring(0, 13) + "…"
+                        : status.cinemaTitle;
+                    header = "3D 影院 · " + shortT;
+                    sub = "当前 · " + VrEngineNative.stereoShortName(status.stereoMode);
                     break;
+                }
                 case DRAWER_PC:
                     header = "局域网 PC 桌面串流";
                     sub = "目标主机 " + status.pcHost + ":" + status.pcPort + " · 射线可直接操作电脑鼠标";
@@ -907,25 +994,29 @@ public final class VrHudOverlay {
                             header = "CF20 遥控器 · 操作说明";
                             sub = "华为官方 BLE 3DoF 单手遥控器完整按键指南";
                         } else if (status.controlMode == VrEngineNative.CTRL_GESTURE) {
-                            header = "手势操作（规划中） · 说明";
-                            sub = "待 PULSAR 裸手追踪算法完善后上线";
+                            header = "裸手手势 · 操作说明";
+                            sub = "双目裸手 21 点 3D 骨骼与捏合交互指南（物理手柄自动互斥断开）";
                         } else {
                             header = "6DoF 双手柄 · 操作说明";
                             sub = "PULSAR 6DoF 套件联动与空间交互指南";
                         }
                     } else {
-                        header = "操控方式切换（四选一 · 互斥） & 专属快捷操作";
+                        header = "操控方式切换";
                         sub = status.pulsarHead6Dof
-                            ? String.format(Locale.ROOT, "6DoF %dHz · 头显(%.2f,%.2f,%.2f)m · CF20:%s",
+                            ? String.format(Locale.ROOT, "四选一互斥 · 6DoF %dHz · 头显(%.2f,%.2f,%.2f)m · CF20:%s",
                                 status.pulsarHz, status.headX, status.headY, status.headZ,
                                 status.cf20Connected ? "已连" : "未连")
                             : (status.cf20Connected
-                                ? ("CF20 遥控器已连接" + (status.cf20Battery >= 0 ? (" · 电量 " + status.cf20Battery + "%") : "") + " · 可独立完成观影与操作")
-                                : "切换不同操控方式后，下方自动显示该模式专属按钮与操作说明");
+                                ? ("四选一互斥 · CF20 已连接" + (status.cf20Battery >= 0 ? (" · 电量 " + status.cf20Battery + "%") : ""))
+                                : "四选一互斥 · 下方显示当前模式专属按钮与说明");
                     }
                     break;
+                case DRAWER_DEPTH:
+                    header = "2D 转 3D · " + status.depthSummary;
+                    sub = "仅作用于 Home 当前平面 2D 主屏";
+                    break;
                 case DRAWER_CONFIG:
-                    header = "空间显示与光学设置";
+                    header = "显示与光学设置";
                     sub = "眼镜内实时生效 · 支持 90Hz 切屏、瞳距与曲面巨幕尺寸微调";
                     break;
             }
@@ -967,14 +1058,18 @@ public final class VrHudOverlay {
         String ctrlBadge;
         if (status.controlMode == VrEngineNative.CTRL_GAZE) ctrlBadge = "注视操作";
         else if (status.controlMode == VrEngineNative.CTRL_CF20) ctrlBadge = status.cf20Connected ? "CF20已连" : "CF20待连";
-        else if (status.controlMode == VrEngineNative.CTRL_GESTURE) ctrlBadge = "手势(规划中)";
+        else if (status.controlMode == VrEngineNative.CTRL_GESTURE) {
+            ctrlBadge = status.gestureConnected
+                ? ("手势(" + (status.gestureHand0Ok ? "L✓" : "L-") + (status.gestureHand1Ok ? "R✓" : "R-") + ")")
+                : "手势待连";
+        }
         else ctrlBadge = "6DoF手柄";
-        String rightMeta = trackBadge + "   |   " + LOCK_NAMES[badgeLock]
-            + "   |   " + (status.hz90 ? "90Hz" : "70Hz")
-            + "   |   " + ctrlBadge
-            + "   |   " + clockFmt.format(new Date(now));
+        String rightMeta = trackBadge + "  ·  " + LOCK_NAMES[badgeLock]
+            + "  ·  " + (status.hz90 ? "90Hz" : "70Hz")
+            + "  ·  " + ctrlBadge
+            + "  ·  " + clockFmt.format(new Date(now));
         pSub.setColor(badgeCol);
-        pSub.setTextSize(22);
+        pSub.setTextSize(21);
         pSub.setTextAlign(Paint.Align.RIGHT);
         c.drawText(rightMeta, W - 96, stripY, pSub);
 
@@ -1025,7 +1120,7 @@ public final class VrHudOverlay {
             lines = new String[][]{
                 {"扳机键 / 确认键：", "点击画面或菜单；手机投屏画面内按住拖动可滑动手机"},
                 {"屏幕外四角：", "靠近显现 → 按住拖动缩放大小；按住四角时点上/下推远拉近（最远 10m）"},
-                {"屏幕外底部白条：", "靠近显现 → 按住白条拖动调整屏幕空间位置"},
+                {"屏幕外顶部/底部白条：", "靠近显现 → 按住白条拖动调整屏幕空间位置"},
                 {"左右方向键按下：", "横屏投屏 / 3D 影院快退、快进 5 秒（按住可连续进退）"},
                 {"返回键：", "短按返回 / 关菜单；手机投屏时长按返回手机桌面"},
                 {"Home / 音量键：", "Home 短按开关菜单、长按一键回正视角与射线；音量键调媒体音量"}
@@ -1039,14 +1134,16 @@ public final class VrHudOverlay {
             };
         } else if (status.controlMode == VrEngineNative.CTRL_GESTURE) {
             lines = new String[][]{
-                {"当前状态：", "裸手追踪待 PULSAR 算法完善后上线，本模式暂不输出指针与点击"},
-                {"规划交互：", "面向无外设观影场景，未来支持捏合点击、拖拽缩放与凌空滑动"},
-                {"建议切换：", "当前观影请切换「CF20 遥控器」或「注视操作」，VR 游戏请切「6DoF 双手柄」"}
+                {"前置联动：", "点「打开 PULSAR」并在首页启动手势；物理 6DoF 手柄与 CF20 自动互斥断开"},
+                {"射线与骨骼：", "抬手进入视野自动显示 3D 双手骨骼与指向射线，靠近捏合时指尖高亮"},
+                {"捏合点击：", "拇指与食指轻捏并松开，即可点击菜单、按钮或手机投屏画面"},
+                {"捏合拖拽：", "手机画面内捏住滑动可刷屏；捏住屏幕外顶部/底部白条位移，捏住四角缩放大小"},
+                {"失跟保护：", "手离开视野自动取消当前捏合与拖拽，绝不误触；再次入镜需先松开手指"}
             };
         } else {
             lines = new String[][]{
                 {"前置联动：", "先点击「打开 PULSAR」启动 6DoF 服务，再切回 Home 自动接入头显与双手柄"},
-                {"扳机 / 主键：", "点击菜单与画面；指向屏幕外底部白条拖动位移，指向屏幕外四角拖动缩放"},
+                {"扳机 / 主键：", "点击菜单与画面；指向屏幕外顶部/底部白条拖动位移，指向屏幕外四角拖动缩放"},
                 {"摇杆推拉：", "按住屏幕外四角时推摇杆前后调节距离（1.2m–10m）；普通状态推摇杆可切集/快进"},
                 {"自动兜底 3DoF：", "关闭「仅允许 PULSAR」时，未连套件自动回落 CV10 3DoF 观影"}
             };

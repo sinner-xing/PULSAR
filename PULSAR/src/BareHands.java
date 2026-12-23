@@ -119,7 +119,7 @@ final class BareHands implements AutoCloseable {
     String finish() throws IOException {
         await();
         if(processed==0)throw new IOException("未处理裸手 A 帧");
-        return String.format(Locale.ROOT,"裸手预览  处理 %d 帧 · 忙时未处理 %d 帧 · 有头姿 %d 帧 · 骨骼 %d 次",
+        return String.format(Locale.ROOT,"裸手追踪  处理 %d 帧 · 忙时未处理 %d 帧 · 有头姿 %d 帧 · 骨骼 %d 次",
                 processed,busy,withPose,detections);
     }
 

@@ -14,14 +14,23 @@ import java.nio.ByteOrder;
 import java.util.Arrays;
 
 /**
- * Receives 136/152-byte "PLSR" v1 6DoF pose + controller input packets over loopback UDP
- * (127.0.0.1:28082) published by the PULSAR app (dev.pulsar.vr).
+ * Receives 136/152-byte "PLSR" v1 6DoF pose + controller input packets and 608-byte "PLSH" v1
+ * bare-hand gesture packets over loopback UDP (127.0.0.1:28082) published by the PULSAR app
+ * (dev.pulsar.vr). Physical 6DoF controllers and bare-hand gestures are strictly mutually exclusive.
  */
 public final class PulsarPoseClient {
     private static final String TAG = "PulsarPoseClient";
     public static final int PORT = 28082;
     private static final int PACKET_SIZE_V1 = 136;
     private static final int PACKET_SIZE_INPUT = 152;
+    public static final int PLSH_PACKET_SIZE = 608;
+    public static final int PLSH_VERSION = 1;
+    public static final int PLSH_FLAG_SESSION_END = 1;
+    public static final int PLSH_HAND_STRIDE = 292;
+    public static final int GESTURE_FLAG_PINCH_ACTIVE = 1;
+    public static final int GESTURE_FLAG_PINCH_VALID  = 2;
+    public static final int GESTURE_FLAG_AIM_VALID    = 4;
+    public static final int GESTURE_FLAG_JOINTS_VALID = 8;
 
     private static final int FLAG_HEAD_6DOF    = 1;
     private static final int FLAG_HAND1_OK     = 2;
@@ -40,6 +49,8 @@ public final class PulsarPoseClient {
         default void onControllerButtonState(int handSlot, boolean pressed, int rawButtons) {}
         default void onControllerSessionReset() {}
         default void onControllerStickAxis(int handSlot, float stickX, float stickY) {}
+        default void onGesturePinchState(int handSlot, boolean pressed) {}
+        default void onGestureSessionReset() {}
     }
 
     public static final class LaunchResult {
@@ -68,10 +79,21 @@ public final class PulsarPoseClient {
         public volatile long lastHeadDeviceNs;
         public volatile long lastHeadRxMonoMs;
         public volatile long lastExpireCheckMonoMs;
+
+        // Dedicated PLSH v1 bare-hand gesture stream telemetry
+        public volatile boolean gestureConnected;
+        public volatile boolean gestureHand0Valid;
+        public volatile boolean gestureHand1Valid;
+        public volatile boolean gesturePinch0;
+        public volatile boolean gesturePinch1;
+        public volatile int gestureHz;
+        public volatile int lastGestureSeq;
+        public volatile long lastGestureRxMs;
     }
 
     public final Snapshot state = new Snapshot();
     private volatile InputListener inputListener;
+    private volatile boolean gestureModeActive;
     private volatile boolean running;
     private DatagramSocket socket;
     private Thread thread;
@@ -90,6 +112,28 @@ public final class PulsarPoseClient {
 
     public void setInputListener(InputListener l) {
         this.inputListener = l;
+    }
+
+    public void setGestureModeActive(boolean active) {
+        if (this.gestureModeActive == active) return;
+        this.gestureModeActive = active;
+        if (active) {
+            prevBtn[0] = 0;
+            prevBtn[1] = 0;
+            state.hand1Valid = false;
+            state.hand2Valid = false;
+            state.hand1State = 0;
+            state.hand2State = 0;
+        } else {
+            state.gestureHand0Valid = false;
+            state.gestureHand1Valid = false;
+            state.gesturePinch0 = false;
+            state.gesturePinch1 = false;
+        }
+    }
+
+    public boolean isGestureModeActive() {
+        return gestureModeActive;
     }
 
     public static boolean isPulsarInstalled(Context ctx) {
@@ -121,7 +165,7 @@ public final class PulsarPoseClient {
             it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             ctx.startActivity(it);
             DebugLogger.log("PULSAR", "已通过 ACTION_BRIDGE_HOME 打开 PULSAR（需在其前台手动启动 6DoF 联动服务）");
-            return new LaunchResult(true, "已打开 PULSAR，请在其前台点「启动 6DoF 联动服务」", "ACTION_BRIDGE_HOME");
+            return new LaunchResult(true, "已打开 PULSAR，请在首页点「启动 6DoF 追踪」", "ACTION_BRIDGE_HOME");
         } catch (Exception e) {
             bridgeErr = e;
             String errDesc = e.getClass().getSimpleName() + ": " + e.getMessage();
@@ -138,7 +182,7 @@ public final class PulsarPoseClient {
             it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             ctx.startActivity(it);
             DebugLogger.logf("PULSAR", "已通过普通桌面入口打开 PULSAR（ACTION_BRIDGE_HOME 失败原因: %s）", bridgeErr.toString());
-            return new LaunchResult(true, "已打开 PULSAR，请在其前台点「启动 6DoF 联动服务」", "LAUNCHER_FALLBACK");
+            return new LaunchResult(true, "已打开 PULSAR，请在首页点「启动 6DoF 追踪」", "LAUNCHER_FALLBACK");
         } catch (Exception e2) {
             String d = "bridge=" + bridgeErr + " | launcher=" + e2;
             Log.w(TAG, "Launcher fallback also failed: " + d);
@@ -191,11 +235,36 @@ public final class PulsarPoseClient {
         state.hand1State = state.hand2State = 0;
         state.predicted = false;
         state.packetHz = state.hz = 0;
+        state.gestureConnected = false;
+        state.gestureHand0Valid = false;
+        state.gestureHand1Valid = false;
+        state.gesturePinch0 = false;
+        state.gesturePinch1 = false;
+        state.gestureHz = 0;
     }
 
-    private long lastHeadMs, lastHandsMs;
-    private boolean seenFirstPkt, seenFirstHead, seenFirstHand0, seenFirstHand1;
+    private long lastHeadMs, lastHandsMs, lastGestureMs;
+    private boolean seenFirstPkt, seenFirstHead, seenFirstHand0, seenFirstHand1, seenFirstGesture;
     private int prevSeq = 0;
+
+    private void resetGestureState(boolean notify) {
+        boolean hadGesture = state.gestureConnected || state.gestureHand0Valid || state.gestureHand1Valid
+            || state.gesturePinch0 || state.gesturePinch1;
+        state.gestureConnected = false;
+        state.gestureHand0Valid = false;
+        state.gestureHand1Valid = false;
+        state.gesturePinch0 = false;
+        state.gesturePinch1 = false;
+        state.gestureHz = 0;
+        seenFirstGesture = false;
+        if (hadGesture) {
+            VrEngineNative.endExternalGestureSession();
+        }
+        InputListener il = inputListener;
+        if (notify && hadGesture && il != null) {
+            il.onGestureSessionReset();
+        }
+    }
 
     private void resetMilestones(boolean notifySessionEnd) {
         seenFirstPkt = false;
@@ -226,6 +295,11 @@ public final class PulsarPoseClient {
             state.hand1Valid = state.hand2Valid = false;
             state.hand1State = state.hand2State = 0;
         }
+        if (state.gestureConnected && now - lastGestureMs >= 1200) {
+            DebugLogger.logf("GESTURE", "PLSH 手势流超时断开 (>1200ms) lastSeq=%d monoMs=%d",
+                state.lastGestureSeq, now);
+            resetGestureState(gestureModeActive);
+        }
     }
 
     private void loop() {
@@ -235,12 +309,14 @@ public final class PulsarPoseClient {
             socket.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[]{127, 0, 0, 1}), PORT));
             socket.setSoTimeout(500);
 
-            byte[] raw = new byte[256];
+            byte[] raw = new byte[1024];
+            float[] jointsBuf = new float[63];
             ByteBuffer b = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
             DatagramPacket pkt = new DatagramPacket(raw, raw.length);
 
             long rateWinStart = System.nanoTime() / 1000000L;
-            int rateCount = 0, heads = 0;
+            long gestRateWinStart = rateWinStart;
+            int rateCount = 0, heads = 0, gestCount = 0;
 
             while (running) {
                 try {
@@ -269,6 +345,90 @@ public final class PulsarPoseClient {
                     continue;
                 }
                 int len = pkt.getLength();
+                // Branch 1: Dedicated 608-byte "PLSH" v1 bare-hand gesture packet
+                if (len >= PLSH_PACKET_SIZE && raw[0] == 'P' && raw[1] == 'L' && raw[2] == 'S' && raw[3] == 'H') {
+                    b.position(4);
+                    int version = b.getShort() & 0xffff;
+                    if (version != PLSH_VERSION) continue;
+                    int gPktFlags = b.getShort() & 0xffff;
+                    int gSeq = b.getInt();
+                    long gDeviceNs = b.getLong();
+                    int handMask = b.getInt();
+                    long now = System.nanoTime() / 1000000L;
+                    expire(now);
+                    state.lastGestureSeq = gSeq;
+
+                    if ((gPktFlags & PLSH_FLAG_SESSION_END) != 0) {
+                        DebugLogger.logf("GESTURE", "收到 PLSH 会话结束包 seq=%d monoMs=%d", gSeq, now);
+                        resetGestureState(gestureModeActive);
+                        continue;
+                    }
+
+                    boolean newlyGest = !state.gestureConnected;
+                    lastGestureMs = now;
+                    state.lastGestureRxMs = now;
+                    state.gestureConnected = true;
+                    if (newlyGest) {
+                        gestRateWinStart = now;
+                        gestCount = 0;
+                    }
+                    if (!seenFirstGesture) {
+                        seenFirstGesture = true;
+                        Log.i(TAG, String.format("First valid PLSH gesture packet seq=%d mask=0x%x active=%s",
+                            gSeq, handMask, gestureModeActive));
+                        DebugLogger.logf("GESTURE", "收到首个合法 PLSH 手势包 seq=%d mask=0x%x gestureMode=%d",
+                            gSeq, handMask, gestureModeActive ? 1 : 0);
+                    }
+
+                    boolean allowGesture = gestureModeActive;
+                    InputListener il = inputListener;
+                    for (int h = 0; h < 2; h++) {
+                        int base = 24 + h * PLSH_HAND_STRIDE;
+                        b.position(base);
+                        int hState = b.getInt();
+                        int gFlags = b.getInt();
+                        float pinchStr = b.getFloat();
+                        float conf = b.getFloat();
+                        float aimOx = b.getFloat(), aimOy = b.getFloat(), aimOz = b.getFloat();
+                        float aimDx = b.getFloat(), aimDy = b.getFloat(), aimDz = b.getFloat();
+                        boolean hValid = ((handMask & (1 << h)) != 0) && hState >= 1;
+                        boolean hasJoints = hValid && ((gFlags & GESTURE_FLAG_JOINTS_VALID) != 0);
+                        if (hasJoints) {
+                            for (int j = 0; j < 63; j++) jointsBuf[j] = b.getFloat();
+                        }
+                        if (h == 0) state.gestureHand0Valid = hValid;
+                        else state.gestureHand1Valid = hValid;
+
+                        if (allowGesture) {
+                            int edge = VrEngineNative.feedExternalBareHand(
+                                h, hValid, gDeviceNs, gFlags, pinchStr, conf,
+                                aimOx, aimOy, aimOz, aimDx, aimDy, aimDz,
+                                hasJoints ? jointsBuf : null);
+                            if (!hValid) {
+                                if (h == 0) state.gesturePinch0 = false;
+                                else state.gesturePinch1 = false;
+                            } else if (edge != 0) {
+                                boolean pressed = edge > 0;
+                                if (h == 0) state.gesturePinch0 = pressed;
+                                else state.gesturePinch1 = pressed;
+                                if (il != null) il.onGesturePinchState(h, pressed);
+                            }
+                        } else {
+                            if (h == 0) state.gesturePinch0 = false;
+                            else state.gesturePinch1 = false;
+                        }
+                    }
+
+                    gestCount++;
+                    if (now - gestRateWinStart >= 1000) {
+                        state.gestureHz = Math.round(gestCount * 1000f / (now - gestRateWinStart));
+                        gestCount = 0;
+                        gestRateWinStart = now;
+                    }
+                    continue;
+                }
+
+                // Branch 2: Standard 136/152-byte "PLSR" v1 head 6DoF + physical controller packet
                 if (len < PACKET_SIZE_V1) continue;
                 if (raw[0] != 'P' || raw[1] != 'L' || raw[2] != 'S' || raw[3] != 'R') continue;
 
@@ -313,6 +473,7 @@ public final class PulsarPoseClient {
                     state.hand1State = state.hand2State = 0;
                     state.packetHz = state.hz = 0;
                     resetMilestones(true);
+                    resetGestureState(gestureModeActive);
                     VrEngineNative.endExternalSession();
                     continue;
                 }
@@ -358,7 +519,8 @@ public final class PulsarPoseClient {
                     VrEngineNative.feedExternalHead6Dof(deviceNs, hqx, hqy, hqz, hqw, hpx, hpy, hpz);
                 }
                 // The local CV10 driver owns the 3DoF filter. Kit IMU packets carry input only.
-                if ((flags & FLAG_HAND_UPDATE) != 0) {
+                // Strict mutual exclusion: physical 6DoF controller poses & buttons are ignored in gesture mode.
+                if (!gestureModeActive && (flags & FLAG_HAND_UPDATE) != 0) {
                     lastHandsMs = now;
                     boolean h1Ok = (flags & (FLAG_HAND1_OK | FLAG_HAND1_ACTIVE)) != 0 || c1State >= 1;
                     boolean h2Ok = (flags & (FLAG_HAND2_OK | FLAG_HAND2_ACTIVE)) != 0 || c2State >= 1;
@@ -380,7 +542,7 @@ public final class PulsarPoseClient {
                 }
 
                 // Optional 16-byte controller button/trigger/stick payload (bytes 136..151)
-                if (len >= PACKET_SIZE_INPUT) {
+                if (!gestureModeActive && len >= PACKET_SIZE_INPUT) {
                     InputListener il = inputListener;
                     for (int s = 0; s < 2; s++) {
                         int off = PACKET_SIZE_V1 + s * 8;

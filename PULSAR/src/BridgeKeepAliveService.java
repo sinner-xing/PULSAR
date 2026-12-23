@@ -33,14 +33,14 @@ public final class BridgeKeepAliveService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm != null && Build.VERSION.SDK_INT >= 26) {
-            NotificationChannel ch = new NotificationChannel(CH_ID, "PULSAR 6DoF 联动服务", NotificationManager.IMPORTANCE_LOW);
+            NotificationChannel ch = new NotificationChannel(CH_ID, "PULSAR 6DoF 追踪", NotificationManager.IMPORTANCE_LOW);
             nm.createNotificationChannel(ch);
         }
         Notification.Builder nb = Build.VERSION.SDK_INT >= 26
             ? new Notification.Builder(this, CH_ID)
             : new Notification.Builder(this);
         Notification n = nb.setContentTitle("PULSAR 6DoF 追踪运行中")
-            .setContentText("正在向 PULSAR-Home 推送头显与双手柄 6DoF 位姿")
+            .setContentText("返回 PULSAR 首页可停止追踪")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .build();
         if (Build.VERSION.SDK_INT >= 34) {
