@@ -9,6 +9,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -39,7 +40,7 @@ public final class CinemaControlsUi {
     private final Runnable pickSubtitleAction;
     private final float density;
 
-    private Button btnSpeed, btnLoop, btnEq, btnAspect, btnCrop, btnSleep;
+    private Button btnSpeed, btnLoop, btnEq, btnAspect, btnAudioOut, btnCrop, btnSleep;
     private Button btnBackend, btnHwdec, btnHdr, btnAudioDelay;
 
     public CinemaControlsUi(Activity activity, Runnable pickSubtitleAction) {
@@ -92,10 +93,20 @@ public final class CinemaControlsUi {
             refreshButtons(s);
             toast("影院音效: " + s.getCinemaPlayer().getEqPresetName());
         }));
-        btnAspect = btn("比例: 默认", v -> withSvc(s -> {
+        btnAspect = btn("比例: 自适应", v -> withSvc(s -> {
             String a = s.cycleCinemaAspectOverride();
             refreshButtons(s);
             toast("画面比例: " + a);
+        }));
+        btnAudioOut = btn("声音: 眼镜", v -> withSvc(s -> {
+            boolean toTablet = s.toggleCinemaAudioOutput();
+            refreshButtons(s);
+            if (s.getCinemaPlayer().isUsingMpv()) {
+                s.openSystemAudioOutputSwitcher(activity);
+                toast("已打开系统音频切换（可在眼镜与平板扬声器间切换）");
+            } else {
+                toast(toTablet ? "影院声音: 平板扬声器" : "影院声音: CV10 眼镜");
+            }
         }));
         btnCrop = btn("去黑边: 关", v -> withSvc(s -> {
             boolean on = s.toggleCinemaCropLetterbox();
@@ -109,6 +120,7 @@ public final class CinemaControlsUi {
         }));
         rowFx.addView(btnEq, weightLp());
         rowFx.addView(btnAspect, weightLp());
+        rowFx.addView(btnAudioOut, weightLp());
         rowFx.addView(btnCrop, weightLp());
         rowFx.addView(btnSleep, weightLp());
         box.addView(rowFx);
@@ -188,10 +200,20 @@ public final class CinemaControlsUi {
             refreshButtons(s);
             toast("影院音效: " + s.getCinemaPlayer().getEqPresetName());
         }));
-        btnAspect = btn("比例: 默认", v -> withSvc(s -> {
+        btnAspect = btn("比例: 自适应", v -> withSvc(s -> {
             String a = s.cycleCinemaAspectOverride();
             refreshButtons(s);
             toast("画面比例: " + a);
+        }));
+        btnAudioOut = btn("声音: 眼镜", v -> withSvc(s -> {
+            boolean toTablet = s.toggleCinemaAudioOutput();
+            refreshButtons(s);
+            if (s.getCinemaPlayer().isUsingMpv()) {
+                s.openSystemAudioOutputSwitcher(activity);
+                toast("已打开系统音频切换（可在眼镜与平板扬声器间切换）");
+            } else {
+                toast(toTablet ? "影院声音: 平板扬声器" : "影院声音: CV10 眼镜");
+            }
         }));
         btnCrop = btn("去黑边: 关", v -> withSvc(s -> {
             boolean on = s.toggleCinemaCropLetterbox();
@@ -205,6 +227,7 @@ public final class CinemaControlsUi {
         }));
         rowFx.addView(btnEq, weightLp());
         rowFx.addView(btnAspect, weightLp());
+        rowFx.addView(btnAudioOut, weightLp());
         rowFx.addView(btnCrop, weightLp());
         rowFx.addView(btnSleep, weightLp());
         cinemaCard.addView(rowFx);
@@ -292,6 +315,7 @@ public final class CinemaControlsUi {
         if (btnLoop != null) btnLoop.setText(svc.getCinemaLoopLabel());
         if (btnEq != null) btnEq.setText("音效: " + cp.getEqPresetName());
         if (btnAspect != null) btnAspect.setText("比例: " + svc.getCinemaAspectOverrideLabel());
+        if (btnAudioOut != null) btnAudioOut.setText("声音: " + svc.getCinemaAudioOutputLabel());
         if (btnCrop != null) btnCrop.setText(svc.cinemaCropLetterbox ? "去黑边: 开" : "去黑边: 关");
         if (btnSleep != null) btnSleep.setText("定时: " + svc.getCinemaSleepShortLabel());
         if (btnBackend != null) {
@@ -352,8 +376,8 @@ public final class CinemaControlsUi {
                 return;
             }
             stateTv.setText(String.format(Locale.ROOT,
-                "状态:%s · 延时:%dms · 筛选:%s · 字号:%.0f%% · 颜色:%s · 高度:%+dpx",
-                cp.isSubtitlesEnabled() ? "开" : "关",
+                "当前:%s\n延时:%dms · 筛选:%s · 字号:%.0f%% · 颜色:%s · 高度:%+dpx",
+                cp.getActiveSubtitleSummary(),
                 cp.getSubtitleDelayMs(),
                 CinemaSubtitleHelper.bilingualLabel(cp.getBilingualMode()),
                 cp.getSubtitleScale() * 100f,
@@ -365,15 +389,16 @@ public final class CinemaControlsUi {
         AlertDialog dlg = new AlertDialog.Builder(activity).setView(box).create();
 
         LinearLayout r1 = row();
-        r1.addView(primaryBtn("📂 加载外挂字幕", v -> {
+        r1.addView(primaryBtn("🌐 搜在线字幕", v -> showOnlineSubtitleDialog(syncState)), weightLp());
+        r1.addView(btn("📂 本地挂载", v -> {
             dlg.dismiss();
             if (pickSubtitleAction != null) pickSubtitleAction.run();
         }), weightLp());
-        r1.addView(btn("切内封字幕轨", v -> withSvc(s -> {
+        r1.addView(btn("切内封轨", v -> withSvc(s -> {
             toast(s.getCinemaPlayer().cycleEmbeddedSubtitleTrack());
             syncState.run();
         })), weightLp());
-        r1.addView(btn("字幕 开/关", v -> withSvc(s -> {
+        r1.addView(btn("开/关", v -> withSvc(s -> {
             toast(s.getCinemaPlayer().toggleSubtitles() ? "字幕已开启" : "字幕已关闭");
             syncState.run();
         })), weightLp());
@@ -419,6 +444,148 @@ public final class CinemaControlsUi {
         box.addView(rPos);
 
         dlg.show();
+    }
+
+    private void showOnlineSubtitleDialog(Runnable onParentSync) {
+        VrHostService svc = VrHostService.getInstance();
+        if (svc == null) {
+            toast("影院服务未就绪");
+            return;
+        }
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG_DARK);
+        root.setPadding(dp(14), dp(12), dp(14), dp(10));
+
+        TextView head = new TextView(activity);
+        head.setText("🌐 在线字幕搜索与切换（自动按片名与时长匹配）");
+        head.setTextColor(ACCENT);
+        head.setTextSize(14);
+        head.setTypeface(Typeface.DEFAULT_BOLD);
+        root.addView(head);
+
+        LinearLayout searchRow = row();
+        EditText queryEdit = new EditText(activity);
+        String defaultQuery = OnlineSubtitleClient.cleanTitleQuery(svc.getCinemaTitle());
+        if (defaultQuery.isEmpty()) defaultQuery = svc.getCinemaTitle() != null ? svc.getCinemaTitle() : "";
+        queryEdit.setText(defaultQuery);
+        queryEdit.setHint("输入电影名/剧名（中英文均可）");
+        queryEdit.setTextColor(TEXT_HI);
+        queryEdit.setHintTextColor(TEXT_LO);
+        queryEdit.setTextSize(12);
+        queryEdit.setSingleLine(true);
+        queryEdit.setBackground(pillBg(INPUT_BG, BTN_STROKE, 8));
+        queryEdit.setPadding(dp(10), dp(8), dp(10), dp(8));
+        LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        qlp.setMargins(dp(2), dp(2), dp(6), dp(2));
+        searchRow.addView(queryEdit, qlp);
+
+        TextView statusTv = new TextView(activity);
+        statusTv.setTextColor(TEXT_LO);
+        statusTv.setTextSize(11);
+        statusTv.setPadding(dp(2), dp(4), dp(2), dp(6));
+
+        ScrollView sv = new ScrollView(activity);
+        LinearLayout listBox = new LinearLayout(activity);
+        listBox.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(listBox);
+
+        AlertDialog dlg = new AlertDialog.Builder(activity).setView(root).create();
+
+        final Runnable[] doSearch = new Runnable[1];
+        final java.util.function.Consumer<List<OnlineSubtitleClient.SubCandidate>> renderList = list -> {
+            listBox.removeAllViews();
+            if (list == null || list.isEmpty()) {
+                TextView empty = new TextView(activity);
+                empty.setText("未找到匹配的在线字幕，可修改上方片名关键词（如中文/英文片名）重新搜索");
+                empty.setTextColor(TEXT_LO);
+                empty.setTextSize(12);
+                empty.setPadding(dp(4), dp(12), dp(4), dp(12));
+                listBox.addView(empty);
+                return;
+            }
+            int vidDur = svc.getCinemaPlayer().getDurationMs();
+            int activeIdx = svc.getCachedOnlineSubIndex();
+            for (int i = 0; i < list.size(); i++) {
+                final int idx = i;
+                final OnlineSubtitleClient.SubCandidate cand = list.get(i);
+                LinearLayout rowBox = new LinearLayout(activity);
+                rowBox.setOrientation(LinearLayout.VERTICAL);
+                boolean selected = (idx == activeIdx);
+                rowBox.setBackground(pillBg(selected ? 0xff16333d : INPUT_BG, selected ? ACCENT : BTN_STROKE, 9));
+                rowBox.setPadding(dp(10), dp(8), dp(10), dp(8));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.setMargins(0, dp(3), 0, dp(3));
+                rowBox.setLayoutParams(lp);
+
+                TextView t1 = new TextView(activity);
+                t1.setText((selected ? "✓ " : "") + (i + 1) + ". " + cand.name);
+                t1.setTextColor(selected ? ACCENT : TEXT_HI);
+                t1.setTextSize(12);
+                t1.setTypeface(Typeface.DEFAULT_BOLD);
+                t1.setSingleLine(true);
+                t1.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+                rowBox.addView(t1);
+
+                TextView t2 = new TextView(activity);
+                t2.setText(cand.badgeText(vidDur));
+                t2.setTextColor(TEXT_LO);
+                t2.setTextSize(10.5f);
+                t2.setPadding(0, dp(2), 0, 0);
+                rowBox.addView(t2);
+
+                rowBox.setOnClickListener(v -> {
+                    statusTv.setText("正在下载并加载: " + cand.name + "...");
+                    svc.applyOnlineSubtitleAsync(cand, idx, () -> {
+                        if (onParentSync != null) onParentSync.run();
+                        dlg.dismiss();
+                    });
+                });
+                listBox.addView(rowBox);
+            }
+        };
+
+        doSearch[0] = () -> {
+            String q = queryEdit.getText().toString().trim();
+            if (q.isEmpty()) {
+                toast("请输入搜索片名");
+                return;
+            }
+            statusTv.setText("正在联网搜索「" + q + "」...");
+            listBox.removeAllViews();
+            svc.searchOnlineSubtitlesAsync(q, (cands, err) -> {
+                if (err != null) {
+                    statusTv.setText("搜索失败: " + err);
+                } else {
+                    statusTv.setText("共找到 " + cands.size() + " 条在线字幕 · 点击任意一条立即切换加载");
+                    renderList.accept(cands);
+                }
+            });
+        };
+
+        Button searchBtn = primaryBtn("🔍 搜索", v -> doSearch[0].run());
+        searchRow.addView(searchBtn, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(searchRow);
+        root.addView(statusTv);
+        root.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(320)));
+
+        LinearLayout foot = row();
+        foot.addView(btn("关闭", v -> dlg.dismiss()), weightLp());
+        root.addView(foot);
+
+        dlg.show();
+
+        List<OnlineSubtitleClient.SubCandidate> cached = svc.getCachedOnlineSubtitles();
+        if (!cached.isEmpty()) {
+            statusTv.setText("已缓存 " + cached.size() + " 条在线字幕 · 点击即可切换，也可改关键词重搜");
+            renderList.accept(cached);
+        } else if (!defaultQuery.isEmpty()) {
+            doSearch[0].run();
+        } else {
+            statusTv.setText("输入片名后点「🔍 搜索」即可查找在线字幕");
+        }
     }
 
     // =========================================================================

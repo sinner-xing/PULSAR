@@ -40,6 +40,7 @@ public:
     int32_t staticSamples = 0;
     int32_t biasLearnedSamples = 0;
     float staticSec = 0.0f;
+    float steadyBiasSec = 0.0f;
     float biasLearnedSec = 0.0f;
     bool initialized = false;
 
@@ -81,6 +82,7 @@ public:
         lastHostNs = 0;
         staticSamples = 0;
         staticSec = 0.0f;
+        steadyBiasSec = 0.0f;
         initialized = false;
     }
 
@@ -184,32 +186,34 @@ public:
         gyroVariationSq += ((gyroLpf - slowGyro).len2() - gyroVariationSq) * slowAlpha;
         const float variation = std::sqrt(gyroVariationSq);
         const float trend = (slowGyro - gyroBias).len();
-        const bool initialPhase = biasLearnedSec < 1.0f;
-        // After warm-up, allow small reversals with peaks up to ~4 deg/s.
-        // The trend and displacement gates below limit actual bias learning.
+        const bool initialPhase = biasLearnedSec < 0.8f;
+        // During initial cold-start, use filtered rate stability (gyroLpf vs slowGyro)
+        // so single-sample white noise or a <=2 deg/s factory MEMS bias does not block convergence,
+        // while still rejecting >=2.5 deg/s deliberate slow head turns.
         const bool lowRate = initialPhase
-            ? (gyro - gyroBias).len() < 0.026f && (gyro - gyroLpf).len() < 0.008f
+            ? (gyroLpf - gyroBias).len() < 0.038f && (gyroLpf - slowGyro).len() < 0.015f
             : (gyroLpf - gyroBias).len() < 0.070f && (gyro - gyroLpf).len() < 0.070f;
         const bool isQuiet = lowRate && (acc - accLpf).len() < 0.25f && std::fabs(al - 9.8f) < 0.7f;
         if (isQuiet) {
             staticSamples++;
             staticSec += dt;
-            if (initialPhase && staticSec >= 0.35f) {
-                float alpha = 1.0f - std::exp(-dt / 0.45f);
-                gyroBias = gyroBias + (gyro - gyroBias) * alpha;
+            if (initialPhase && staticSec >= 0.25f) {
+                float alpha = 1.0f - std::exp(-dt / 0.25f);
+                gyroBias = gyroBias + (gyroLpf - gyroBias) * alpha;
                 biasLearnedSamples++;
                 biasLearnedSec += dt;
             }
         } else {
             staticSamples = 0;
             staticSec = 0.0f;
+            steadyBiasSec = 0.0f;
             microAngle = {};
             outsideBandSec = 0.0f;
             outsideAngleSum = {};
         }
 
         Vec3 gClean = gyro - gyroBias;
-        if (initialPhase && staticSec >= 0.12f && gClean.len() < 0.007f) {
+        if (initialPhase && staticSec >= 0.12f && (gyroLpf - gyroBias).len() < 0.007f) {
             // Preserve the cold-start deadband until the first bias estimate.
             gClean = {};
         } else if (!initialPhase && staticSec >= 0.35f) {
@@ -232,7 +236,7 @@ public:
             const float displacement = std::max({std::fabs(microAngle.x), std::fabs(microAngle.y),
                                                  std::fabs(microAngle.z)});
             // After a small deliberate turn, breathing can keep activity high
-            // indefinitely. Once the turn ends, average 4 s outside the band
+            // indefinitely. Once the turn ends, average 2 s outside the band
             // to move only the local reference without changing q or yawZero.
             if (displacement >= DEG2RAD && (outsideBandSec > 0.0f || turnWeight == 0.0f)) {
                 outsideBandSec += dt;
@@ -247,6 +251,12 @@ public:
                 outsideAngleSum = {};
             }
             const float weight = std::clamp((1.0f - displacement / DEG2RAD) / 0.30f, 0.0f, 1.0f);
+            if (turnWeight >= 0.99f && (gyroLpf - slowGyro).len() < 0.002f
+                    && (gyroLpf - gyroBias).len() < 0.035f) {
+                steadyBiasSec += dt;
+            } else {
+                steadyBiasSec = 0.0f;
+            }
             if (turnWeight < 1.0f && weight > 0.0f) {
                 const Vec3 correction = microAngle * (weight * (1.0f - turnWeight) / tau);
                 const float biasTau = 1.0f + activity * 4.0f;
@@ -254,6 +264,17 @@ public:
                 biasLearnedSamples++;
                 biasLearnedSec += dt;
                 gClean = gClean - correction;
+            } else if (steadyBiasSec >= 4.0f) {
+                // Sustained flat rate (< 2 deg/s, variation < 0.11 deg/s) locked out by turnWeight for >= 4s
+                // is residual/thermal gyro bias, not a deliberate head turn; pull gyroBias back onto slowGyro.
+                float alpha = 1.0f - std::exp(-dt / 2.5f);
+                gyroBias = gyroBias + (slowGyro - gyroBias) * alpha;
+                biasLearnedSamples++;
+                biasLearnedSec += dt;
+                gClean = gyro - gyroBias;
+                microAngle = {};
+                outsideBandSec = 0.0f;
+                outsideAngleSum = {};
             }
             microAngle = microAngle + gClean * dt;
         }

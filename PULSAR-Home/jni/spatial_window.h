@@ -11,6 +11,7 @@ namespace ph {
 // Slot 2 = PC Desktop Stream (LAN H.264 stream)
 // Slot 3 = Reserved
 // Slot 4 = In-VR Native Floating HUD Dock & Interactive Drawers
+static constexpr int kSlotSubtitle = 3;
 static constexpr int kSlotHud    = 4;
 static constexpr int kMaxWindows = 5;
 

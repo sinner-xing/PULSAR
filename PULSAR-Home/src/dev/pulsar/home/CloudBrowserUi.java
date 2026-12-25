@@ -90,29 +90,37 @@ public final class CloudBrowserUi {
         card.addView(head);
 
         TextView sub = new TextView(activity);
-        sub.setText("在 APP 完成 115 / 夸克 / 阿里 / 百度 / 123 / OneDrive / PikPak / 迅雷 登录后，佩戴眼镜可在 VR 影院「选片 → 云盘」直接浏览播放");
+        sub.setText("在 APP 完成 115 / 夸克 / 阿里 / 百度 / 123 / OneDrive / PikPak / 迅雷 / 光鸭 登录后，佩戴眼镜可在 VR 影院「选片 → 云盘」直接浏览播放");
         sub.setTextColor(TEXT_LO);
         sub.setTextSize(11);
         sub.setPadding(0, dp(2), 0, dp(8));
         card.addView(sub);
 
-        // 2x4 quick-add provider grid
-        LinearLayout row1 = row();
-        LinearLayout row2 = row();
+        // 3x3 quick-add provider grid (9 cloud drives)
         String[] providers = CloudAccountConfig.ALL_PROVIDERS;
-        for (int i = 0; i < providers.length; i++) {
-            final String p = providers[i];
-            Button b = btn("☁ " + CloudAccountConfig.providerBadge(p), v -> showAddOrLoginDialog(p, null));
-            b.setTextSize(11.5f);
-            if (i < 4) row1.addView(b, weightLp());
-            else row2.addView(b, weightLp());
+        int cols = 3;
+        for (int start = 0; start < providers.length; start += cols) {
+            LinearLayout r = row();
+            for (int c = 0; c < cols; c++) {
+                int idx = start + c;
+                if (idx < providers.length) {
+                    final String p = providers[idx];
+                    Button b = btn("☁ " + CloudAccountConfig.providerBadge(p), v -> showAddOrLoginDialog(p, null));
+                    b.setTextSize(11.5f);
+                    r.addView(b, weightLp());
+                } else {
+                    View spacer = new View(activity);
+                    r.addView(spacer, weightLp());
+                }
+            }
+            if (start > 0) {
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rlp.setMargins(0, dp(5), 0, 0);
+                r.setLayoutParams(rlp);
+            }
+            card.addView(r);
         }
-        card.addView(row1);
-        LinearLayout.LayoutParams r2lp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        r2lp.setMargins(0, dp(5), 0, 0);
-        row2.setLayoutParams(r2lp);
-        card.addView(row2);
 
         card.addView(sectionLabel("已登录云盘账号"));
         accountsListBox = new LinearLayout(activity);
@@ -425,6 +433,8 @@ public final class CloudBrowserUi {
         root.addView(tip);
 
         WebView wv = new WebView(activity);
+        wv.setFocusable(true);
+        wv.setFocusableInTouchMode(true);
         WebSettings ws = wv.getSettings();
         ws.setJavaScriptEnabled(true);
         ws.setDomStorageEnabled(true);
@@ -453,17 +463,27 @@ public final class CloudBrowserUi {
             try { wv.destroy(); } catch (Throwable ignored) {}
         });
         dlg.show();
+        // AlertDialog without an EditText sets FLAG_ALT_FOCUSABLE_IM by default, which blocks the soft keyboard
+        // inside embedded WebViews (e.g., phone-number login on Quark/Guangya/Baidu/115). Clear it explicitly!
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().clearFlags(
+                android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | android.view.WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
+            dlg.getWindow().setSoftInputMode(
+                android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
+        wv.requestFocus(View.FOCUS_DOWN);
 
         dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             CookieManager.getInstance().flush();
             String urlNow = wv.getUrl();
             String cookie = collectCookiesForProvider(provider, urlNow);
 
-            // Also inspect localStorage for Bearer / refresh tokens (123Pan, Aliyun, PikPak, Thunder)
-            String js = "(function(){try{var out={};for(var i=0;i<localStorage.length;i++){"
-                + "var k=localStorage.key(i);var val=localStorage.getItem(k)||'';"
-                + "if(k.toLowerCase().indexOf('token')>=0||k.toLowerCase().indexOf('cred')>=0||k.toLowerCase().indexOf('auth')>=0){"
-                + "out[k]=val;}}return JSON.stringify(out);}catch(e){return '{}';}})();";
+            // Also inspect localStorage & sessionStorage for Bearer / refresh tokens (123Pan, Aliyun, PikPak, Thunder, Guangya)
+            String js = "(function(){try{var out={};function scan(st){if(!st)return;for(var i=0;i<st.length;i++){"
+                + "var k=st.key(i);var val=st.getItem(k)||'';var kl=k.toLowerCase();"
+                + "if(kl.indexOf('token')>=0||kl.indexOf('cred')>=0||kl.indexOf('auth')>=0||kl.indexOf('user')>=0){"
+                + "out[k]=val;}}}scan(localStorage);scan(sessionStorage);return JSON.stringify(out);}catch(e){return '{}';}})();";
 
             wv.evaluateJavascript(js, rawJson -> {
                 CloudAccountConfig acc = existing != null ? existing
@@ -499,6 +519,9 @@ public final class CloudBrowserUi {
                 break;
             case CloudAccountConfig.PROVIDER_123PAN:
                 domains = new String[]{"https://www.123pan.com/", "https://www.123865.com/"};
+                break;
+            case CloudAccountConfig.PROVIDER_GUANGYA:
+                domains = new String[]{"https://www.guangyapan.com/", "https://api.guangyapan.com/", "https://account.guangyapan.com/"};
                 break;
             default:
                 domains = new String[]{CloudAccountConfig.webLoginUrl(provider)};

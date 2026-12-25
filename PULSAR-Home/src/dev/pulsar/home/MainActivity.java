@@ -142,11 +142,13 @@ public final class MainActivity extends Activity {
     private long lastSyncedSettingsVersion = -1L;
     private final Button[] depthButtons = new Button[3];
     private TextView depthStatus;
-    private final Button[] upscaleButtons = new Button[5];
-    private TextView aiSrStatusView;
+    private final Button[] upscaleButtons = new Button[4];
+    private Button btnGazeScreenInteract, btnDofRequirePulsar, btnCinemaDim;
+    private SeekBar cinemaSeekBar;
+    private boolean userDraggingCinemaSeek;
     private SliderBinding slDepthStrength, slDepthPosition;
     private SliderBinding slIpd, slShift, slSharp, slWidth, slDist, slCurve, slPitch, slPredict;
-    private CheckBox cbRequirePulsar, cbScreenInteract, cbHardwareMipmap, cbDist, cbStab, cbRollLock, cbDim, cbPhoneCrop169, cbPhoneSwapEyes, cbPhoneFull3d, cbCinemaFull3d, cbSwapEyes;
+    private CheckBox cbRequirePulsar, cbHardwareMipmap, cbDist, cbStab, cbRollLock, cbDim, cbPhoneCrop169, cbPhoneSwapEyes, cbPhoneFull3d, cbCinemaFull3d, cbSwapEyes;
     private final Button[] lockModeButtons = new Button[3];
     private final Button[] ctrlModeButtons = new Button[4];
     private LinearLayout ctrlPanelGaze, ctrlPanelCf20, ctrlPanelGesture, ctrlPanel6Dof;
@@ -201,7 +203,7 @@ public final class MainActivity extends Activity {
                 updateCinemaProgressBanner(svc);
                 if (cinemaControlsUi != null) cinemaControlsUi.refreshButtons(svc);
                 syncDepthPanel(svc);
-                updateUpscaleButtons(svc.upscaleMode, svc.getAiSrSummaryText());
+                updateUpscaleButtons(svc.upscaleMode);
             }
             updateAuthBadges();
             uiHandler.postDelayed(this, 800);
@@ -541,11 +543,26 @@ public final class MainActivity extends Activity {
         ctrlModeHintView.setPadding(dp(4), dp(4), dp(4), dp(4));
         cardCtrl.addView(ctrlModeHintView);
 
-        // Per-mode dynamic action panels (compact single row each)
+        // Per-mode dynamic action panels (matches VR HUD per-mode actions!)
         ctrlPanelGaze = new LinearLayout(this);
         ctrlPanelGaze.setOrientation(LinearLayout.VERTICAL);
         LinearLayout gazeRow = row();
-        gazeRow.addView(btn("📖 查看注视操作说明", v -> showControlModeGuideDialog(VrEngineNative.CTRL_GAZE)), weightLp());
+        gazeRow.addView(btn("◎ 视角居中", v -> {
+            runSvc(VrHostService::recenterView);
+            toast("视角已居中");
+        }), weightLp());
+        btnGazeScreenInteract = btn(p.screenInteract ? "画面可点: 自动隐" : "画面可点: 仅菜单", v -> {
+            VrHostService s = VrHostService.getInstance();
+            boolean next = (s != null) ? !s.screenInteract : !HomePrefs.load(this).screenInteract;
+            if (s != null) s.setScreenInteractEnabled(next);
+            else HomePrefs.saveScreenInteract(this, next);
+            updateGazeScreenInteractButton(next);
+            toast(next ? "画面可点已开启（凝视 2.5 秒自动隐藏）" : "画面可点已关闭（仅菜单响应，纯净观影）");
+        });
+        btnGazeScreenInteract.setTextSize(11);
+        updateGazeScreenInteractButton(p.screenInteract);
+        gazeRow.addView(btnGazeScreenInteract, weightLp());
+        gazeRow.addView(btn("📖 说明", v -> showControlModeGuideDialog(VrEngineNative.CTRL_GAZE)), weightLp());
         ctrlPanelGaze.addView(gazeRow);
         cardCtrl.addView(ctrlPanelGaze);
 
@@ -591,7 +608,11 @@ public final class MainActivity extends Activity {
             PulsarPoseClient.LaunchResult res = PulsarPoseClient.launchPulsarBridgeDetailed(this);
             toast(res.opened ? "已打开 PULSAR，请在首页点「启动手势」" : res.userMessage);
         }), weightLp());
-        gestRow.addView(btn("📖 操作说明", v -> showControlModeGuideDialog(VrEngineNative.CTRL_GESTURE)), weightLp());
+        gestRow.addView(btn("◎ 视角居中", v -> {
+            runSvc(VrHostService::recenterView);
+            toast("视角与手部原点已居中");
+        }), weightLp());
+        gestRow.addView(btn("📖 说明", v -> showControlModeGuideDialog(VrEngineNative.CTRL_GESTURE)), weightLp());
         ctrlPanelGesture.addView(gestRow);
         cardCtrl.addView(ctrlPanelGesture);
 
@@ -602,7 +623,27 @@ public final class MainActivity extends Activity {
             PulsarPoseClient.LaunchResult res = PulsarPoseClient.launchPulsarBridgeDetailed(this);
             toast(res.userMessage);
         }), weightLp());
-        dofRow.addView(btn("📖 操作说明", v -> showControlModeGuideDialog(VrEngineNative.CTRL_6DOF_DUAL)), weightLp());
+        btnDofRequirePulsar = btn(p.requirePulsar ? "仅PULSAR: 开" : "自动3DoF兜底", v -> {
+            runSvc(s -> {
+                s.requirePulsar = !s.requirePulsar;
+                s.saveSettings();
+                updateDofRequirePulsarButton(s.requirePulsar);
+                if (cbRequirePulsar != null) {
+                    syncingUi = true;
+                    cbRequirePulsar.setChecked(s.requirePulsar);
+                    syncingUi = false;
+                }
+                toast(s.requirePulsar ? "已开启严格依赖 PULSAR 6DoF" : "已开启无 6DoF 时自动回落 CV10 3DoF");
+            });
+        });
+        btnDofRequirePulsar.setTextSize(11);
+        updateDofRequirePulsarButton(p.requirePulsar);
+        dofRow.addView(btnDofRequirePulsar, weightLp());
+        dofRow.addView(btn("◎ 居中", v -> {
+            runSvc(VrHostService::recenterView);
+            toast("6DoF 空间原点已居中");
+        }), weightLp());
+        dofRow.addView(btn("📖 说明", v -> showControlModeGuideDialog(VrEngineNative.CTRL_6DOF_DUAL)), weightLp());
         ctrlPanel6Dof.addView(dofRow);
         cardCtrl.addView(ctrlPanel6Dof);
 
@@ -664,11 +705,12 @@ public final class MainActivity extends Activity {
 
         LinearLayout habitRow = row();
         cbRollLock = check("水平防歪头", p.rollLock, c -> runSvc(s -> { s.rollLock = c; s.saveSettings(); }));
-        cbDim = check("暗场背景", p.cinemaDim < 0.5f, c -> runSvc(s -> s.setCinemaDimEnabled(c)));
-        cbScreenInteract = check("画面可点", p.screenInteract, c -> runSvc(s -> s.setScreenInteractEnabled(c)));
+        cbDim = check("暗场背景", p.cinemaDim < 0.5f, c -> runSvc(s -> {
+            s.setCinemaDimEnabled(c);
+            updateCinemaDimButton(c);
+        }));
         habitRow.addView(cbRollLock, weightLp());
         habitRow.addView(cbDim, weightLp());
-        habitRow.addView(cbScreenInteract, weightLp());
         cardScreen.addView(habitRow);
 
         // Collapsible advanced optics & reset inside Card 4
@@ -695,26 +737,21 @@ public final class MainActivity extends Activity {
         upscaleLabel.setPadding(0, dp(6), 0, dp(4));
         advOpticsBox.addView(upscaleLabel);
         LinearLayout upscaleRow = row();
-        String[] upscaleNames = {"FSR 1.0", "SGSR 1.0", "局部轻AI", "MNN超分", "直采关"};
+        String[] upscaleNames = {"FSR 1.0", "SGSR 1.0", "局部轻AI", "关闭"};
         for (int i = 0; i < upscaleButtons.length; i++) {
             final int mode = i;
             upscaleButtons[i] = btn(upscaleNames[i], v -> {
                 VrHostService service = VrHostService.getInstance();
                 if (service == null) HomePrefs.saveUpscaleMode(this, mode);
                 else service.setUpscaleMode(mode);
-                updateUpscaleButtons(mode, service != null ? service.getAiSrSummaryText() : "待连接");
+                updateUpscaleButtons(mode);
             });
             upscaleButtons[i].setTextSize(11);
             upscaleRow.addView(upscaleButtons[i], weightLp());
         }
         advOpticsBox.addView(upscaleRow);
-        aiSrStatusView = new TextView(this);
-        aiSrStatusView.setTextColor(TEXT_LO);
-        aiSrStatusView.setTextSize(11);
-        aiSrStatusView.setPadding(0, dp(3), 0, dp(4));
-        advOpticsBox.addView(aiSrStatusView);
-        updateUpscaleButtons(p.upscaleMode, "待启动");
-        cbHardwareMipmap = check("抗闪烁 Mipmap + 4× 各向异性过滤（投屏 / 影院）", p.hardwareMipmap, enabled -> {
+        updateUpscaleButtons(p.upscaleMode);
+        cbHardwareMipmap = check("抗闪烁 Mipmap（线性光 2×AF · 投屏 / 影院）", p.hardwareMipmap, enabled -> {
             VrHostService service = VrHostService.getInstance();
             if (service == null) HomePrefs.saveHardwareMipmap(this, enabled);
             else service.setHardwareMipmap(enabled);
@@ -760,7 +797,11 @@ public final class MainActivity extends Activity {
         advHwBox.addView(sixDofRow);
 
         cbRequirePulsar = check("严格依赖 PULSAR 6DoF（无套件请勿勾选）", p.requirePulsar,
-            c -> runSvc(s -> { s.requirePulsar = c; s.saveSettings(); }));
+            c -> runSvc(s -> {
+                s.requirePulsar = c;
+                s.saveSettings();
+                updateDofRequirePulsarButton(c);
+            }));
         advHwBox.addView(cbRequirePulsar);
 
         Button advHwToggle = subtleToggleBtn("▸ 90Hz 切屏 / 单屏预览 / PULSAR 6DoF 联动", advHwBox);
@@ -786,7 +827,7 @@ public final class MainActivity extends Activity {
         // Row 1: Compact cast, theater mode & ultra-dim power-save control bar
         LinearLayout top = row();
         btnPhoneCastToggle = primaryBtn("▶ 开启投屏", v -> togglePhoneProjectionFromUi());
-        btnPhoneTheater = btn("🎬 影院巨幕", v -> {
+        btnPhoneTheater = btn("🎬 投屏巨幕", v -> {
             runSvc(s -> {
                 s.togglePhoneTheaterMode();
                 uiHandler.post(() -> updatePhoneTheaterButton(s.phoneTheaterMode));
@@ -1144,8 +1185,38 @@ public final class MainActivity extends Activity {
         cinemaProgressView.setText("待机 · 可选择本地视频、云盘或局域网片源开始观影");
         cinemaProgressView.setTextColor(ACCENT);
         cinemaProgressView.setTextSize(11);
-        cinemaProgressView.setPadding(dp(4), 0, dp(4), dp(6));
+        cinemaProgressView.setPadding(dp(4), 0, dp(4), dp(2));
         cardCinema.addView(cinemaProgressView);
+
+        cinemaSeekBar = new SeekBar(this);
+        cinemaSeekBar.setMax(1000);
+        cinemaSeekBar.setProgress(0);
+        cinemaSeekBar.setEnabled(false);
+        cinemaSeekBar.setPadding(dp(4), dp(2), dp(4), dp(6));
+        cinemaSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                if (!fromUser) return;
+                VrHostService svc = VrHostService.getInstance();
+                if (svc == null) return;
+                int dur = svc.getCinemaPlayer().getDurationMs();
+                if (dur > 0 && cinemaProgressView != null) {
+                    int target = (int) ((long) dur * progress / 1000L);
+                    cinemaProgressView.setText("定位到 " + CinemaPlayer.formatTimeMs(target)
+                        + " / " + CinemaPlayer.formatTimeMs(dur));
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) { userDraggingCinemaSeek = true; }
+            @Override public void onStopTrackingTouch(SeekBar sb) {
+                userDraggingCinemaSeek = false;
+                VrHostService svc = VrHostService.getInstance();
+                if (svc == null) return;
+                int dur = svc.getCinemaPlayer().getDurationMs();
+                if (dur > 0) {
+                    svc.getCinemaPlayer().seekToFraction(sb.getProgress() / 1000f);
+                }
+            }
+        });
+        cardCinema.addView(cinemaSeekBar);
 
         cinemaControlsUi = new CinemaControlsUi(this, () -> openPicker(REQ_SUBTITLE_FILE, "*/*"));
 
@@ -1176,6 +1247,39 @@ public final class MainActivity extends Activity {
 
         // Row 3: Compact Core Cinema Bar (Speed, Loop, Audio Track, Subtitle Pro Dialog, Media Info)
         cinemaControlsUi.appendCompactPrimaryControls(cardCinema);
+
+        // Row 4: HUD-Parity Quick Cinema Bar (Dark Room, Recenter, Volume - / +)
+        LinearLayout cRow4 = row();
+        btnCinemaDim = btn(p.cinemaDim < 0.5f ? "暗场: 开" : "暗场: 关", v -> runSvc(s -> {
+            boolean next = !(s.cinemaDim < 0.5f);
+            s.setCinemaDimEnabled(next);
+            updateCinemaDimButton(next);
+            if (cbDim != null) {
+                syncingUi = true;
+                cbDim.setChecked(next);
+                syncingUi = false;
+            }
+        }));
+        btnCinemaDim.setTextSize(11);
+        updateCinemaDimButton(p.cinemaDim < 0.5f);
+        Button bCinRec = btn("◎ 居中", v -> {
+            runSvc(VrHostService::recenterView);
+            toast("影院视角已居中");
+        });
+        Button bVolM = btn("🔉 音量-", v -> runSvc(s -> {
+            int pct = s.adjustMediaVolume(-1);
+            toast("媒体音量: " + pct + "%");
+        }));
+        Button bVolP = btn("🔊 音量+", v -> runSvc(s -> {
+            int pct = s.adjustMediaVolume(1);
+            toast("媒体音量: " + pct + "%");
+        }));
+        bCinRec.setTextSize(11); bVolM.setTextSize(11); bVolP.setTextSize(11);
+        cRow4.addView(btnCinemaDim, weightLp());
+        cRow4.addView(bCinRec, weightLp());
+        cRow4.addView(bVolM, weightLp());
+        cRow4.addView(bVolP, weightLp());
+        cardCinema.addView(cRow4);
 
         // Collapsible Advanced Drawer: 3D Format + Aspect/EQ/Sleep + libmpv Pro Engine
         LinearLayout advCinemaBox = new LinearLayout(this);
@@ -2076,13 +2180,22 @@ public final class MainActivity extends Activity {
         int dur = cp.getDurationMs();
         if (dur > 0) {
             int pos = cp.getPositionMs();
-            cinemaProgressView.setText(String.format(Locale.ROOT,
-                "进度 %s / %s  ·  %s  ·  字幕:%s  ·  音量:%d%%",
-                CinemaPlayer.formatTimeMs(pos), CinemaPlayer.formatTimeMs(dur),
-                cp.getAudioTrackSummary(),
-                cp.isSubtitlesEnabled() ? (cp.getExternalSubtitleCount() > 0 ? "SRT" : "内嵌") : "关",
-                svc.getMediaVolumePct()));
+            if (!userDraggingCinemaSeek) {
+                cinemaProgressView.setText(String.format(Locale.ROOT,
+                    "进度 %s / %s  ·  %s  ·  字幕:%s  ·  音量:%d%%",
+                    CinemaPlayer.formatTimeMs(pos), CinemaPlayer.formatTimeMs(dur),
+                    cp.getAudioTrackSummary(),
+                    cp.isSubtitlesEnabled() ? (cp.getExternalSubtitleCount() > 0 ? "SRT" : "内嵌") : "关",
+                    svc.getMediaVolumePct()));
+                if (cinemaSeekBar != null) {
+                    cinemaSeekBar.setEnabled(true);
+                    cinemaSeekBar.setProgress((int) Math.max(0L, Math.min(1000L, (long) pos * 1000L / dur)));
+                }
+            }
             updateCinema3dButtons(svc.cinemaStereoMode);
+        } else if (cinemaSeekBar != null && !userDraggingCinemaSeek) {
+            cinemaSeekBar.setEnabled(false);
+            cinemaSeekBar.setProgress(0);
         }
     }
 
@@ -2168,8 +2281,10 @@ public final class MainActivity extends Activity {
             if (slPitch != null) slPitch.setValue(Math.round(p.screenPitchDeg) + 15);
             if (slPredict != null) slPredict.setValue(Math.round(p.predictLeadMs));
             if (cbRequirePulsar != null) cbRequirePulsar.setChecked(p.requirePulsar);
-            if (cbScreenInteract != null) cbScreenInteract.setChecked(p.screenInteract);
-            updateUpscaleButtons(p.upscaleMode, liveSvc != null ? liveSvc.getAiSrSummaryText() : "待启动");
+            updateDofRequirePulsarButton(p.requirePulsar);
+            updateGazeScreenInteractButton(p.screenInteract);
+            updateCinemaDimButton(p.cinemaDim < 0.5f);
+            updateUpscaleButtons(p.upscaleMode);
             if (cbHardwareMipmap != null) cbHardwareMipmap.setChecked(p.hardwareMipmap);
             if (cbDist != null) cbDist.setChecked(p.enableDistortion);
             if (cbStab != null) cbStab.setChecked(p.stabilization);
@@ -2220,8 +2335,10 @@ public final class MainActivity extends Activity {
             if (slPitch != null) slPitch.setValue(Math.round(svc.screenPitchDeg) + 15);
             if (slPredict != null) slPredict.setValue(Math.round(svc.predictLeadMs));
             if (cbRequirePulsar != null) cbRequirePulsar.setChecked(svc.requirePulsar);
-            if (cbScreenInteract != null) cbScreenInteract.setChecked(svc.screenInteract);
-            updateUpscaleButtons(svc.upscaleMode, svc.getAiSrSummaryText());
+            updateDofRequirePulsarButton(svc.requirePulsar);
+            updateGazeScreenInteractButton(svc.screenInteract);
+            updateCinemaDimButton(svc.cinemaDim < 0.5f);
+            updateUpscaleButtons(svc.upscaleMode);
             if (cbHardwareMipmap != null) cbHardwareMipmap.setChecked(svc.hardwareMipmap);
             if (cbDist != null) cbDist.setChecked(svc.enableDistortion);
             if (cbStab != null) cbStab.setChecked(svc.stabilizationEnabled);
@@ -2235,7 +2352,7 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void updateUpscaleButtons(int mode, String aiStatus) {
+    private void updateUpscaleButtons(int mode) {
         for (int i = 0; i < upscaleButtons.length; i++) {
             Button b = upscaleButtons[i];
             if (b == null) continue;
@@ -2243,20 +2360,32 @@ public final class MainActivity extends Activity {
             b.setTextColor(active ? BG_DARK : TEXT_HI);
             b.setBackground(pillBg(active ? ACCENT : BTN_BG, active ? ACCENT : BTN_STROKE, 10));
         }
-        if (aiSrStatusView != null) {
-            if (mode == VrEngineNative.UPSCALE_AI_MNN) {
-                aiSrStatusView.setVisibility(View.VISIBLE);
-                aiSrStatusView.setText("MNN 视口中心 2× 超分：" + (aiStatus == null ? "加载中" : aiStatus)
-                    + "\n模型热加载路径：/sdcard/PULSAR/models/sr_quicksr_x2.mnn 或 sr_fsrcnn_x2.mnn");
-            } else {
-                aiSrStatusView.setVisibility(View.GONE);
-            }
-        }
+    }
+
+    private void updateGazeScreenInteractButton(boolean on) {
+        if (btnGazeScreenInteract == null) return;
+        btnGazeScreenInteract.setText(on ? "画面可点: 自动隐" : "画面可点: 仅菜单");
+        btnGazeScreenInteract.setTextColor(on ? BG_DARK : TEXT_HI);
+        btnGazeScreenInteract.setBackground(pillBg(on ? ACCENT : BTN_BG, on ? ACCENT : BTN_STROKE, 10));
+    }
+
+    private void updateDofRequirePulsarButton(boolean on) {
+        if (btnDofRequirePulsar == null) return;
+        btnDofRequirePulsar.setText(on ? "仅PULSAR: 开" : "自动3DoF兜底");
+        btnDofRequirePulsar.setTextColor(on ? BG_DARK : TEXT_HI);
+        btnDofRequirePulsar.setBackground(pillBg(on ? ACCENT : BTN_BG, on ? ACCENT : BTN_STROKE, 10));
+    }
+
+    private void updateCinemaDimButton(boolean on) {
+        if (btnCinemaDim == null) return;
+        btnCinemaDim.setText(on ? "暗场: 开" : "暗场: 关");
+        btnCinemaDim.setTextColor(on ? BG_DARK : TEXT_HI);
+        btnCinemaDim.setBackground(pillBg(on ? ACCENT : BTN_BG, on ? ACCENT : BTN_STROKE, 10));
     }
 
     private void updatePhoneTheaterButton(boolean on) {
         if (btnPhoneTheater == null) return;
-        btnPhoneTheater.setText(on ? "🎬 巨幕: 开" : "🎬 影院巨幕");
+        btnPhoneTheater.setText(on ? "🎬 投屏巨幕: 开" : "🎬 投屏巨幕");
         btnPhoneTheater.setTextColor(on ? BG_DARK : TEXT_HI);
         btnPhoneTheater.setBackground(pillBg(on ? ACCENT : BTN_BG, on ? ACCENT : BTN_STROKE, 10));
     }

@@ -25,10 +25,12 @@ public final class CloudAccountConfig {
     public static final String PROVIDER_ONEDRIVE = "onedrive";
     public static final String PROVIDER_PIKPAK   = "pikpak";
     public static final String PROVIDER_THUNDER  = "thunder";
+    public static final String PROVIDER_GUANGYA  = "guangya";
 
     public static final String[] ALL_PROVIDERS = {
         PROVIDER_115, PROVIDER_QUARK, PROVIDER_ALIYUN, PROVIDER_BAIDU,
-        PROVIDER_123PAN, PROVIDER_ONEDRIVE, PROVIDER_PIKPAK, PROVIDER_THUNDER
+        PROVIDER_123PAN, PROVIDER_ONEDRIVE, PROVIDER_PIKPAK, PROVIDER_THUNDER,
+        PROVIDER_GUANGYA
     };
 
     private static final String PREFS_NAME = "pulsar_cloud_drives_v1";
@@ -69,6 +71,7 @@ public final class CloudAccountConfig {
                 return "/";
             case PROVIDER_PIKPAK:
             case PROVIDER_THUNDER:
+            case PROVIDER_GUANGYA:
             default:
                 return "";
         }
@@ -95,6 +98,7 @@ public final class CloudAccountConfig {
             case PROVIDER_ONEDRIVE: return "OneDrive";
             case PROVIDER_PIKPAK:   return "PikPak";
             case PROVIDER_THUNDER:  return "迅雷云盘";
+            case PROVIDER_GUANGYA:  return "光鸭云盘";
             default:                return provider;
         }
     }
@@ -110,6 +114,7 @@ public final class CloudAccountConfig {
             case PROVIDER_ONEDRIVE: return "OD";
             case PROVIDER_PIKPAK:   return "PP";
             case PROVIDER_THUNDER:  return "迅雷";
+            case PROVIDER_GUANGYA:  return "光鸭";
             default:                return provider;
         }
     }
@@ -131,6 +136,7 @@ public final class CloudAccountConfig {
             case PROVIDER_ONEDRIVE: return "https://onedrive.live.com/";
             case PROVIDER_PIKPAK:   return "https://mypikpak.com/drive/all";
             case PROVIDER_THUNDER:  return "https://pan.xunlei.com/";
+            case PROVIDER_GUANGYA:  return "https://www.guangyapan.com/";
             default:                return "https://pan.quark.cn/";
         }
     }
@@ -154,6 +160,8 @@ public final class CloudAccountConfig {
                 return "支持「内置网页登录」自动提取 PikPak Token，或粘贴 Bearer Token / refresh_token";
             case PROVIDER_THUNDER:
                 return "支持「内置网页/扫码登录」自动提取迅雷云盘 Token，或手动粘贴 Token";
+            case PROVIDER_GUANGYA:
+                return "支持「内置网页/扫码登录」登录 guangyapan.com 自动提取 Token，或手动粘贴 Bearer Token";
             default:
                 return "";
         }

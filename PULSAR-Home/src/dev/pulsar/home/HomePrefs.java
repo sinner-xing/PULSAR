@@ -65,6 +65,9 @@ public final class HomePrefs {
     public boolean phoneTheaterMode = DEF_PHONE_THEATER;
     public int     cinemaStereoMode = DEF_STEREO_MODE;
     public boolean cinemaSwapEyes   = DEF_SWAP_EYES;
+    public int     cinemaAspectOverride = 0;
+    public boolean cinemaCropLetterbox  = false;
+    public boolean cinemaAudioToTablet  = false;
     public boolean requirePulsar    = DEF_REQUIRE_PULSAR;
     public boolean gazeMode         = DEF_GAZE_MODE;
     public int     controlMode      = DEF_CONTROL_MODE;
@@ -84,7 +87,14 @@ public final class HomePrefs {
         p.sharpness         = clamp(sp.getFloat("sharpness", DEF_SHARPNESS), 0.0f, 1.0f);
         p.localSr           = sp.getBoolean("localSr", DEF_LOCAL_SR);
         int legacyUpscale   = p.localSr ? VrEngineNative.UPSCALE_LOCAL_SR : DEF_UPSCALE_MODE;
-        p.upscaleMode       = Math.max(0, Math.min(4, sp.getInt("upscaleMode", legacyUpscale)));
+        if (sp.contains("upscaleModeV2")) {
+            p.upscaleMode   = Math.max(0, Math.min(3, sp.getInt("upscaleModeV2", legacyUpscale)));
+        } else {
+            int rawOld      = sp.getInt("upscaleMode", legacyUpscale);
+            if (rawOld == 4) p.upscaleMode = VrEngineNative.UPSCALE_OFF;
+            else if (rawOld == 3) p.upscaleMode = VrEngineNative.UPSCALE_FSR1; // legacy MNN removed
+            else p.upscaleMode = Math.max(0, Math.min(3, rawOld));
+        }
         p.localSr           = (p.upscaleMode == VrEngineNative.UPSCALE_LOCAL_SR);
         p.hardwareMipmap    = sp.getBoolean("hardwareMipmap", true);
         p.enableDistortion  = sp.getBoolean("enableDistortion", DEF_DISTORTION);
@@ -107,6 +117,9 @@ public final class HomePrefs {
         p.phoneTheaterMode  = sp.getBoolean("phoneTheaterMode", DEF_PHONE_THEATER);
         p.cinemaStereoMode  = sp.getInt("cinemaStereoMode", DEF_STEREO_MODE);
         p.cinemaSwapEyes    = sp.getBoolean("cinemaSwapEyes", DEF_SWAP_EYES);
+        p.cinemaAspectOverride = Math.max(0, Math.min(4, sp.getInt("cinemaAspectOverride", 0)));
+        p.cinemaCropLetterbox  = sp.getBoolean("cinemaCropLetterbox", false);
+        p.cinemaAudioToTablet  = sp.getBoolean("cinemaAudioToTablet", false);
         p.requirePulsar     = sp.getBoolean("requirePulsar", DEF_REQUIRE_PULSAR);
         p.gazeMode          = sp.getBoolean("gazeMode", DEF_GAZE_MODE);
         int legacyCtrl      = p.gazeMode ? VrEngineNative.CTRL_GAZE : DEF_CONTROL_MODE;
@@ -127,19 +140,25 @@ public final class HomePrefs {
         ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit()
             .putBoolean("localSr", enabled)
             .putInt("upscaleMode", mode)
+            .putInt("upscaleModeV2", mode)
             .apply();
     }
 
     static void saveUpscaleMode(Context ctx, int mode) {
-        int clamped = Math.max(0, Math.min(4, mode));
+        int clamped = Math.max(0, Math.min(3, mode));
         ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit()
             .putInt("upscaleMode", clamped)
+            .putInt("upscaleModeV2", clamped)
             .putBoolean("localSr", clamped == VrEngineNative.UPSCALE_LOCAL_SR)
             .apply();
     }
 
     static void saveHardwareMipmap(Context ctx, boolean enabled) {
         ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean("hardwareMipmap", enabled).apply();
+    }
+
+    static void saveScreenInteract(Context ctx, boolean enabled) {
+        ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean("screenInteract", enabled).apply();
     }
 
     public static boolean isHuaweiGuideDismissed(Context ctx) {
@@ -167,6 +186,7 @@ public final class HomePrefs {
             .putFloat("sharpness", s.sharpness)
             .putBoolean("localSr", s.localSr)
             .putInt("upscaleMode", s.upscaleMode)
+            .putInt("upscaleModeV2", s.upscaleMode)
             .putBoolean("hardwareMipmap", s.hardwareMipmap)
             .putBoolean("enableDistortion", s.enableDistortion)
             .putBoolean("stabilization", s.stabilizationEnabled)
@@ -184,6 +204,9 @@ public final class HomePrefs {
             .putBoolean("phoneTheaterMode", s.phoneTheaterMode)
             .putInt("cinemaStereoMode", s.cinemaStereoMode)
             .putBoolean("cinemaSwapEyes", s.cinemaSwapEyes)
+            .putInt("cinemaAspectOverride", s.cinemaAspectOverride)
+            .putBoolean("cinemaCropLetterbox", s.cinemaCropLetterbox)
+            .putBoolean("cinemaAudioToTablet", s.cinemaAudioToTablet)
             .putBoolean("requirePulsar", s.requirePulsar)
             .putBoolean("gazeMode", s.controlMode == VrEngineNative.CTRL_GAZE)
             .putInt("controlMode", s.controlMode)
@@ -220,6 +243,9 @@ public final class HomePrefs {
         s.phoneTheaterMode     = p.phoneTheaterMode;
         s.cinemaStereoMode     = p.cinemaStereoMode;
         s.cinemaSwapEyes       = p.cinemaSwapEyes;
+        s.cinemaAspectOverride = p.cinemaAspectOverride;
+        s.cinemaCropLetterbox  = p.cinemaCropLetterbox;
+        s.cinemaAudioToTablet  = p.cinemaAudioToTablet;
         s.requirePulsar        = p.requirePulsar;
         s.controlMode          = p.controlMode;
         s.gazeMode             = (p.controlMode == VrEngineNative.CTRL_GAZE);
@@ -264,6 +290,7 @@ public final class HomePrefs {
                 .putFloat("sharpness", DEF_SHARPNESS)
                 .putBoolean("localSr", DEF_LOCAL_SR)
                 .putInt("upscaleMode", DEF_UPSCALE_MODE)
+                .putInt("upscaleModeV2", DEF_UPSCALE_MODE)
                 .putBoolean("enableDistortion", DEF_DISTORTION)
                 .putBoolean("stabilization", DEF_STABILIZATION)
                 .putFloat("cinemaDim", DEF_CINEMA_DIM)

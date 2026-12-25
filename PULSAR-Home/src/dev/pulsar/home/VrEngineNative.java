@@ -10,7 +10,8 @@ public final class VrEngineNative {
     public static final int SLOT_PHONE_APP  = 0;
     public static final int SLOT_CINEMA_3D  = 1;
     public static final int SLOT_PC_DESKTOP = 2;
-    public static final int SLOT_RESERVED   = 3;
+    public static final int SLOT_SUBTITLE   = 3;
+    public static final int SLOT_RESERVED   = SLOT_SUBTITLE;
     public static final int SLOT_HUD        = 4;
     public static final int MAX_WINDOWS     = 5;
 
@@ -140,18 +141,16 @@ public final class VrEngineNative {
         int stereoMode, boolean swapEyes, boolean followHead);
     public static native void setWindowUvCrop(int slot, float offX, float offY, float scaleX, float scaleY);
     public static native void setWindowTexSize(int slot, int texW, int texH);
-    public static final int UPSCALE_FSR1     = 0; // FSR 1.0 (EASU + minification-attenuated RCAS)
-    public static final int UPSCALE_SGSR1    = 1; // Snapdragon Game Super Resolution 1.0 (1-pass)
-    public static final int UPSCALE_LOCAL_SR = 2; // LocalSR 24-ReLU subpixel MLP
-    public static final int UPSCALE_AI_MNN   = 3; // Center-viewport MNN 2x AI SR (FSRCNN/QuickSRNet)
-    public static final int UPSCALE_OFF      = 4; // Raw direct layer (bilinear/RGSS + Mipmap)
+    public static final int UPSCALE_FSR1     = 0; // FSR 1.0 (EASU + RCAS)
+    public static final int UPSCALE_SGSR1    = 1; // Snapdragon Game Super Resolution 1.0 (1-pass directional)
+    public static final int UPSCALE_LOCAL_SR = 2; // LocalSR 24-ReLU subpixel MLP + EASU/RCAS
+    public static final int UPSCALE_OFF      = 3; // Raw direct layer (bilinear/RGSS + Mipmap)
 
     public static String upscaleShortName(int mode) {
         switch (mode) {
             case UPSCALE_SGSR1:    return "SGSR 1.0";
             case UPSCALE_LOCAL_SR: return "局部轻AI";
-            case UPSCALE_AI_MNN:   return "MNN超分";
-            case UPSCALE_OFF:      return "关闭直采";
+            case UPSCALE_OFF:      return "关闭";
             default:               return "FSR 1.0";
         }
     }
@@ -159,7 +158,6 @@ public final class VrEngineNative {
     public static native void setSharpness(float sharpness);
     public static native void setLocalSr(boolean enabled);
     public static native void setUpscaleMode(int mode);
-    public static native String getAiSrStatus();
     public static native void setHardwareMipmap(boolean enabled);
     public static native void setOptics(float ipdMm, boolean enableDistort, float cinemaDim,
                                         float centerShift, boolean cv10Rotate);
@@ -174,6 +172,13 @@ public final class VrEngineNative {
     public static native void setPointerOptions(boolean pureCinemaMode, boolean screenInteractEnabled,
                                                 boolean hudCollapsed, float hudActiveMinV);
     public static native void setHudActiveBounds(float u0, float v0, float u1, float v1);
+    public static final int CINEMA_OVERLAY_NONE      = 0;
+    public static final int CINEMA_OVERLAY_PAUSED    = 1;
+    public static final int CINEMA_OVERLAY_BUFFERING = 2;
+    /** Cinema-only (SLOT_CINEMA_3D) big-screen center overlay: 0=none, 1=paused play icon, 2=buffering spinner. */
+    public static native void setCinemaOverlayState(int state);
+    /** Vertical offset (meters) for the independent Cinema-following subtitle layer (SLOT_SUBTITLE). */
+    public static native void setSubtitleOffsetMeters(float offsetMeters);
     /** Syncs normalized [u0,v0,u1,v1,...] rects of interactive HUD buttons so buttons never trigger window drag. */
     public static native void setHudButtonRects(float[] rects);
     /** Resets 4-corner resize multipliers back to 1.0 (used on factory reset / explicit width change). */

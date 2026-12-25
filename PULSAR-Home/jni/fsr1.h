@@ -130,6 +130,30 @@ void main() {
 }
 )GLSL";
 
+// True linear-light 2x2 mipmap downsample (eliminates GL_RGBA8 gamma darkening & sRGB edge color fringes,
+// and clamps strictly per SBS/OU eye cell so 3D eyes never bleed into each other across mip levels!)
+static constexpr const char* kDirectMipDown = R"GLSL(
+in vec2 vUv;
+out vec4 fragColor;
+uniform highp sampler2D uSrc;
+uniform vec2 uSrcSize;
+uniform int uSrcLevel;
+uniform vec2 uGrid;
+void main() {
+    vec2 cell = floor(vUv * uGrid);
+    vec2 cellSize = uSrcSize / uGrid;
+    ivec2 lo = ivec2(floor(cell * cellSize));
+    ivec2 hi = max(lo, ivec2(floor((cell + vec2(1.0)) * cellSize)) - ivec2(1));
+    ivec2 base = ivec2(gl_FragCoord.xy) * 2;
+    vec3 c0 = texelFetch(uSrc, clamp(base + ivec2(0, 0), lo, hi), uSrcLevel).rgb;
+    vec3 c1 = texelFetch(uSrc, clamp(base + ivec2(1, 0), lo, hi), uSrcLevel).rgb;
+    vec3 c2 = texelFetch(uSrc, clamp(base + ivec2(0, 1), lo, hi), uSrcLevel).rgb;
+    vec3 c3 = texelFetch(uSrc, clamp(base + ivec2(1, 1), lo, hi), uSrcLevel).rgb;
+    vec3 lin = (c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3) * 0.25;
+    fragColor = vec4(sqrt(max(lin, vec3(0.0))), 1.0);
+}
+)GLSL";
+
 static constexpr const char* kDirectEasu = R"GLSL(
 in vec2 vUv;
 out vec4 fragColor;
@@ -148,20 +172,20 @@ void main() {
 // local extrema. An invariant zero or one channel has no clipping constraint.
 static constexpr const char* kRcas = R"GLSL(
 float rcasMinificationGain(float texelsPerPx) {
-    // Keep 100% sharpness when magnifying or near 1:1 (<= 1.05).
-    // Smoothly attenuate under minification (1.05..2.80) down to 0.12 floor
-    // so shrunk desktop cast & 8K VR180 avoid amplifying aliased moire.
-    float s = smoothstep(1.05, 2.80, texelsPerPx);
-    return mix(1.0, 0.12, s);
+    // Keep 100% sharpness when magnifying or near 1:1 (<= 1.25).
+    // Gently taper under strong minification (1.25..3.20) down to 0.58 floor
+    // so 1080p/4K cinema & Y700 tablet cast stay visibly crisp without harsh aliasing.
+    float s = smoothstep(1.25, 3.20, texelsPerPx);
+    return mix(1.0, 0.58, s);
 }
 
 float rcasOscillationDamp(float lC, float lN, float lW, float lE, float lS, float texelsPerPx) {
-    float mf = smoothstep(1.15, 2.20, texelsPerPx);
+    float mf = smoothstep(1.45, 2.60, texelsPerPx);
     if (mf <= 0.0) return 1.0;
     float lap = abs(lC - 0.25 * (lN + lW + lE + lS));
     float grad = 0.5 * (abs(lE - lW) + abs(lS - lN));
-    float osc = smoothstep(0.55, 1.15, lap / max(grad, 1e-4));
-    return 1.0 - 0.70 * mf * osc;
+    float osc = smoothstep(0.75, 1.35, lap / max(grad, 1e-4));
+    return 1.0 - 0.45 * mf * osc;
 }
 
 vec3 rcas(vec3 c, vec3 n, vec3 w, vec3 e, vec3 s, float strength) {

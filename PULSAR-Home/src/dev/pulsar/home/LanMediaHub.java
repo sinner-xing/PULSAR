@@ -83,17 +83,53 @@ public final class LanMediaHub {
                                                                  List<LanServerConfig.MediaItem> siblings) {
         if (videoItem == null || siblings == null || siblings.isEmpty()) return null;
         String base = stripExtension(videoItem.name).toLowerCase(Locale.ROOT);
+        String normBase = normalizeSubName(base);
         if (base.isEmpty()) return null;
+
+        LanServerConfig.MediaItem exactMatch = null;
         LanServerConfig.MediaItem prefixMatch = null;
+        LanServerConfig.MediaItem normMatch = null;
+        LanServerConfig.MediaItem soleSub = null;
+        int subCount = 0;
+        int videoCount = 0;
+
         for (LanServerConfig.MediaItem sib : siblings) {
-            if (sib == null || !sib.isSubtitle()) continue;
+            if (sib == null) continue;
+            if (sib.isVideo()) videoCount++;
+            if (!sib.isSubtitle()) continue;
+            subCount++;
+            soleSub = sib;
             String sibBase = stripExtension(sib.name).toLowerCase(Locale.ROOT);
-            if (sibBase.equals(base)) return sib;
-            if (prefixMatch == null && sibBase.startsWith(base + ".")) {
-                prefixMatch = sib; // e.g. Movie.zh.srt or Movie.chs.srt
+            boolean zh = isChineseSubName(sibBase);
+            if (sibBase.equals(base)) {
+                exactMatch = sib;
+            } else if (sibBase.startsWith(base + ".") || sibBase.startsWith(base + "_")
+                    || sibBase.startsWith(base + "-") || sibBase.startsWith(base + " ")) {
+                if (prefixMatch == null || zh) prefixMatch = sib;
+            } else if (!normBase.isEmpty()) {
+                String normSib = normalizeSubName(sibBase);
+                if (normSib.equals(normBase) || normSib.startsWith(normBase)) {
+                    if (normMatch == null || zh) normMatch = sib;
+                }
             }
         }
-        return prefixMatch;
+        if (exactMatch != null) return exactMatch;
+        if (prefixMatch != null) return prefixMatch;
+        if (normMatch != null) return normMatch;
+        // Single-movie folder (or only one subtitle file in the directory): auto-load it!
+        if (subCount == 1 && videoCount <= 1) return soleSub;
+        return null;
+    }
+
+    private static String normalizeSubName(String s) {
+        if (s == null) return "";
+        return s.replaceAll("[\\s._\\-\\[\\]()（）]+", "");
+    }
+
+    private static boolean isChineseSubName(String lower) {
+        return lower.contains("chs") || lower.contains("cht") || lower.contains("zh")
+            || lower.contains("chi") || lower.contains("sc") || lower.contains("tc")
+            || lower.contains("简") || lower.contains("繁") || lower.contains("中");
     }
 
     public static InputStream openSubtitleStream(LanServerConfig server, LanServerConfig.MediaItem subItem)

@@ -84,7 +84,8 @@ public final class VrHostService extends Service {
     private CinemaPlayer cinemaPlayer;
     private LanStreamProxy lanStreamProxy;
     private final CinemaPlaylistStore cinemaQueue = new CinemaPlaylistStore();
-    public volatile int cinemaAspectOverride = 0; // 0=默认, 1=16:9, 2=21:9, 3=4:3
+    public volatile int cinemaAspectOverride = 0; // 0=自适应, 1=16:9, 2=21:9, 3=4:3, 4=9:16
+    public volatile boolean cinemaAudioToTablet = false; // false=眼镜(默认), true=平板扬声器
     public volatile boolean cinemaCropLetterbox = false; // 裁切 16:9 封装内 2.39:1 上下黑边
     private volatile long cinemaSleepDeadlineMs = 0L;
     private volatile boolean cinemaSleepAfterCurrent = false;
@@ -108,6 +109,7 @@ public final class VrHostService extends Service {
     private PcDesktopClient pcDesktop;
     private PulsarPoseClient pulsarClient;
     private VrHudOverlay hudOverlay;
+    private final VrSubtitleOverlay subtitleOverlay = new VrSubtitleOverlay();
 
     private VrPresentation presentation;
     private Surface renderSurface;
@@ -229,8 +231,8 @@ public final class VrHostService extends Service {
             if (!cf20SeekClickConsumed || suspendedForImmersive || controlMode != VrEngineNative.CTRL_CF20) {
                 return;
             }
-            if ((hudOverlay != null && !hudOverlay.isCollapsed())
-                    || !(cinemaWinVisible || (phoneWinVisible && isPhoneLandscape()))) {
+            if (!cinemaWinVisible && ((hudOverlay != null && !hudOverlay.isCollapsed())
+                    || !(phoneWinVisible && isPhoneLandscape()))) {
                 cf20SeekClickConsumed = false;
                 return;
             }
@@ -880,17 +882,28 @@ public final class VrHostService extends Service {
                             VrEngineNative.setCf20StickY(ty < 115 ? 1.0f : -1.0f);
                         }
                         // Consume BTN_CONFIRM while Trigger holds a corner so it never triggers resize or double-press
-                    } else if ((cinemaWinVisible || (phoneWinVisible && isPhoneLandscape()))
-                            && (hudOverlay == null || hudOverlay.isCollapsed())
-                            && touched && (tx < 85 || tx > 170) && Math.abs(ty - 128) < 75) {
-                        cf20SeekClickConsumed = true;
-                        cf20SeekForward = (tx > 170);
-                        seekVideoHorizontal(cf20SeekForward);
-                        mainHandler.removeCallbacks(cf20SeekRepeatRunnable);
-                        mainHandler.postDelayed(cf20SeekRepeatRunnable, CF20_SEEK_REPEAT_INITIAL_MS);
                     } else {
-                        cf20ConfirmAsPrimary = true;
-                        dispatchCf20Primary(true);
+                        boolean hudHovered = false;
+                        if (hudVisible && hudOverlay != null && !hudOverlay.isCollapsed()) {
+                            float[] hHit = VrEngineNative.getWindowHoveredHit(VrEngineNative.SLOT_HUD);
+                            hudHovered = (hHit != null && hHit.length >= 1 && hHit[0] > 0.5f);
+                        }
+                        boolean allowSeek = cinemaWinVisible
+                            ? !hudHovered
+                            : (phoneWinVisible && isPhoneLandscape() && (hudOverlay == null || hudOverlay.isCollapsed()));
+                        boolean isLeftRight = touched
+                            && (tx < 100 || tx > 156)
+                            && Math.abs(tx - 128) >= Math.abs(ty - 128);
+                        if (allowSeek && isLeftRight) {
+                            cf20SeekClickConsumed = true;
+                            cf20SeekForward = (tx > 128);
+                            seekVideoHorizontal(cf20SeekForward);
+                            mainHandler.removeCallbacks(cf20SeekRepeatRunnable);
+                            mainHandler.postDelayed(cf20SeekRepeatRunnable, CF20_SEEK_REPEAT_INITIAL_MS);
+                        } else {
+                            cf20ConfirmAsPrimary = true;
+                            dispatchCf20Primary(true);
+                        }
                     }
                 } else {
                     if (cf20DepthClickActive) {
@@ -911,10 +924,10 @@ public final class VrHostService extends Service {
                 if (cf20DepthClickActive) {
                     VrEngineNative.setCf20StickY(!touched ? 0.0f : (ty < 115 ? 1.0f : (ty > 140 ? -1.0f : 0.0f)));
                 } else if (cf20SeekClickConsumed) {
-                    if (!touched || (tx >= 85 && tx <= 170)) {
+                    if (!touched || (tx >= 100 && tx <= 156)) {
                         mainHandler.removeCallbacks(cf20SeekRepeatRunnable);
                     } else {
-                        cf20SeekForward = (tx > 170);
+                        cf20SeekForward = (tx > 128);
                     }
                 }
             }
@@ -1148,8 +1161,8 @@ public final class VrHostService extends Service {
         } else {
             vr180Top = 0;
         }
+        hideCinemaForPhoneCast();
         phoneWinVisible = true;
-        cinemaWinVisible = false;
         settingsVersion++;
         markHudDirty();
     }
@@ -1279,18 +1292,9 @@ public final class VrHostService extends Service {
     }
 
     public void setUpscaleMode(int mode) {
-        upscaleMode = Math.max(0, Math.min(4, mode));
+        upscaleMode = Math.max(0, Math.min(3, mode));
         localSr = (upscaleMode == VrEngineNative.UPSCALE_LOCAL_SR);
         saveSettings();
-    }
-
-    public String getAiSrSummaryText() {
-        if (upscaleMode != VrEngineNative.UPSCALE_AI_MNN) return "未启用";
-        try {
-            return VrEngineNative.getAiSrStatus();
-        } catch (Throwable t) {
-            return "未就绪";
-        }
     }
 
     void setHardwareMipmap(boolean enabled) {
@@ -1313,8 +1317,32 @@ public final class VrHostService extends Service {
         saveSettings();
     }
 
+    private void hideCinemaForPhoneCast() {
+        cinemaLoadSeq++;
+        cinemaLoading = false;
+        cinemaOverlayState = VrEngineNative.CINEMA_OVERLAY_NONE;
+        autoSubAttemptedTitle = "";
+        cachedOnlineSubIdx = -1;
+        if (cinemaWinVisible || (cinemaPlayer != null && cinemaPlayer.isPlaying())) {
+            cinemaPlayer.stop();
+            if (lanStreamProxy != null) lanStreamProxy.clearAll();
+            cinemaWinVisible = false;
+            cinemaDim = 1.0f;
+            DebugLogger.log("CINEMA", "Auto-stopped cinema for phone projection");
+        }
+    }
+
+    private void stopPhoneProjectionForCinema() {
+        if (isPhoneCapturing()) {
+            stopPhoneProjection();
+            DebugLogger.log("PROJ", "Auto-stopped phone projection for cinema playback");
+        }
+        phoneWinVisible = false;
+        pcWinVisible = false;
+    }
+
     public void switchToPhoneScreen() {
-        cinemaWinVisible = false;
+        hideCinemaForPhoneCast();
         phoneWinVisible = true;
         settingsVersion++;
         markHudDirty();
@@ -1511,6 +1539,27 @@ public final class VrHostService extends Service {
         if (namedUsb != null) return namedUsb;
         if (anyUsb != null) return anyUsb;
         return anyHdmiOrWired;
+    }
+
+    public boolean toggleCinemaAudioOutput() {
+        cinemaAudioToTablet = !cinemaAudioToTablet;
+        saveSettings();
+        applyCinemaAudioRoute();
+        markHudDirty();
+        notifyStatus();
+        return cinemaAudioToTablet;
+    }
+
+    public String getCinemaAudioOutputLabel() {
+        return cinemaAudioToTablet ? "平板" : "眼镜";
+    }
+
+    private void applyCinemaAudioRoute() {
+        if (audioManager == null || cinemaPlayer == null) return;
+        AudioDeviceInfo target = cinemaAudioToTablet
+            ? findBuiltInSpeakerDevice(audioManager)
+            : findGlassesAudioDevice(audioManager);
+        cinemaPlayer.setPreferredAudioDevice(target);
     }
 
     public boolean isGlassesAudioDetected() {
@@ -1713,6 +1762,8 @@ public final class VrHostService extends Service {
                 SurfaceTexture st = new SurfaceTexture(tex);
                 if (i == VrEngineNative.SLOT_HUD) {
                     st.setDefaultBufferSize(VrHudOverlay.BUF_W, VrHudOverlay.BUF_H);
+                } else if (i == VrEngineNative.SLOT_SUBTITLE) {
+                    st.setDefaultBufferSize(VrSubtitleOverlay.BUF_W, VrSubtitleOverlay.BUF_H);
                 } else {
                     st.setDefaultBufferSize(2560, 1440);
                 }
@@ -1722,6 +1773,7 @@ public final class VrHostService extends Service {
                 winDirty[i] = false;
                 winHasFrame[i] = false;
             }
+            subtitleOverlay.attachSurface(winSurfaces[VrEngineNative.SLOT_SUBTITLE]);
             if (hudOverlay != null) {
                 hudOverlay.attachSurface(winSurfaces[VrEngineNative.SLOT_HUD]);
                 // Run HUD Canvas redraws & standalone 3DoF Screen Gaze Dwell on an independent 30Hz worker thread
@@ -1741,6 +1793,14 @@ public final class VrHostService extends Service {
                                     hit != null && hit.length >= 3 ? hit[1] : 0.5f,
                                     hit != null && hit.length >= 3 ? hit[2] : 0.5f);
                             }
+                            // Independent Cinema-following subtitle layer (SLOT_SUBTITLE): updates even when HUD is collapsed
+                            String subText = (cinemaWinVisible && hudOverlay != null)
+                                ? hudOverlay.status.cinemaSubtitleText : "";
+                            subtitleOverlay.updateAndDraw(
+                                cinemaWinVisible && cinemaPlayer.isSubtitlesEnabled(),
+                                subText,
+                                cinemaPlayer.getSubtitleScale(),
+                                cinemaPlayer.getSubtitleColor());
                             // Standalone 3DoF Screen Gaze Dwell Click (1s hold on Phone / PC / Cinema screen)
                             if (isGazeActive()) {
                                 float[] gHit = VrEngineNative.getHoveredHit();
@@ -1975,15 +2035,26 @@ public final class VrHostService extends Service {
     }
 
     public void togglePhoneTheaterMode() {
+        boolean wasInCinema = cinemaWinVisible;
         phoneTheaterMode = !phoneTheaterMode;
+        String msg;
         if (phoneTheaterMode) {
+            hideCinemaForPhoneCast();
             phoneWinVisible = true;
-            cinemaWinVisible = false;
+            VrEngineNative.resetWindowScales();
+            VrEngineNative.resetWindowDistanceOffsets();
+            msg = wasInCinema
+                ? "已切换至投屏巨幕（影院已暂停）"
+                : "已开启投屏巨幕（7.5m 极暗巨幕）";
+        } else if (wasInCinema) {
+            // Turning off Phone Theater Mode while watching Cinema should NOT kick the user out of Cinema!
+            msg = "已关闭投屏巨幕（影院继续播放）";
+        } else {
+            VrEngineNative.resetWindowScales();
+            VrEngineNative.resetWindowDistanceOffsets();
+            msg = "已退出投屏巨幕，恢复标准窗口";
         }
-        VrEngineNative.resetWindowScales();
-        VrEngineNative.resetWindowDistanceOffsets();
         saveSettings();
-        String msg = phoneTheaterMode ? "已开启影院巨幕（7.5m 极暗巨幕）" : "已退出影院巨幕，恢复标准窗口";
         extraInfo = msg;
         if (hudOverlay != null) {
             hudOverlay.showToast(msg);
@@ -2007,7 +2078,19 @@ public final class VrHostService extends Service {
         st.phoneTheaterMode = phoneTheaterMode;
         st.cinemaWinVisible = cinemaWinVisible;
         st.cinemaLockMode = cinemaLockMode;
-        st.cinemaPlaying = cinemaPlayer.isPlaying();
+        boolean cinPlaying = cinemaPlayer.isPlaying();
+        boolean cinBuf = cinemaWinVisible && (cinemaLoading || cinemaPlayer.isBuffering());
+        boolean cinPaused = cinemaWinVisible && !cinBuf && cinemaPlayer.isPaused();
+        if (st.cinemaPlaying != cinPlaying || st.cinemaBuffering != cinBuf || st.cinemaPaused != cinPaused) {
+            hudOverlay.markDirty();
+        }
+        st.cinemaPlaying = cinPlaying;
+        st.cinemaBuffering = cinBuf;
+        st.cinemaPaused = cinPaused;
+        cinemaOverlayState = !cinemaWinVisible
+            ? VrEngineNative.CINEMA_OVERLAY_NONE
+            : (cinBuf ? VrEngineNative.CINEMA_OVERLAY_BUFFERING
+                : (cinPaused ? VrEngineNative.CINEMA_OVERLAY_PAUSED : VrEngineNative.CINEMA_OVERLAY_NONE));
         st.cinemaTitle = cinemaTitle;
         boolean hudOpen = !hudOverlay.isCollapsed();
         boolean cinemaDrawerOpen = hudOpen && hudOverlay.getActiveDrawer() == VrHudOverlay.DRAWER_CINEMA;
@@ -2027,6 +2110,8 @@ public final class VrHostService extends Service {
             st.cinemaLoopLabel = cinemaQueue.summaryLabel();
             st.cinemaSleepLabel = getCinemaSleepShortLabel();
             st.cinemaAspectLabel = getCinemaAspectOverrideLabel();
+            st.cinemaAudioOutputLabel = getCinemaAudioOutputLabel();
+            st.cinemaAudioToTablet = cinemaAudioToTablet;
             st.cinemaCropLetterbox = cinemaCropLetterbox;
             st.cinemaBackendLabel = cinemaPlayer.getBackendLabel();
             st.volumePct = getMediaVolumePct();
@@ -2095,7 +2180,7 @@ public final class VrHostService extends Service {
                 if (mediaProjection != null) {
                     switchToPhoneScreen();
                     if (phoneTheaterMode) {
-                        hudOverlay.showToast("已切回投屏影院巨幕");
+                        hudOverlay.showToast("已切回投屏巨幕");
                     } else {
                         hudOverlay.showToast("已切回手机投屏");
                     }
@@ -2213,7 +2298,7 @@ public final class VrHostService extends Service {
             @Override public void onCinemaStop() {
                 mainHandler.post(() -> {
                     stopCinema();
-                    if (hudOverlay != null) hudOverlay.showToast("已退出 3D 影院");
+                    if (hudOverlay != null) hudOverlay.showToast("已退出影院");
                 });
             }
             @Override public void onCinemaPlayPause() {
@@ -2271,9 +2356,22 @@ public final class VrHostService extends Service {
                 extraInfo = msg;
                 notifyStatus();
             }
+            @Override public void onCinemaToggleAudioOutput() {
+                boolean toTablet = toggleCinemaAudioOutput();
+                String msg = toTablet ? "声音输出: 平板扬声器" : "声音输出: CV10 眼镜";
+                if (cinemaPlayer.isUsingMpv()) {
+                    msg += "（libmpv 需切系统解码或系统音频切换生效）";
+                }
+                hudOverlay.showToast(msg);
+                extraInfo = msg;
+                notifyStatus();
+            }
             @Override public void onCinemaToggleSubtitles() {
                 boolean on = cinemaPlayer.toggleSubtitles();
                 hudOverlay.showToast(on ? "字幕已开启" : "字幕已关闭");
+            }
+            @Override public void onCinemaCycleOnlineSubtitle() {
+                mainHandler.post(VrHostService.this::cycleOrSearchOnlineSubtitle);
             }
             @Override public void onAdjustVolume(int step) {
                 int pct = adjustMediaVolume(step);
@@ -2360,17 +2458,13 @@ public final class VrHostService extends Service {
                 hudOverlay.showToast(localSr ? "局部 AI 超分已开启" : "局部 AI 超分已关闭");
             }
             @Override public void onCycleUpscaleMode() {
-                int next = (upscaleMode + 1) % 5;
+                int next = (upscaleMode + 1) % 4;
                 setUpscaleMode(next);
-                String toast = "超分引擎: " + VrEngineNative.upscaleShortName(upscaleMode);
-                if (upscaleMode == VrEngineNative.UPSCALE_AI_MNN) {
-                    toast += " · " + getAiSrSummaryText();
-                }
-                hudOverlay.showToast(toast);
+                hudOverlay.showToast("超分引擎: " + VrEngineNative.upscaleShortName(upscaleMode));
             }
             @Override public void onToggleHardwareMipmap() {
                 setHardwareMipmap(!hardwareMipmap);
-                hudOverlay.showToast(hardwareMipmap ? "Mipmap 抗闪烁已开启（4xAF）" : "Mipmap 抗闪烁已关闭（原始采样）");
+                hudOverlay.showToast(hardwareMipmap ? "Mipmap 抗闪烁已开启（线性光 2xAF）" : "Mipmap 抗闪烁已关闭（线性 RGSS）");
             }
             @Override public void onCycleSharpness() {
                 float next;
@@ -2455,7 +2549,9 @@ public final class VrHostService extends Service {
         h = 31 * h + (phoneTheaterMode ? 1 : 0);
         h = 31 * h + Math.round(theaterBlend * 1000f);
         h = 31 * h + (phoneWinVisible ? 1 : 0);
+        int cinOverlay = cinemaWinVisible ? cinemaOverlayState : VrEngineNative.CINEMA_OVERLAY_NONE;
         h = 31 * h + (cinemaWinVisible ? 1 : 0);
+        h = 31 * h + cinOverlay;
         h = 31 * h + (pcWinVisible ? 1 : 0);
         h = 31 * h + Float.floatToIntBits(screenDistance);
         h = 31 * h + Float.floatToIntBits(screenWidth);
@@ -2471,6 +2567,10 @@ public final class VrHostService extends Service {
         h = 31 * h + Float.floatToIntBits(pcAspect);
         h = 31 * h + pcW;
         h = 31 * h + pcH;
+        boolean subActive = cinemaWinVisible && subtitleOverlay.isActive();
+        int subOffY = cinemaPlayer.getSubtitleOffsetY();
+        h = 31 * h + (subActive ? 1 : 0);
+        h = 31 * h + subOffY;
         h = 31 * h + Float.floatToIntBits(targetRefreshHz);
         h = 31 * h + (DebugLogger.isEnabled() ? 1 : 0);
 
@@ -2492,7 +2592,9 @@ public final class VrHostService extends Service {
         VrEngineNative.setWindowTexSize(VrEngineNative.SLOT_PHONE_APP, projW, projH);
         VrEngineNative.setWindowTexSize(VrEngineNative.SLOT_CINEMA_3D, cinW, cinH);
         VrEngineNative.setWindowTexSize(VrEngineNative.SLOT_PC_DESKTOP, pcW, pcH);
+        VrEngineNative.setWindowTexSize(VrEngineNative.SLOT_SUBTITLE, VrSubtitleOverlay.BUF_W, VrSubtitleOverlay.BUF_H);
         VrEngineNative.setWindowTexSize(VrEngineNative.SLOT_HUD, VrHudOverlay.BUF_W, VrHudOverlay.BUF_H);
+        VrEngineNative.setSubtitleOffsetMeters(-subOffY * 0.0045f);
         VrEngineNative.setStabilization(stabilizationEnabled);
         VrEngineNative.setCinemaLockConfig(cinemaLockMode, rollLock, predictLeadMs);
         VrEngineNative.setTrackingOptions(requirePulsar, controlMode == VrEngineNative.CTRL_GAZE);
@@ -2573,6 +2675,7 @@ public final class VrHostService extends Service {
         float cinWinW = cinPortrait ? (screenWidth * 0.72f) : (screenWidth * 1.45f);
         float cinCurve = cinPortrait ? (screenCurvature * 0.45f) : screenCurvature;
         VrEngineNative.setWindowUvCrop(VrEngineNative.SLOT_CINEMA_3D, 0f, cinCropOffY, 1f, cinCropScaleY);
+        VrEngineNative.setCinemaOverlayState(cinOverlay);
         VrEngineNative.configureWindow(
             VrEngineNative.SLOT_CINEMA_3D, cinemaWinVisible,
             0.0f, cinemaPitch, screenDistance + 0.6f, cinWinW, cinAspect,
@@ -2584,6 +2687,13 @@ public final class VrHostService extends Service {
             VrEngineNative.SLOT_PC_DESKTOP, pcWinVisible,
             pcYaw, contentPitch, screenDistance, screenWidth * 1.05f, pcAspect,
             screenCurvature, VrEngineNative.STEREO_2D, false, gimbalFollow);
+
+        // Slot 3: Independent Cinema-following Subtitle Layer (non-interactive, Pass 4 direct single-pass)
+        VrEngineNative.configureWindow(
+            VrEngineNative.SLOT_SUBTITLE, subActive,
+            0.0f, cinemaPitch, screenDistance + 0.56f, cinWinW * 0.92f,
+            (float) VrSubtitleOverlay.W / VrSubtitleOverlay.H, cinCurve,
+            VrEngineNative.STEREO_2D, false, gimbalFollow);
 
         // Slot 4: In-VR Native Floating HUD Dock & Drawers (glides smoothly below screen in Gimbal mode!)
         VrEngineNative.configureWindow(
@@ -2618,6 +2728,7 @@ public final class VrHostService extends Service {
                 }
             }
         }, mainHandler);
+        hideCinemaForPhoneCast();
         phoneWinVisible = true;
         cinemaWinVisible = false;
         reattachPhoneVirtualDisplaySurface();
@@ -2827,6 +2938,21 @@ public final class VrHostService extends Service {
     }
 
     private void updateCinemaAspectMode() {
+        // Resize Cinema SurfaceTexture buffer to native video dimensions so libmpv (keepaspect=no)
+        // never squishes portrait 9:16 gallery videos, 21:9 movies, or 4K/8K VR180/360 streams.
+        SurfaceTexture st = winTextures[VrEngineNative.SLOT_CINEMA_3D];
+        int vw = cinemaPlayer.getVideoWidth();
+        int vh = cinemaPlayer.getVideoHeight();
+        if (st != null && vw > 0 && vh > 0) {
+            int maxDim = 7680;
+            int bw = vw, bh = vh;
+            if (bw > maxDim || bh > maxDim) {
+                float s = (float) maxDim / Math.max(bw, bh);
+                bw = Math.max(2, Math.round(bw * s) & ~1);
+                bh = Math.max(2, Math.round(bh * s) & ~1);
+            }
+            try { st.setDefaultBufferSize(bw, bh); } catch (Throwable ignored) {}
+        }
         if (!cinemaAutoSize) return;
         int layout = VrEngineNative.layoutOf(cinemaStereoMode);
         int mode = sizedMode(false, VrEngineNative.PROJ_FLAT, layout);
@@ -2853,12 +2979,17 @@ public final class VrHostService extends Service {
             notifyStatus();
             return;
         }
+        cinemaLoadSeq++;
+        autoSubAttemptedTitle = "";
+        cachedOnlineSubIdx = -1;
         cinemaTitle = name;
         applyAutoDetectedStereo(name);
-        phoneWinVisible = false;
-        pcWinVisible = false;
+        stopPhoneProjectionForCinema();
         cinemaWinVisible = true;
         cinemaDim = 0.14f;
+        cinemaLoading = true;
+        cinemaOverlayState = VrEngineNative.CINEMA_OVERLAY_BUFFERING;
+        if (hudOverlay != null) hudOverlay.showToast("正在加载视频: " + name);
         cinemaPlayer.setLoopSingle(cinemaQueue.getLoopMode() == CinemaPlaylistStore.LOOP_SINGLE);
         DebugLogger.logf("CINEMA", "openVideo name=%s uri=%s stereo=%d", name, uri, cinemaStereoMode);
         cinemaPlayer.open(uri, s, cinemaStereoMode, makeCinemaCallback());
@@ -2886,12 +3017,17 @@ public final class VrHostService extends Service {
             notifyStatus();
             return;
         }
+        cinemaLoadSeq++;
+        autoSubAttemptedTitle = "";
+        cachedOnlineSubIdx = -1;
         cinemaTitle = title;
         applyAutoDetectedStereo(title);
-        phoneWinVisible = false;
-        pcWinVisible = false;
+        stopPhoneProjectionForCinema();
         cinemaWinVisible = true;
         cinemaDim = 0.14f;
+        cinemaLoading = true;
+        cinemaOverlayState = VrEngineNative.CINEMA_OVERLAY_BUFFERING;
+        if (hudOverlay != null) hudOverlay.showToast("正在缓冲视频流: " + title);
         cinemaPlayer.setLoopSingle(cinemaQueue.getLoopMode() == CinemaPlaylistStore.LOOP_SINGLE);
         DebugLogger.logf("CINEMA", "openUrl url=%s stereo=%d", clean, cinemaStereoMode);
         cinemaPlayer.openUrl(clean, s, cinemaStereoMode, makeCinemaCallback());
@@ -2930,7 +3066,19 @@ public final class VrHostService extends Service {
             notifyStatus();
             return;
         }
+        final long seq = ++cinemaLoadSeq;
+        autoSubAttemptedTitle = "";
+        cachedOnlineSubIdx = -1;
+        cinemaPlayer.stop();
+        cinemaTitle = item.name;
+        applyAutoDetectedStereo(item.name);
+        stopPhoneProjectionForCinema();
+        cinemaWinVisible = true;
+        cinemaDim = 0.14f;
+        cinemaLoading = true;
+        cinemaOverlayState = VrEngineNative.CINEMA_OVERLAY_BUFFERING;
         extraInfo = "正在连接 " + server.protocolLabel() + " · " + item.name + "...";
+        if (hudOverlay != null) hudOverlay.showToast("正在缓冲局域网视频: " + item.name);
         notifyStatus();
         Thread t = new Thread(() -> {
             try {
@@ -2938,14 +3086,12 @@ public final class VrHostService extends Service {
                 String resumeKey = LanMediaHub.buildResumeKey(server, item);
                 LanServerConfig.MediaItem autoSub = LanMediaHub.findMatchingSubtitle(item, siblings);
                 mainHandler.post(() -> {
+                    if (seq != cinemaLoadSeq) return;
                     Surface surf = winSurfaces[VrEngineNative.SLOT_CINEMA_3D];
-                    if (surf == null) return;
-                    cinemaTitle = item.name;
-                    applyAutoDetectedStereo(item.name);
-                    phoneWinVisible = false;
-                    pcWinVisible = false;
-                    cinemaWinVisible = true;
-                    cinemaDim = 0.14f;
+                    if (surf == null) {
+                        cinemaLoading = false;
+                        return;
+                    }
                     cinemaPlayer.setLoopSingle(cinemaQueue.getLoopMode() == CinemaPlaylistStore.LOOP_SINGLE);
                     DebugLogger.logf("CINEMA", "openLan proto=%s name=%s url=%s stereo=%d",
                         server.protocol, item.name, playUrl, cinemaStereoMode);
@@ -2957,6 +3103,10 @@ public final class VrHostService extends Service {
             } catch (Throwable e) {
                 DebugLogger.log("CINEMA", "openLan failed: " + e.getMessage());
                 mainHandler.post(() -> {
+                    if (seq == cinemaLoadSeq) {
+                        cinemaLoading = false;
+                        cinemaOverlayState = VrEngineNative.CINEMA_OVERLAY_NONE;
+                    }
                     extraInfo = "局域网播放失败: " + e.getMessage();
                     if (hudOverlay != null) hudOverlay.showToast(extraInfo);
                     notifyStatus();
@@ -2967,11 +3117,197 @@ public final class VrHostService extends Service {
         t.start();
     }
 
+    public interface OnlineSubSearchCallback {
+        void onResult(java.util.List<OnlineSubtitleClient.SubCandidate> candidates, String error);
+    }
+
+    private volatile boolean cinemaLoading = false;
+    private volatile long cinemaLoadSeq = 0L;
+    private volatile int cinemaOverlayState = VrEngineNative.CINEMA_OVERLAY_NONE;
+    private final java.util.List<OnlineSubtitleClient.SubCandidate> cachedOnlineSubs = new java.util.ArrayList<>();
+    private volatile int cachedOnlineSubIdx = -1;
+    private volatile String cachedOnlineSubTitle = "";
+    private volatile String autoSubAttemptedTitle = "";
+    private volatile boolean onlineSubSearching = false;
+
+    public String getCinemaTitle() { return cinemaTitle; }
+
+    public synchronized java.util.List<OnlineSubtitleClient.SubCandidate> getCachedOnlineSubtitles() {
+        return new java.util.ArrayList<>(cachedOnlineSubs);
+    }
+
+    public int getCachedOnlineSubIndex() { return cachedOnlineSubIdx; }
+
+    public void searchOnlineSubtitlesAsync(String query, OnlineSubSearchCallback cb) {
+        final String q = (query == null || query.trim().isEmpty()) ? cinemaTitle : query.trim();
+        final int durMs = cinemaPlayer.getDurationMs();
+        if (q == null || q.isEmpty()) {
+            if (cb != null) mainHandler.post(() -> cb.onResult(java.util.Collections.emptyList(), "请先输入片名或播放视频"));
+            return;
+        }
+        onlineSubSearching = true;
+        Thread t = new Thread(() -> {
+            try {
+                java.util.List<OnlineSubtitleClient.SubCandidate> list = OnlineSubtitleClient.search(q, durMs);
+                synchronized (VrHostService.this) {
+                    cachedOnlineSubs.clear();
+                    cachedOnlineSubs.addAll(list);
+                    cachedOnlineSubTitle = cinemaTitle != null ? cinemaTitle : q;
+                    cachedOnlineSubIdx = -1;
+                }
+                onlineSubSearching = false;
+                if (cb != null) mainHandler.post(() -> cb.onResult(list, null));
+            } catch (Throwable e) {
+                onlineSubSearching = false;
+                DebugLogger.log("CINEMA", "onlineSub search failed: " + e.getMessage());
+                if (cb != null) mainHandler.post(() -> cb.onResult(java.util.Collections.emptyList(), e.getMessage()));
+            }
+        }, "PulsarOnlineSubSearch");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    public void applyOnlineSubtitleAsync(OnlineSubtitleClient.SubCandidate cand, int idx, Runnable onApplied) {
+        if (cand == null) return;
+        Thread t = new Thread(() -> {
+            try (java.io.InputStream in = OnlineSubtitleClient.download(cand)) {
+                int count = cinemaPlayer.loadExternalSrt(in, "在线: " + cand.name);
+                if (count <= 0) {
+                    String msg = "该在线字幕解析为空 (0 条)，建议切换其他字幕";
+                    mainHandler.post(() -> {
+                        extraInfo = msg;
+                        if (hudOverlay != null) hudOverlay.showToast(msg);
+                        notifyStatus();
+                    });
+                    return;
+                }
+                cachedOnlineSubIdx = idx;
+                String msg = "已加载在线字幕: " + cand.name + " (" + count + " 条)";
+                mainHandler.post(() -> {
+                    extraInfo = msg;
+                    if (hudOverlay != null) {
+                        hudOverlay.showToast(msg);
+                        hudOverlay.markDirty();
+                    }
+                    notifyStatus();
+                    if (onApplied != null) onApplied.run();
+                });
+            } catch (Throwable e) {
+                DebugLogger.log("CINEMA", "applyOnlineSubtitle failed: " + e.getMessage());
+                mainHandler.post(() -> {
+                    String msg = "在线字幕加载失败: " + e.getMessage();
+                    extraInfo = msg;
+                    if (hudOverlay != null) hudOverlay.showToast(msg);
+                    notifyStatus();
+                });
+            }
+        }, "PulsarOnlineSubLoad");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    public void cycleOrSearchOnlineSubtitle() {
+        final String curTitle = cinemaTitle != null ? cinemaTitle : "";
+        if (curTitle.isEmpty()) {
+            if (hudOverlay != null) hudOverlay.showToast("请先播放视频再搜索在线字幕");
+            return;
+        }
+        OnlineSubtitleClient.SubCandidate nextCand = null;
+        int nextIdx = -1;
+        int total = 0;
+        synchronized (this) {
+            if (curTitle.equals(cachedOnlineSubTitle) && !cachedOnlineSubs.isEmpty()) {
+                total = cachedOnlineSubs.size();
+                nextIdx = (cachedOnlineSubIdx + 1) % total;
+                nextCand = cachedOnlineSubs.get(nextIdx);
+            }
+        }
+        if (nextCand != null) {
+            final int fIdx = nextIdx;
+            final int fTotal = total;
+            final OnlineSubtitleClient.SubCandidate fCand = nextCand;
+            if (hudOverlay != null) {
+                hudOverlay.showToast("切换在线字幕 " + (fIdx + 1) + "/" + fTotal + "...");
+            }
+            applyOnlineSubtitleAsync(fCand, fIdx, null);
+            return;
+        }
+        if (onlineSubSearching) {
+            if (hudOverlay != null) hudOverlay.showToast("正在搜索在线字幕...");
+            return;
+        }
+        if (hudOverlay != null) hudOverlay.showToast("正在联网匹配在线字幕...");
+        searchOnlineSubtitlesAsync(curTitle, (list, err) -> {
+            if (err != null) {
+                if (hudOverlay != null) hudOverlay.showToast("在线字幕搜索失败: " + err);
+            } else if (list == null || list.isEmpty()) {
+                if (hudOverlay != null) hudOverlay.showToast("未搜到匹配在线字幕，可在 APP 手动改关键词搜");
+            } else {
+                applyOnlineSubtitleAsync(list.get(0), 0, null);
+            }
+        });
+    }
+
+    private void maybeAutoFetchOnlineSubtitle() {
+        if (!cinemaWinVisible || !cinemaPlayer.isPrepared()) return;
+        // Skip only when a local/external subtitle or an embedded Chinese subtitle track is already active
+        if (cinemaPlayer.getExternalSubtitleCount() > 0 || cinemaPlayer.hasEmbeddedChineseSubtitle()) return;
+        final String title = cinemaTitle != null ? cinemaTitle.trim() : "";
+        if (title.isEmpty() || title.equals(autoSubAttemptedTitle) || onlineSubSearching) return;
+        autoSubAttemptedTitle = title;
+        final long openSeq = cinemaLoadSeq;
+        searchOnlineSubtitlesAsync(title, (list, err) -> {
+            if (err != null || list == null || list.isEmpty()) return;
+            if (openSeq != cinemaLoadSeq || !title.equals(cinemaTitle)) return;
+            if (cinemaPlayer.getExternalSubtitleCount() > 0 || cinemaPlayer.hasEmbeddedChineseSubtitle()) return;
+            Thread t = new Thread(() -> {
+                int maxTry = Math.min(3, list.size());
+                for (int i = 0; i < maxTry; i++) {
+                    if (openSeq != cinemaLoadSeq || !title.equals(cinemaTitle)) return;
+                    OnlineSubtitleClient.SubCandidate cand = list.get(i);
+                    try (java.io.InputStream in = OnlineSubtitleClient.download(cand)) {
+                        int count = cinemaPlayer.loadExternalSrt(in, "在线: " + cand.name);
+                        if (count > 0) {
+                            cachedOnlineSubIdx = i;
+                            String msg = "已自动匹配在线字幕: " + cand.name + " (" + count + " 条)";
+                            mainHandler.post(() -> {
+                                extraInfo = msg;
+                                if (hudOverlay != null) {
+                                    hudOverlay.showToast(msg);
+                                    hudOverlay.markDirty();
+                                }
+                                notifyStatus();
+                            });
+                            return;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }, "PulsarAutoSubTry");
+            t.setDaemon(true);
+            t.start();
+        });
+    }
+
     private CinemaPlayer.Callback makeCinemaCallback() {
         return new CinemaPlayer.Callback() {
-            @Override public void onVideoAspect(float aspect) { updateCinemaAspectMode(); }
-            @Override public void onState(String msg) { extraInfo = msg; DebugLogger.log("CINEMA", msg); notifyStatus(); }
+            @Override public void onVideoAspect(float aspect) {
+                cinemaLoading = false;
+                updateCinemaAspectMode();
+                mainHandler.postDelayed(VrHostService.this::maybeAutoFetchOnlineSubtitle, 800);
+            }
+            @Override public void onState(String msg) {
+                if (msg != null && (msg.contains("出错") || msg.contains("错误") || msg.contains("失败"))) {
+                    cinemaLoading = false;
+                    cinemaOverlayState = VrEngineNative.CINEMA_OVERLAY_NONE;
+                } else if (cinemaPlayer.isPrepared()) {
+                    mainHandler.postDelayed(VrHostService.this::maybeAutoFetchOnlineSubtitle, 800);
+                }
+                extraInfo = msg;
+                DebugLogger.log("CINEMA", msg);
+                notifyStatus();
+            }
             @Override public void onCompleted() {
+                cinemaLoading = false;
                 mainHandler.post(VrHostService.this::handleCinemaPlaybackCompleted);
             }
         };
@@ -3054,7 +3390,19 @@ public final class VrHostService extends Service {
             notifyStatus();
             return;
         }
-        extraInfo = "正在解析 " + CloudAccountConfig.providerLabel(account.provider) + " · " + item.name + "...";
+        final long seq = ++cinemaLoadSeq;
+        autoSubAttemptedTitle = "";
+        cachedOnlineSubIdx = -1;
+        cinemaPlayer.stop();
+        cinemaTitle = item.name;
+        applyAutoDetectedStereo(item.name);
+        stopPhoneProjectionForCinema();
+        cinemaWinVisible = true;
+        cinemaDim = 0.14f;
+        cinemaLoading = true;
+        cinemaOverlayState = VrEngineNative.CINEMA_OVERLAY_BUFFERING;
+        extraInfo = "正在缓冲 " + CloudAccountConfig.providerLabel(account.provider) + " · " + item.name + "...";
+        if (hudOverlay != null) hudOverlay.showToast("正在缓冲云盘视频: " + item.name);
         notifyStatus();
         Thread t = new Thread(() -> {
             try {
@@ -3064,14 +3412,12 @@ public final class VrHostService extends Service {
                 // Persist any refreshed accessToken / driveId
                 CloudAccountConfig.upsert(VrHostService.this, account);
                 mainHandler.post(() -> {
+                    if (seq != cinemaLoadSeq) return;
                     Surface surf = winSurfaces[VrEngineNative.SLOT_CINEMA_3D];
-                    if (surf == null) return;
-                    cinemaTitle = item.name;
-                    applyAutoDetectedStereo(item.name);
-                    phoneWinVisible = false;
-                    pcWinVisible = false;
-                    cinemaWinVisible = true;
-                    cinemaDim = 0.14f;
+                    if (surf == null) {
+                        cinemaLoading = false;
+                        return;
+                    }
                     cinemaPlayer.setLoopSingle(cinemaQueue.getLoopMode() == CinemaPlaylistStore.LOOP_SINGLE);
                     DebugLogger.logf("CINEMA", "openCloud provider=%s name=%s url=%s stereo=%d",
                         account.provider, item.name, playUrl, cinemaStereoMode);
@@ -3083,6 +3429,10 @@ public final class VrHostService extends Service {
             } catch (Throwable e) {
                 DebugLogger.log("CINEMA", "openCloud failed: " + e.getMessage());
                 mainHandler.post(() -> {
+                    if (seq == cinemaLoadSeq) {
+                        cinemaLoading = false;
+                        cinemaOverlayState = VrEngineNative.CINEMA_OVERLAY_NONE;
+                    }
                     extraInfo = "云盘播放失败: " + e.getMessage();
                     if (hudOverlay != null) hudOverlay.showToast(extraInfo);
                     notifyStatus();
@@ -3097,7 +3447,7 @@ public final class VrHostService extends Service {
         if (account == null || subItem == null) return;
         Thread t = new Thread(() -> {
             try (java.io.InputStream in = CloudDriveClient.openSubtitleStream(account, subItem)) {
-                int count = cinemaPlayer.loadExternalSrt(in);
+                int count = cinemaPlayer.loadExternalSrt(in, "云盘: " + subItem.name);
                 String msg = "已加载云盘字幕: " + subItem.name + " (" + count + " 条)";
                 mainHandler.post(() -> {
                     extraInfo = msg;
@@ -3144,7 +3494,8 @@ public final class VrHostService extends Service {
     }
 
     public String cycleCinemaAspectOverride() {
-        cinemaAspectOverride = (cinemaAspectOverride + 1) % 4;
+        cinemaAspectOverride = (cinemaAspectOverride + 1) % 5;
+        saveSettings();
         markHudDirty();
         return getCinemaAspectOverrideLabel();
     }
@@ -3154,12 +3505,14 @@ public final class VrHostService extends Service {
             case 1:  return "16:9";
             case 2:  return "21:9";
             case 3:  return "4:3";
-            default: return "默认";
+            case 4:  return "9:16";
+            default: return "自适应";
         }
     }
 
     public boolean toggleCinemaCropLetterbox() {
         cinemaCropLetterbox = !cinemaCropLetterbox;
+        saveSettings();
         markHudDirty();
         return cinemaCropLetterbox;
     }
@@ -3169,6 +3522,7 @@ public final class VrHostService extends Service {
         if (cinemaAspectOverride == 1) base = 16f / 9f;
         else if (cinemaAspectOverride == 2) base = 21f / 9f;
         else if (cinemaAspectOverride == 3) base = 4f / 3f;
+        else if (cinemaAspectOverride == 4) base = 9f / 16f;
         if (cinemaCropLetterbox && VrEngineNative.projectionOf(cinemaStereoMode) == VrEngineNative.PROJ_FLAT) {
             base = base / 0.75f; // widen frame when cropping 25% vertical letterbox bars
         }
@@ -3213,7 +3567,7 @@ public final class VrHostService extends Service {
         if (server == null || subItem == null) return;
         Thread t = new Thread(() -> {
             try (java.io.InputStream in = LanMediaHub.openSubtitleStream(server, subItem)) {
-                int count = cinemaPlayer.loadExternalSrt(in);
+                int count = cinemaPlayer.loadExternalSrt(in, "云盘: " + subItem.name);
                 String msg = "已加载局域网字幕: " + subItem.name + " (" + count + " 条)";
                 mainHandler.post(() -> {
                     extraInfo = msg;
@@ -3242,6 +3596,11 @@ public final class VrHostService extends Service {
     }
 
     public void stopCinema() {
+        cinemaLoadSeq++;
+        cinemaLoading = false;
+        cinemaOverlayState = VrEngineNative.CINEMA_OVERLAY_NONE;
+        autoSubAttemptedTitle = "";
+        cachedOnlineSubIdx = -1;
         cinemaPlayer.stop();
         if (lanStreamProxy != null) lanStreamProxy.clearAll();
         cinemaWinVisible = false;
@@ -3430,21 +3789,19 @@ public final class VrHostService extends Service {
                 slotName(visSlot), visU, visV, u * pcW, v * pcH);
         } else if (slot == VrEngineNative.SLOT_CINEMA_3D) {
             if (isOutsideScreenUv(u, v)) return;
-            if (!cinemaPlayer.isPlaying() && cinemaPlayer.getDurationMs() <= 0) {
-                if (uiBridge != null) {
-                    mainHandler.post(() -> uiBridge.onRequestVideoPicker());
-                    if (hudOverlay != null) hudOverlay.showToast("请在手机端选择本地 3D 视频");
-                } else if (hudOverlay != null) {
-                    hudOverlay.showToast("请先在手机端选择本地视频");
-                }
-                DebugLogger.logf("CLICK", "DISPATCH monoMs=%d src=%s win=CINEMA idle=REQUEST_VIDEO", dispatchMonoMs, src);
+            // Cinema-only: silent no-op when idle (not playing/loaded) or while loading
+            if (cinemaLoading || !cinemaPlayer.isPrepared()) {
                 return;
             }
-            cinemaPlayer.togglePlayPause();
+            boolean nowPlaying = cinemaPlayer.togglePlayPause();
+            cinemaOverlayState = nowPlaying
+                ? VrEngineNative.CINEMA_OVERLAY_NONE
+                : VrEngineNative.CINEMA_OVERLAY_PAUSED;
+            if (hudOverlay != null) hudOverlay.markDirty();
             DebugLogger.logf("CLICK",
-                "DISPATCH monoMs=%d lagMs=%d src=%s hand=%d rawBtn=0x%08x win=CINEMA uv=(%.4f,%.4f) vis=%s(%.4f,%.4f) action=TOGGLE_PLAY",
+                "DISPATCH monoMs=%d lagMs=%d src=%s hand=%d rawBtn=0x%08x win=CINEMA uv=(%.4f,%.4f) vis=%s(%.4f,%.4f) action=TOGGLE_PLAY playing=%s",
                 dispatchMonoMs, lagMs, src, handSlot, rawButtons, u, v,
-                slotName(visSlot), visU, visV);
+                slotName(visSlot), visU, visV, nowPlaying);
         }
     }
 

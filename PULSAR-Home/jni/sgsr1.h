@@ -3,34 +3,34 @@
 #include <cmath>
 
 // GLES 3.0 single-pass implementation of Qualcomm Snapdragon Game Super Resolution 1.0 (SGSR v1)
-// edge-adaptive spatial upscaling + integrated sharpening (BSD-3-Clause algorithm family, same
-// spatial single-pass foundation as Meta Quest Super Resolution / SKYBOX Sharpness).
+// edge-adaptive directional Lanczos2 upscaling + negative-lobe luma sharpening (magnification)
+// and edge-normal directional adaptive sharpening (minification).
 // Uses SR_SOURCE (existing samplerExternalOES uniform) with zero nested sampler arguments
 // for Adreno 830 compatibility.
 namespace ph {
 
 // Pure C++ host helpers mirroring GLSL minification-aware RCAS and SGSR math for unit tests & benchmarks.
 inline float rcasMinificationGain(float texelsPerPx) {
-    // 100% sharpness at magnification / 1:1 (<= 1.05).
-    // Smoothly roll off through Nyquist minification (1.05 .. 2.80) down to 0.12 floor
-    // so shrunk desktop cast & 8K VR180 never amplify aliased moire patterns.
-    float t = std::clamp((texelsPerPx - 1.05f) / (2.80f - 1.05f), 0.0f, 1.0f);
+    // 100% sharpness at magnification / near 1:1 (<= 1.25).
+    // Gently roll off under strong minification (1.25 .. 3.20) down to 0.58 floor
+    // so 1080p/4K cinema & Y700 tablet cast stay visibly crisp without harsh aliasing.
+    float t = std::clamp((texelsPerPx - 1.25f) / (3.20f - 1.25f), 0.0f, 1.0f);
     float s = t * t * (3.0f - 2.0f * t);
-    return 1.0f + (0.12f - 1.0f) * s;
+    return 1.0f + (0.58f - 1.0f) * s;
 }
 
 inline float rcasOscillationDamp(float lC, float lN, float lW, float lE, float lS, float texelsPerPx) {
-    // Under minification (> 1.15 texels/px), distinguish monotone edges/text (large grad, modest laplacian)
-    // from aliased periodic stripes/moire (small grad, large opposite-sign laplacian) and damp the latter.
-    float mf = std::clamp((texelsPerPx - 1.15f) / (2.20f - 1.15f), 0.0f, 1.0f);
+    // Under minification (> 1.45 texels/px), distinguish monotone edges/text (large grad, modest laplacian)
+    // from aliased periodic stripes/moire (small grad, large opposite-sign laplacian) and damp only the latter.
+    float mf = std::clamp((texelsPerPx - 1.45f) / (2.60f - 1.45f), 0.0f, 1.0f);
     mf = mf * mf * (3.0f - 2.0f * mf);
     if (mf <= 0.0f) return 1.0f;
     float lap = std::fabs(lC - 0.25f * (lN + lW + lE + lS));
     float grad = 0.5f * (std::fabs(lE - lW) + std::fabs(lS - lN));
     float ratio = lap / std::max(grad, 1e-4f);
-    float osc = std::clamp((ratio - 0.55f) / (1.15f - 0.55f), 0.0f, 1.0f);
+    float osc = std::clamp((ratio - 0.75f) / (1.35f - 0.75f), 0.0f, 1.0f);
     osc = osc * osc * (3.0f - 2.0f * osc);
-    return 1.0f - 0.70f * mf * osc;
+    return 1.0f - 0.45f * mf * osc;
 }
 
 static constexpr const char* kSgsr1 = R"GLSL(
@@ -51,23 +51,23 @@ float sgsrFastLanczos2(float x) {
     float wA = x - 4.0;
     float wB = x * wA - wA;
     wA *= wA;
-    return wB * wA;
+    float w = wB * wA;
+    // Match true 2D radial Lanczos2 negative-lobe energy (~-0.064 peak instead of -0.125)
+    return (w < 0.0) ? (w * 0.48) : w;
 }
 
-// Compute SGSR directional weight & accumulate luma/color contribution
-vec2 sgsrEdgeWeight(vec2 delta, vec2 dir, float stretch, float edgeSharp) {
-    // Rotate into edge-aligned frame (tangent vs normal)
-    vec2 rot = vec2(dot(delta, dir), dot(delta, vec2(-dir.y, dir.x)));
-    // Anisotropic stretching along edge tangent reduces stair-stepping; tightening across normal sharpens edges
+// Compute SGSR directional weight in edge-aligned frame (tangent vs normal)
+float sgsrEdgeWeight(vec2 delta, vec2 tangentDir, float stretch, float edgeSharp) {
+    vec2 rot = vec2(dot(delta, tangentDir), dot(delta, vec2(-tangentDir.y, tangentDir.x)));
+    // Anisotropic stretching along edge tangent removes stair-stepping; tightening across normal sharpens edges
     rot.x /= stretch;
     rot.y *= edgeSharp;
     float d2 = clamp(dot(rot, rot), 0.0, 4.0);
-    float w = sgsrFastLanczos2(d2);
-    return vec2(w, d2);
+    return sgsrFastLanczos2(d2);
 }
 
-// Single-pass edge-adaptive upscale + integrated sharpening.
-// strength in [0..1] controls edge sharpness (0.0 = smooth directional Lanczos, 1.0 = crisp MQSR-like edge boost).
+// Single-pass edge-adaptive upscale + negative-lobe luma sharpening (magnification / anisotropic upscaling).
+// strength in [0..1]: 0.0 = smooth directional Lanczos2, 0.65 = balanced crisp edges, 1.0 = maximum edge acutance.
 vec3 sgsr1Direct(vec2 uv, vec2 lower, vec2 upper, vec2 texSize, mat4 texMat, bool wrapX, float strength) {
     vec2 lo = lower * texSize;
     vec2 hi = upper * texSize;
@@ -75,7 +75,7 @@ vec3 sgsr1Direct(vec2 uv, vec2 lower, vec2 upper, vec2 texSize, mat4 texMat, boo
     vec2 q = floor(p) + 0.5;
     vec2 f = fract(p);
 
-    // Core 2x2 bilinear quad (f00, f10, f01, f11)
+    // Core 2x2 bilinear quad (c00, c10, c01, c11)
     vec3 c00 = sgsrLoad(q,               lo, hi, texSize, texMat, wrapX);
     vec3 c10 = sgsrLoad(q + vec2(1, 0),  lo, hi, texSize, texMat, wrapX);
     vec3 c01 = sgsrLoad(q + vec2(0, 1),  lo, hi, texSize, texMat, wrapX);
@@ -99,9 +99,7 @@ vec3 sgsr1Direct(vec2 uv, vec2 lower, vec2 upper, vec2 texSize, mat4 texMat, boo
     float ln0 = sgsrLuma(cn0), ln1 = sgsrLuma(cn1), lw0 = sgsrLuma(cw0), le0 = sgsrLuma(ce0);
     float lw1 = sgsrLuma(cw1), le1 = sgsrLuma(ce1), ls0 = sgsrLuma(cs0), ls1 = sgsrLuma(cs1);
 
-    // Estimate local edge direction & confidence from the 4 quad corners (SGSR edge detector)
-    vec2 grad = vec2(0.0);
-    float conf = 0.0;
+    // Estimate local edge direction & directional coherence from the 4 quad corners
     float w00 = (1.0 - f.x) * (1.0 - f.y);
     float w10 = f.x * (1.0 - f.y);
     float w01 = (1.0 - f.x) * f.y;
@@ -111,9 +109,8 @@ vec3 sgsr1Direct(vec2 uv, vec2 lower, vec2 upper, vec2 texSize, mat4 texMat, boo
     vec2 g10 = vec2(le0 - l00, l11 - ln1);
     vec2 g01 = vec2(l11 - lw1, ls0 - l00);
     vec2 g11 = vec2(le1 - l01, ls1 - l10);
-    grad = g00 * w00 + g10 * w10 + g01 * w01 + g11 * w11;
+    vec2 grad = g00 * w00 + g10 * w10 + g01 * w01 + g11 * w11;
 
-    // Edge coherence: 1.0 on monotonic edges, ~0.0 on oscillating textures/checkerboards
     vec2 sp00 = max(abs(vec2(l10, l01) - l00), abs(l00 - vec2(lw0, ln0)));
     vec2 sp10 = max(abs(vec2(le0, l11) - l10), abs(l10 - vec2(l00, ln1)));
     vec2 sp01 = max(abs(vec2(l11, ls0) - l01), abs(l01 - vec2(lw1, l00)));
@@ -129,48 +126,92 @@ vec3 sgsr1Direct(vec2 uv, vec2 lower, vec2 upper, vec2 texSize, mat4 texMat, boo
     float lMin4 = min(min(l00, l10), min(l01, l11));
     float lMax4 = max(max(l00, l10), max(l01, l11));
     float edgeContrast = lMax4 - lMin4;
-    // Require both edge contrast and directional coherence (zero ringing on fine patterns!)
-    conf = smoothstep(4.0 / 255.0, 28.0 / 255.0, edgeContrast) * clamp(coh * coh, 0.0, 1.0);
+    float conf = smoothstep(3.0 / 255.0, 22.0 / 255.0, edgeContrast) * clamp(coh * coh, 0.0, 1.0);
 
-    // Edge tangent is perpendicular to luminance gradient
     vec2 normalDir = (gLen2 > 1e-6) ? (grad * inversesqrt(gLen2)) : vec2(1.0, 0.0);
     vec2 tangentDir = vec2(-normalDir.y, normalDir.x);
 
-    // Stretch kernel along edge tangent to eliminate jaggies; tighten across edge normal for crispness
-    float stretch = mix(1.0, 1.45, conf);
-    float edgeSharp = mix(1.0, mix(1.05, 1.32, clamp(strength, 0.0, 1.0)), conf);
+    float sClamped = clamp(strength, 0.0, 1.0);
+    // Stretch along diagonal tangents (up to 1.6x at 45 deg, gentle 1.12x on H/V strokes)
+    // so diagonal edges become silk-smooth without smearing fine H/V text strokes!
+    float diagStretch = (1.0 / max(abs(tangentDir.x), abs(tangentDir.y))) * 1.12;
+    float stretch = mix(1.0, diagStretch, conf);
+    float edgeSharp = mix(1.0, mix(1.12, 1.38, sClamped), conf);
 
-    // Accumulate weighted RGB from all 12 taps
     vec3 colSum = vec3(0.0);
     float wSum = 0.0;
     float w;
-    w = sgsrEdgeWeight(vec2( 0.0, -1.0) - f, tangentDir, stretch, edgeSharp).x; colSum += cn0 * w; wSum += w;
-    w = sgsrEdgeWeight(vec2( 1.0, -1.0) - f, tangentDir, stretch, edgeSharp).x; colSum += cn1 * w; wSum += w;
-    w = sgsrEdgeWeight(vec2(-1.0,  0.0) - f, tangentDir, stretch, edgeSharp).x; colSum += cw0 * w; wSum += w;
-    w = sgsrEdgeWeight(vec2( 0.0,  0.0) - f, tangentDir, stretch, edgeSharp).x; colSum += c00 * w; wSum += w;
-    w = sgsrEdgeWeight(vec2( 1.0,  0.0) - f, tangentDir, stretch, edgeSharp).x; colSum += c10 * w; wSum += w;
-    w = sgsrEdgeWeight(vec2( 2.0,  0.0) - f, tangentDir, stretch, edgeSharp).x; colSum += ce0 * w; wSum += w;
-    w = sgsrEdgeWeight(vec2(-1.0,  1.0) - f, tangentDir, stretch, edgeSharp).x; colSum += cw1 * w; wSum += w;
-    w = sgsrEdgeWeight(vec2( 0.0,  1.0) - f, tangentDir, stretch, edgeSharp).x; colSum += c01 * w; wSum += w;
-    w = sgsrEdgeWeight(vec2( 1.0,  1.0) - f, tangentDir, stretch, edgeSharp).x; colSum += c11 * w; wSum += w;
-    w = sgsrEdgeWeight(vec2( 2.0,  1.0) - f, tangentDir, stretch, edgeSharp).x; colSum += ce1 * w; wSum += w;
-    w = sgsrEdgeWeight(vec2( 0.0,  2.0) - f, tangentDir, stretch, edgeSharp).x; colSum += cs0 * w; wSum += w;
-    w = sgsrEdgeWeight(vec2( 1.0,  2.0) - f, tangentDir, stretch, edgeSharp).x; colSum += cs1 * w; wSum += w;
+    w = sgsrEdgeWeight(vec2( 0.0, -1.0) - f, tangentDir, stretch, edgeSharp); colSum += cn0 * w; wSum += w;
+    w = sgsrEdgeWeight(vec2( 1.0, -1.0) - f, tangentDir, stretch, edgeSharp); colSum += cn1 * w; wSum += w;
+    w = sgsrEdgeWeight(vec2(-1.0,  0.0) - f, tangentDir, stretch, edgeSharp); colSum += cw0 * w; wSum += w;
+    w = sgsrEdgeWeight(vec2( 0.0,  0.0) - f, tangentDir, stretch, edgeSharp); colSum += c00 * w; wSum += w;
+    w = sgsrEdgeWeight(vec2( 1.0,  0.0) - f, tangentDir, stretch, edgeSharp); colSum += c10 * w; wSum += w;
+    w = sgsrEdgeWeight(vec2( 2.0,  0.0) - f, tangentDir, stretch, edgeSharp); colSum += ce0 * w; wSum += w;
+    w = sgsrEdgeWeight(vec2(-1.0,  1.0) - f, tangentDir, stretch, edgeSharp); colSum += cw1 * w; wSum += w;
+    w = sgsrEdgeWeight(vec2( 0.0,  1.0) - f, tangentDir, stretch, edgeSharp); colSum += c01 * w; wSum += w;
+    w = sgsrEdgeWeight(vec2( 1.0,  1.0) - f, tangentDir, stretch, edgeSharp); colSum += c11 * w; wSum += w;
+    w = sgsrEdgeWeight(vec2( 2.0,  1.0) - f, tangentDir, stretch, edgeSharp); colSum += ce1 * w; wSum += w;
+    w = sgsrEdgeWeight(vec2( 0.0,  2.0) - f, tangentDir, stretch, edgeSharp); colSum += cs0 * w; wSum += w;
+    w = sgsrEdgeWeight(vec2( 1.0,  2.0) - f, tangentDir, stretch, edgeSharp); colSum += cs1 * w; wSum += w;
 
-    vec3 upscaled = (abs(wSum) > 1e-5) ? (colSum / wSum) : mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+    vec3 bilin = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+    vec3 upscaled = (wSum > 1.0) ? (colSum / wSum) : bilin;
 
-    // Anti-ringing clamp strictly to the 2x2 neighborhood (zero overshoot halos!)
-    vec3 clamped = clamp(upscaled, min4, max4);
+    // Keep chroma strictly inside the 2x2 quad (zero color ringing),
+    // while preserving controlled negative-lobe Lanczos2 luma sharpness + directional edge steepening!
+    vec3 baseRgb = clamp(upscaled, min4, max4);
+    if (sClamped <= 0.005) return clamp(baseRgb, 0.0, 1.0);
 
-    // Integrated contrast-adaptive luma edge boost (single-pass MQSR-style clarity without separate RCAS pass)
-    if (strength > 0.01 && conf > 0.01) {
-        vec3 bilin = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
-        float dL = sgsrLuma(clamped) - sgsrLuma(bilin);
-        // Bounded micro-contrast lift along detected edge normal
-        float boost = clamp(dL * (0.45 * strength * conf), -14.0 / 255.0, 14.0 / 255.0);
-        clamped = clamp(clamped + vec3(boost), min4 * 0.96, min(vec3(1.0), max4 * 1.04));
-    }
-    return clamp(clamped, 0.0, 1.0);
+    float lRaw = sgsrLuma(upscaled);
+    float lBase = sgsrLuma(baseRgb);
+    float lBilin = sgsrLuma(bilin);
+
+    // 1) Genuine negative-lobe Lanczos2 luma sharpening (preserved with clipping-safe headroom)
+    float lanczosBoost = (lRaw - lBase) * mix(0.35, 0.85, sClamped);
+    // 2) Directional edge steepening relative to bilinear (snaps diagonal & curved contours cleanly)
+    float edgeBoost = (lBase - lBilin) * (0.75 * sClamped * conf);
+
+    float headroom = min(lMin4, 1.0 - lMax4);
+    float maxSwing = max(0.020, min(0.13, headroom * 0.85)) * sClamped;
+    float totalBoost = clamp(lanczosBoost + edgeBoost, -maxSwing, maxSwing);
+    return clamp(baseRgb + vec3(totalBoost), 0.0, 1.0);
+}
+
+// Directional edge-normal sharpening for SGSR 1.0 under minification (1080p/4K cinema, tablet cast, 8K VR180):
+// Sharpens strictly perpendicular to local edges while keeping edge tangents smooth and grain-free,
+// giving a clean contour-focused look distinct from FSR's isotropic RCAS.
+vec3 applySgsrMinifySharpen(vec3 rgb, vec3 base, vec3 n, vec3 w, vec3 e, vec3 s,
+                            float strength, float texelsPerPx, bool isPhone) {
+    float effStrength = clamp(strength, 0.0, 1.0) * rcasMinificationGain(texelsPerPx);
+    if (effStrength <= 0.005) return rgb;
+    float lC = sgsrLuma(base);
+    float lN = sgsrLuma(n), lW = sgsrLuma(w), lE = sgsrLuma(e), lS = sgsrLuma(s);
+    effStrength *= rcasOscillationDamp(lC, lN, lW, lE, lS, texelsPerPx);
+    if (effStrength <= 0.005) return rgb;
+
+    float lMin = min(lC, min(min(lN, lS), min(lW, lE)));
+    float lMax = max(lC, max(max(lN, lS), max(lW, lE)));
+    float span = lMax - lMin;
+    float gate = smoothstep(2.0 / 255.0, 10.0 / 255.0, span);
+    if (gate <= 0.001) return rgb;
+
+    float gx = lE - lW;
+    float gy = lS - lN;
+    float g2 = gx * gx + gy * gy;
+    // Project second derivative onto edge normal (smooth along tangent, crisp across normal)
+    float wx = (g2 > 1e-6) ? ((gx * gx) / g2) : 0.5;
+    float wy = 1.0 - wx;
+    float lapNormal = (lC - 0.5 * (lW + lE)) * wx + (lC - 0.5 * (lN + lS)) * wy;
+    float lapIso = lC - 0.25 * (lN + lW + lE + lS);
+    // Blend 75% directional edge-normal sharpen + 25% isotropic detail
+    float detail = mix(lapIso, lapNormal, 0.75) * (1.25 * effStrength * gate);
+
+    float headroom = min(lMin, 1.0 - lMax);
+    float maxCap = isPhone
+        ? (mix(22.0, 12.0, smoothstep(0.10, 0.45, span)) / 255.0)
+        : max(0.03, min(0.15, headroom * 0.90));
+    float damped = clamp(detail, -maxCap, maxCap);
+    return clamp(rgb + vec3(damped), 0.0, 1.0);
 }
 )GLSL";
 

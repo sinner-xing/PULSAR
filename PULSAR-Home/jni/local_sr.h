@@ -134,11 +134,12 @@ float srTap(mat4 transform, vec2 pixel, vec2 size,
 float srDetail(mat4 transform, vec2 size, vec2 uv,
                vec2 lower, vec2 upper, bool wrapX, bool isCast, bool phone, vec2 footprint,
                vec2 ray, vec3 filtered) {
-    // tan(18 degrees) .. tan(24 degrees), measured from the view axis.
-    float weight = 1.0 - smoothstep(0.32492, 0.44523, length(ray));
+    // tan(22 degrees) .. tan(30 degrees) from view axis (~60 deg central acuity cone)
+    float weight = 1.0 - smoothstep(0.40403, 0.57735, length(ray));
     vec2 gain = 1.0 - smoothstep(vec2(0.80), vec2(1.0), footprint);
     float enlarge = max(gain.x, gain.y);
-    if (weight <= 0.0 || (!isCast && enlarge <= 0.0)) return 0.0;
+    bool softCinema = !isCast && enlarge <= 0.0 && max(footprint.x, footprint.y) < 2.4;
+    if (weight <= 0.0 || (!isCast && !softCinema && enlarge <= 0.0)) return 0.0;
     vec2 lo = lower * size, hi = upper * size;
     vec2 q = uv * size;
     float c = srTap(transform,q,size,lo,hi,wrapX);
@@ -155,19 +156,19 @@ float srDetail(mat4 transform, vec2 size, vec2 uv,
     e = mix(c, e, scale.x);
     float low = min(c,min(min(n,s),min(w,e))), high = max(c,max(max(n,s),max(w,e)));
     // Suppress near-flat areas and codec noise below a few luma codes.
-    bool reducedCast = phone && enlarge == 0.0;
-    if (reducedCast && high == low) return 0.0;
-    if (!reducedCast) weight *= smoothstep(3.0/255.0, 12.0/255.0, high-low);
+    bool reducedEdge = (phone || softCinema) && enlarge == 0.0;
+    if (reducedEdge && high == low) return 0.0;
+    if (!reducedEdge) weight *= smoothstep(3.0/255.0, 12.0/255.0, high-low);
     float soft = 0.0;
     float broadDetail = 0.0;
-    if (isCast && enlarge < 1.0 && weight > 0.0) {
-        // A pre-scaled video inside a large desktop can still have broad
-        // edges. Require a continuing slope beyond the inner texels.
+    if ((isCast || softCinema) && enlarge < 1.0 && weight > 0.0) {
+        // A pre-scaled video inside a large desktop or compressed 1080p stream can still have broad
+        // soft edges. Require a continuing monotonic slope beyond the inner texels.
         vec4 ring = vec4(srTap(transform,q+vec2(2,0),size,lo,hi,wrapX),
                          srTap(transform,q-vec2(2,0),size,lo,hi,wrapX),
                          srTap(transform,q+vec2(0,2),size,lo,hi,wrapX),
                          srTap(transform,q-vec2(0,2),size,lo,hi,wrapX));
-        if (reducedCast) {
+        if (reducedEdge) {
             // Compare each direction separately: opposite slopes cancel at
             // the crest of a soft line, even when both sides are coherent.
             vec4 nearDelta = vec4(e,w,s,n) - c;
@@ -182,7 +183,7 @@ float srDetail(mat4 transform, vec2 size, vec2 uv,
             soft = smoothstep(1.15, 1.65, growth) * (1.0 - smoothstep(4.0, 6.0, growth))
                  * smoothstep(0.8, 0.98, alignment)
                  * smoothstep(4.5/255.0, 8.5/255.0, strength)
-                 * (1.0 - smoothstep(0.17, 0.32, max(high-low, strength)));
+                 * (1.0 - smoothstep(0.17, 0.34, max(high-low, strength)));
             broadDetail = -dot(farDelta, vec4(0.25));
         } else {
             vec2 inner = vec2(e-w, s-n);
@@ -209,10 +210,17 @@ float srDetail(mat4 transform, vec2 size, vec2 uv,
     float y = srPredict(a-c, b-c, fract(q-0.5) * scale);
     float base = dot(filtered, vec3(0.299, 0.587, 0.114));
     float detail = clamp(c + y, low, high) - mix(c, base, min(gain.x, gain.y));
-    if (reducedCast) {
+    if (reducedEdge) {
         // Supplement the one-texel neural residual with the wider luma band
         // already measured above. Cap the combined correction at 24 codes.
-        detail = clamp(2.0 * (detail + broadDetail), -24.0/255.0, 24.0/255.0);
+        float cap = softCinema ? (20.0 / 255.0) : (24.0 / 255.0);
+        detail = clamp(2.0 * (detail + broadDetail), -cap, cap);
+    } else if (enlarge > 0.0) {
+        // Add subtle neural edge reinforcement (bounded by headroom) so magnification SR
+        // delivers visibly tighter subpixel edges than plain EASU.
+        float headroom = min(low, 1.0 - high);
+        float extraCap = min(0.06, headroom * 0.45);
+        detail += clamp(y * 0.35, -extraCap, extraCap);
     }
     return weight * detail;
 }

@@ -1,10 +1,12 @@
 package dev.pulsar.home;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.StringReader;
+import java.util.zip.GZIPInputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
@@ -13,6 +15,7 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.regex.Matcher;
@@ -101,11 +104,22 @@ public final class CinemaSubtitleHelper {
         byte[] buf = new byte[8192];
         int n;
         while ((n = in.read(buf)) != -1) bos.write(buf, 0, n);
-        return parseText(decodeBytes(bos.toByteArray()));
+        byte[] raw = bos.toByteArray();
+        // Transparently decompress gzip-encoded subtitle downloads (magic 0x1F 0x8B)
+        if (raw.length >= 2 && (raw[0] & 0xff) == 0x1f && (raw[1] & 0xff) == 0x8b) {
+            try (GZIPInputStream gis = new GZIPInputStream(new ByteArrayInputStream(raw));
+                 ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                while ((n = gis.read(buf)) != -1) out.write(buf, 0, n);
+                raw = out.toByteArray();
+            } catch (IOException ignored) {}
+        }
+        return parseText(decodeBytes(raw));
     }
 
     public static List<SubCue> parseText(String content) throws IOException {
         if (content == null || content.trim().isEmpty()) return Collections.emptyList();
+        // Normalize CRLF and double-CR line endings (\r\r\n used by many Xunlei/Windows SRT files)
+        content = content.replace("\r\r\n", "\n").replace("\r\n", "\n").replace('\r', '\n');
         if (content.contains("[Events]") || content.contains("Dialogue:")) {
             return parseAss(content);
         }
@@ -167,22 +181,25 @@ public final class CinemaSubtitleHelper {
 
     private static String cleanMarkup(String raw) {
         if (raw == null) return "";
-        // Strip ASS {\...} override blocks and HTML/VTT <...> tags
+        // Strip ASS {\...} override blocks, empty {} tags, and HTML/VTT <...> tags
         String s = raw.replaceAll("\\{\\\\[^}]*\\}", "")
+            .replace("{}", "")
             .replaceAll("<[^>]+>", "");
         String[] lines = s.split("\n");
-        StringBuilder out = new StringBuilder();
+        LinkedHashSet<String> dedup = new LinkedHashSet<>();
         for (String ln : lines) {
             String t = ln.trim();
-            if (!t.isEmpty()) {
-                if (out.length() > 0) out.append('\n');
-                out.append(t);
-            }
+            if (!t.isEmpty()) dedup.add(t);
+        }
+        StringBuilder out = new StringBuilder();
+        for (String t : dedup) {
+            if (out.length() > 0) out.append('\n');
+            out.append(t);
         }
         return out.toString();
     }
 
-    /** Binary search active cue(s) at `posMs - delayMs`, merging overlapping cues cleanly. */
+    /** Binary search active cue(s) at `posMs - delayMs`, merging overlapping cues cleanly without duplicate lines. */
     public static String lookupAt(List<SubCue> cues, int posMs, int delayMs, int bilingualMode) {
         if (cues == null || cues.isEmpty()) return "";
         int effectivePos = posMs - delayMs;
@@ -197,15 +214,23 @@ public final class CinemaSubtitleHelper {
             }
         }
         if (idx < 0) return "";
-        // Collect any overlapping cues near idx (handles dual-line ASS tracks with separate Dialogue events)
-        StringBuilder sb = new StringBuilder();
-        int scanStart = Math.max(0, idx - 3);
+        // Collect overlapping cues near idx (handles dual-line ASS tracks) while deduplicating identical lines
+        LinkedHashSet<String> uniqueLines = new LinkedHashSet<>();
+        int scanStart = Math.max(0, idx - 4);
         for (int i = scanStart; i <= idx; i++) {
             SubCue c = cues.get(i);
             if (effectivePos >= c.startMs && effectivePos <= c.endMs) {
-                if (sb.length() > 0) sb.append('\n');
-                sb.append(c.text);
+                for (String ln : c.text.split("\n")) {
+                    String t = ln.trim();
+                    if (!t.isEmpty()) uniqueLines.add(t);
+                }
             }
+        }
+        if (uniqueLines.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        for (String ln : uniqueLines) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(ln);
         }
         return filterBilingual(sb.toString(), bilingualMode);
     }

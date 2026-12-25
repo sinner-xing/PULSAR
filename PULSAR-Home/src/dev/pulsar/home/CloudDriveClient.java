@@ -309,6 +309,7 @@ public final class CloudDriveClient {
             case CloudAccountConfig.PROVIDER_ONEDRIVE: items = listOneDrive(acc, fid); break;
             case CloudAccountConfig.PROVIDER_PIKPAK:   items = listPikPak(acc, fid); break;
             case CloudAccountConfig.PROVIDER_THUNDER:  items = listThunder(acc, fid); break;
+            case CloudAccountConfig.PROVIDER_GUANGYA:  items = listGuangya(acc, fid); break;
             default: throw new IOException("不支持的云盘类型: " + acc.provider);
         }
         // Sort directories first, then case-insensitive name
@@ -700,6 +701,210 @@ public final class CloudDriveClient {
         return parseDriveV1Download(body, item.sizeBytes, "迅雷云盘");
     }
 
+    // ---- 9. 光鸭云盘 (GuangyaPan) ----
+    private static Map<String, String> guangyaHeaders(CloudAccountConfig acc) {
+        String tok = acc.accessToken == null ? "" : acc.accessToken.trim();
+        String auth = tok.toLowerCase(Locale.ROOT).startsWith("bearer ") ? tok : ("Bearer " + tok);
+        Map<String, String> h = headersOf(
+            "Authorization", auth,
+            "User-Agent", UA_DESKTOP,
+            "Origin", "https://www.guangyapan.com",
+            "Referer", "https://www.guangyapan.com/");
+        if (acc.deviceId != null && !acc.deviceId.isEmpty()) h.put("x-device-id", acc.deviceId);
+        if (acc.cookie != null && !acc.cookie.isEmpty()) h.put("Cookie", acc.cookie);
+        return h;
+    }
+
+    private static List<LanServerConfig.MediaItem> listGuangya(CloudAccountConfig acc, String parentId) throws IOException {
+        requireBearer(acc, "光鸭云盘");
+        String base = baseOr(CloudAccountConfig.PROVIDER_GUANGYA, "https://api.guangyapan.com");
+        boolean isRoot = (parentId == null || parentId.isEmpty() || "/".equals(parentId)
+            || "0".equals(parentId) || "root".equalsIgnoreCase(parentId));
+        String pid = isRoot ? "" : parentId;
+        Map<String, String> h = withJsonContentType(guangyaHeaders(acc));
+
+        String[] endpoints = {
+            "/userres/v1/file/get_file_list",
+            "/nd.bizuserres.s/v1/file/get_file_list"
+        };
+        // GuangyaPan's Go backend uses 0-based page index (page=0 is first page; page=1 omits empty slice via omitempty!)
+        String[] payloads = isRoot
+            ? new String[]{
+                "{\"parentId\":\"\",\"page\":0,\"pageSize\":100}",
+                "{\"parentId\":\"0\",\"page\":0,\"pageSize\":100}",
+                "{\"parentId\":\"\",\"page\":1,\"pageSize\":100}",
+                "{\"parentId\":\"0\",\"page\":1,\"pageSize\":100}"
+            }
+            : new String[]{
+                "{\"parentId\":\"" + jsonEsc(pid) + "\",\"page\":0,\"pageSize\":100}",
+                "{\"parentId\":\"" + jsonEsc(pid) + "\",\"page\":1,\"pageSize\":100}"
+            };
+
+        String lastBody = "";
+        JSONObject lastRoot = null;
+        boolean sawValidEmpty = false;
+        for (String payload : payloads) {
+            JSONObject root = null;
+            for (int idx = 0; idx < endpoints.length; idx++) {
+                HttpResult r = httpRequest("POST", base + endpoints[idx], payload.getBytes(StandardCharsets.UTF_8), h);
+                lastBody = r.body;
+                if (r.code == 404 && idx + 1 < endpoints.length) continue;
+                JSONObject obj = parseJson(r.body);
+                int apiCode = obj.optInt("code", 0);
+                if (apiCode == 128 && idx + 1 < endpoints.length) continue;
+                root = obj;
+                break;
+            }
+            if (root == null) continue;
+            lastRoot = root;
+            int apiCode = root.optInt("code", 0);
+            if (apiCode != 0 && apiCode != 200) {
+                String msg = root.optString("msg", root.optString("message", lastBody));
+                throw new IOException("光鸭云盘 目录读取失败 (code=" + apiCode + "): " + msg);
+            }
+            JSONArray arr = extractGuangyaArray(root);
+            if (arr != null && arr.length() > 0) {
+                List<LanServerConfig.MediaItem> parsed = parseGuangyaItems(arr);
+                if (!parsed.isEmpty()) return parsed;
+                String sample = arr.opt(0) != null ? String.valueOf(arr.opt(0)) : lastBody;
+                if (sample.length() > 240) sample = sample.substring(0, 240);
+                throw new IOException("光鸭云盘 目录字段待适配: " + sample);
+            }
+            if (arr != null) {
+                sawValidEmpty = true;
+            }
+        }
+        if (lastRoot == null) {
+            throw new IOException("光鸭云盘 目录读取失败: " + lastBody);
+        }
+        if (!sawValidEmpty) {
+            JSONObject data = lastRoot.optJSONObject("data");
+            if (data != null && data.optInt("total", -1) == 0) {
+                return new ArrayList<>();
+            }
+            String snippet = lastBody.length() > 240 ? lastBody.substring(0, 240) : lastBody;
+            throw new IOException("光鸭云盘 目录响应结构待适配: " + snippet);
+        }
+        return new ArrayList<>();
+    }
+
+    private static JSONArray extractGuangyaArray(JSONObject root) {
+        if (root == null) return null;
+        JSONArray directDataArr = root.optJSONArray("data");
+        if (directDataArr != null) return directDataArr;
+        String[] keys = {"list", "fileList", "file_list", "files", "resList", "res_list",
+            "fileInfoList", "dataList", "records", "items", "rows", "entries", "content"};
+        JSONObject data = root.optJSONObject("data");
+        if (data != null) {
+            for (String k : keys) {
+                JSONArray a = data.optJSONArray(k);
+                if (a != null) return a;
+            }
+            JSONArray nested = data.optJSONArray("data");
+            if (nested != null) return nested;
+            // Fallback: find ANY JSONArray inside data
+            java.util.Iterator<String> it = data.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                JSONArray a = data.optJSONArray(k);
+                if (a != null) return a;
+            }
+        }
+        for (String k : keys) {
+            JSONArray a = root.optJSONArray(k);
+            if (a != null) return a;
+        }
+        return null;
+    }
+
+    private static List<LanServerConfig.MediaItem> parseGuangyaItems(JSONArray arr) {
+        List<LanServerConfig.MediaItem> out = new ArrayList<>();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject it = arr.optJSONObject(i);
+            if (it == null) continue;
+            String name = firstNonEmpty(it, "fileName", "file_name", "resName", "res_name", "name", "fname", "title");
+            String id = firstNonEmpty(it, "fileId", "file_id", "resId", "res_id", "id", "fid");
+            if (name.isEmpty() || id.isEmpty()) continue;
+            int resType = it.optInt("resType", it.optInt("res_type", it.optInt("fileType", it.optInt("file_type", -1))));
+            String kind = firstNonEmpty(it, "kind", "type", "category").toLowerCase(Locale.ROOT);
+            boolean isDir = (resType == 2)
+                || it.optBoolean("isDir", false)
+                || it.optBoolean("is_dir", false)
+                || it.optBoolean("isFolder", false)
+                || it.optBoolean("is_folder", false)
+                || it.optBoolean("dir", false)
+                || kind.contains("folder")
+                || "dir".equals(kind);
+            long size = it.optLong("fileSize", it.optLong("file_size", it.optLong("resSize", it.optLong("size", 0L))));
+            out.add(new LanServerConfig.MediaItem(name, id, isDir, size, "", "", ""));
+        }
+        return out;
+    }
+
+    private static String firstNonEmpty(JSONObject obj, String... keys) {
+        for (String k : keys) {
+            if (!obj.has(k) || obj.isNull(k)) continue;
+            String v = obj.optString(k, "").trim();
+            if (!v.isEmpty() && !"null".equalsIgnoreCase(v)) return v;
+        }
+        return "";
+    }
+
+    private static ResolvedStream resolveGuangya(CloudAccountConfig acc, LanServerConfig.MediaItem item) throws IOException {
+        requireBearer(acc, "光鸭云盘");
+        String base = baseOr(CloudAccountConfig.PROVIDER_GUANGYA, "https://api.guangyapan.com");
+        String payload = "{\"fileId\":\"" + jsonEsc(item.path) + "\"}";
+        Map<String, String> h = guangyaHeaders(acc);
+
+        String[] endpoints = {
+            "/nd.bizuserres.s/v1/get_res_download_url",
+            "/userres/v1/get_res_download_url"
+        };
+        String lastBody = "";
+        JSONObject root = null;
+        for (int idx = 0; idx < endpoints.length; idx++) {
+            HttpResult r = httpRequest("POST", base + endpoints[idx], payload.getBytes(StandardCharsets.UTF_8),
+                withJsonContentType(h));
+            lastBody = r.body;
+            if (r.code == 404 && idx + 1 < endpoints.length) continue;
+            JSONObject obj = parseJson(r.body);
+            int apiCode = obj.optInt("code", 0);
+            if (apiCode == 128 && idx + 1 < endpoints.length) continue;
+            root = obj;
+            break;
+        }
+        if (root == null) {
+            throw new IOException("光鸭云盘 未获取到直链: " + lastBody);
+        }
+        int apiCode = root.optInt("code", 0);
+        if (apiCode != 0 && apiCode != 200) {
+            String msg = root.optString("msg", root.optString("message", lastBody));
+            throw new IOException("光鸭云盘 获取直链失败 (code=" + apiCode + "): " + msg);
+        }
+        JSONObject data = root.optJSONObject("data");
+        JSONObject src = data != null ? data : root;
+        String url = src.optString("signedURL", "");
+        if (url.isEmpty()) url = src.optString("signedUrl", "");
+        if (url.isEmpty()) url = src.optString("downloadUrl", "");
+        if (url.isEmpty()) url = src.optString("download_url", "");
+        if (url.isEmpty()) url = src.optString("url", "");
+        if (url.isEmpty()) url = src.optString("web_content_link", "");
+        if (url.isEmpty()) throw new IOException("光鸭云盘 未获取到直链: " + lastBody);
+        long sz = src.optLong("fileSize", src.optLong("size", item.sizeBytes));
+        if (sz <= 0) sz = item.sizeBytes;
+        Map<String, String> streamHeaders = headersOf(
+            "User-Agent", UA_DESKTOP,
+            "Origin", "https://www.guangyapan.com",
+            "Referer", "https://www.guangyapan.com/");
+        return new ResolvedStream(url, streamHeaders, sz);
+    }
+
+    private static Map<String, String> withJsonContentType(Map<String, String> baseHeaders) {
+        Map<String, String> m = new LinkedHashMap<>(baseHeaders);
+        m.put("Content-Type", "application/json; charset=UTF-8");
+        return m;
+    }
+
     private static List<LanServerConfig.MediaItem> parseDriveV1Files(String body, String label) throws IOException {
         JSONObject root = parseJson(body);
         JSONArray arr = root.optJSONArray("files");
@@ -748,6 +953,7 @@ public final class CloudDriveClient {
             case CloudAccountConfig.PROVIDER_ONEDRIVE: return resolveOneDrive(acc, item);
             case CloudAccountConfig.PROVIDER_PIKPAK:   return resolvePikPak(acc, item);
             case CloudAccountConfig.PROVIDER_THUNDER:  return resolveThunder(acc, item);
+            case CloudAccountConfig.PROVIDER_GUANGYA:  return resolveGuangya(acc, item);
             default: throw new IOException("不支持的云盘: " + acc.provider);
         }
     }

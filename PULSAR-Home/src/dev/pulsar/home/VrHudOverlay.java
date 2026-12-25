@@ -75,7 +75,9 @@ public final class VrHudOverlay {
         void onCinemaCycleAspect();
         void onCinemaToggleCrop();
         void onCinemaCycleAudioTrack();
+        void onCinemaToggleAudioOutput();
         void onCinemaToggleSubtitles();
+        void onCinemaCycleOnlineSubtitle();
         void onAdjustVolume(int step);
         void onToggleSwapEyes();
         void onToggleCinemaDim();
@@ -119,6 +121,8 @@ public final class VrHudOverlay {
         public boolean cinemaWinVisible = false;
         public int cinemaLockMode = VrEngineNative.LOCK_SPACE; // 0=空间悬停, 1=云台柔跟, 2=绝对锁屏0DoF
         public boolean cinemaPlaying;
+        public boolean cinemaPaused;
+        public boolean cinemaBuffering;
         public String cinemaTitle = "未选择本地视频";
         public int cinemaPosMs = 0;
         public int cinemaDurMs = 0;
@@ -132,7 +136,9 @@ public final class VrHudOverlay {
         public String cinemaEqName = "标准";
         public String cinemaLoopLabel = "顺序连播";
         public String cinemaSleepLabel = "关闭";
-        public String cinemaAspectLabel = "默认";
+        public String cinemaAspectLabel = "自适应";
+        public String cinemaAudioOutputLabel = "眼镜";
+        public boolean cinemaAudioToTablet = false;
         public boolean cinemaCropLetterbox = false;
         public String cinemaBackendLabel = "libmpv";
         public int volumePct = 50;
@@ -355,18 +361,11 @@ public final class VrHudOverlay {
 
     /** Lock-free tight UV bounds covering visible HUD elements (used by Pass 4 to skip transparent pixels). */
     public void getActiveContentBounds(float[] out4) {
-        boolean hasSub = (lastDrawnSubText != null && !lastDrawnSubText.isEmpty());
         boolean hasToast = (toastText != null && !toastText.isEmpty() && System.currentTimeMillis() < toastExpireMs);
         if (collapsed) {
-            if (hasSub) {
-                out4[0] = 0.02f; out4[1] = 0.58f; out4[2] = 0.98f; out4[3] = 1.00f;
-            } else {
-                out4[0] = 0.34f; out4[1] = 0.82f; out4[2] = 0.66f; out4[3] = 1.00f;
-            }
+            out4[0] = 0.34f; out4[1] = 0.82f; out4[2] = 0.66f; out4[3] = 1.00f;
         } else if (activeDrawer != DRAWER_NONE || hasToast) {
             out4[0] = 0.0f; out4[1] = 0.0f; out4[2] = 1.0f; out4[3] = 1.0f;
-        } else if (hasSub) {
-            out4[0] = 0.0f; out4[1] = 0.42f; out4[2] = 1.0f; out4[3] = 1.0f;
         } else {
             out4[0] = 0.0f; out4[1] = 0.64f; out4[2] = 1.0f; out4[3] = 1.0f;
         }
@@ -655,10 +654,14 @@ public final class VrHudOverlay {
         String phoneSub = (psm != VrEngineNative.STEREO_2D)
             ? ("3D · " + STEREO_NAMES[psm])
             : (status.phoneTheaterMode
-                ? "影院巨幕"
+                ? "投屏巨幕"
                 : (status.phoneCapturing ? (status.phonePortrait ? "竖屏投屏" : "横屏投屏") : "未投屏"));
         String cinemaStereo = STEREO_NAMES[Math.max(0, Math.min(STEREO_NAMES.length - 1, status.stereoMode))];
-        String cinemaSub = status.cinemaPlaying ? ("播放中 · " + cinemaStereo) : cinemaStereo;
+        String cinemaSub = status.cinemaBuffering
+            ? ("缓冲中 · " + cinemaStereo)
+            : (status.cinemaPlaying
+                ? ("播放中 · " + cinemaStereo)
+                : (status.cinemaPaused ? ("已暂停 · " + cinemaStereo) : cinemaStereo));
         String ctrlSub;
         if (status.controlMode == VrEngineNative.CTRL_GAZE) {
             ctrlSub = "注视操作";
@@ -673,7 +676,7 @@ public final class VrHudOverlay {
         }
         String[][] dockSpec = {
             {"dock_phone",  "投屏",   phoneSub},
-            {"dock_cinema", "3D影院", cinemaSub},
+            {"dock_cinema", "影院", cinemaSub},
             {"dock_pulsar", "操控模式", ctrlSub},
             {"dock_depth", "2D 转 3D", status.depthMode == VrHostService.DEPTH_OFF ? "关闭"
                 : (status.depthMode == VrHostService.DEPTH_CPU ? "CPU" : "GPU") + " · " + status.depthStrength + "%"},
@@ -707,7 +710,7 @@ public final class VrHudOverlay {
             Runnable capAct = backToCast ? actions::onTogglePhoneScreen : actions::onTogglePhoneCapture;
             addRowButtons(168, 92, new String[][]{
                 {"ph_cap", capTitle, capSub},
-                {"ph_theater", status.phoneTheaterMode ? "影院巨幕: 开" : "影院巨幕: 关", status.phoneTheaterMode ? "7.5m 极暗巨幕" : "推远放大·纯黑背景"},
+                {"ph_theater", status.phoneTheaterMode ? "投屏巨幕: 开" : "投屏巨幕: 关", status.phoneTheaterMode ? "7.5m 极暗巨幕" : "推远放大·纯黑背景"},
                 {"ph_dim", status.phoneScreenDim ? "极暗省电: 开" : "极暗省电: 关", status.phoneScreenDim ? "平板极暗·眼镜原亮" : "压低背光不挡投屏"},
                 {"ph_lock", "稳定: " + LOCK_NAMES[lm], LOCK_SUBS[lm]}
             }, new boolean[]{
@@ -884,14 +887,14 @@ public final class VrHudOverlay {
             String strength = "当前 " + status.depthStrength + "%";
             String position = "当前 " + (status.depthPosition > 0 ? "+" : "") + status.depthPosition;
             addRowButtons(276, 88, new String[][]{
-                {"depth_less", "深度 −5%", strength}, {"depth_more", "深度 +5%", strength}
+                {"depth_less", "深度 −10%", strength}, {"depth_more", "深度 +10%", strength}
             }, new boolean[]{false, false}, new Runnable[]{
-                () -> actions.onDepthStrength(-5), () -> actions.onDepthStrength(5)
+                () -> actions.onDepthStrength(-10), () -> actions.onDepthStrength(10)
             });
             addRowButtons(380, 96, new String[][]{
-                {"depth_back", "出屏 −5 · 推远", position}, {"depth_front", "出屏 +5 · 拉近", position}
+                {"depth_back", "出屏 −10 · 推远", position}, {"depth_front", "出屏 +10 · 拉近", position}
             }, new boolean[]{false, false}, new Runnable[]{
-                () -> actions.onDepthPosition(-5), () -> actions.onDepthPosition(5)
+                () -> actions.onDepthPosition(-10), () -> actions.onDepthPosition(10)
             });
         } else if (activeDrawer == DRAWER_CONFIG) {
             int sharpPercent = Math.round(status.sharpness * 100f);
@@ -902,16 +905,16 @@ public final class VrHudOverlay {
                 {"cfg_70", "70Hz 标准", "兼容模式"},
                 {"cfg_ipd_m", "瞳距 IPD -", String.format(Locale.ROOT, "%.1f mm", status.ipdMm)},
                 {"cfg_ipd_p", "瞳距 IPD +", "55~80 mm"},
-                {"cfg_sharp", "画面锐度", sharpSub},
-                {"cfg_dist", status.distortion ? "畸变校正: 开" : "畸变校正: 关", "CV10 色散"}
-            }, new boolean[]{status.hz90, !status.hz90, false, false, sharpPercent > 0, status.distortion},
+                {"cfg_dist", status.distortion ? "畸变校正: 开" : "畸变校正: 关", "CV10 色散"},
+                {"cfg_mip", "抗闪烁 Mipmap", status.hardwareMipmap ? "已开启 · 线性2xAF" : "已关闭 · RGSS"}
+            }, new boolean[]{status.hz90, !status.hz90, false, false, status.distortion, status.hardwareMipmap},
             new Runnable[]{
                 () -> actions.onSetRefreshMode(true),
                 () -> actions.onSetRefreshMode(false),
                 () -> actions.onAdjustIpd(-1.0f),
                 () -> actions.onAdjustIpd(1.0f),
-                actions::onCycleSharpness,
-                actions::onToggleDistortion
+                actions::onToggleDistortion,
+                actions::onToggleHardwareMipmap
             });
             addRowButtons(276, 92, new String[][]{
                 {"cfg_dm", "屏幕拉近", String.format(Locale.ROOT, "%.1f m", status.screenDist)},
@@ -928,17 +931,17 @@ public final class VrHudOverlay {
                 () -> actions.onAdjustCurve(0.2f)
             });
             addRowButtons(384, 92, new String[][]{
-                {"cfg_mip", "抗闪烁 Mipmap", status.hardwareMipmap ? "已开启 · 4xAF" : "已关闭 · 原始"},
                 {"cfg_upscale", "超分引擎", VrEngineNative.upscaleShortName(status.upscaleMode) + " · 点切"},
+                {"cfg_sharp", "画面锐度", sharpSub},
                 {"cfg_reset", "↺ 恢复默认参数", "双击确认 · 保留视角"},
                 {"dbg_toggle", status.debugLogging ? "● 调试日志: 开" : "调试日志: 关", "默认关闭 · 写日志"},
                 {"dbg_mark", "⚑ 标记异常时刻", "在日志中打点"},
                 {"dbg_snap", "📋 导出诊断快照", "含 USB/显示/logcat"}
-            }, new boolean[]{status.hardwareMipmap, status.upscaleMode != VrEngineNative.UPSCALE_OFF,
+            }, new boolean[]{status.upscaleMode != VrEngineNative.UPSCALE_OFF, sharpPercent > 0,
                     false, status.debugLogging, false, false},
             new Runnable[]{
-                actions::onToggleHardwareMipmap,
                 actions::onCycleUpscaleMode,
+                actions::onCycleSharpness,
                 () -> {
                     long now = System.currentTimeMillis();
                     if (now < resetConfirmUntilMs) {
@@ -983,12 +986,14 @@ public final class VrHudOverlay {
                 {"cin_swap", status.swapEyes ? "左右眼: 互换" : "左右眼: 正常", "纠正景深反了"},
                 {"cin_aspect", "比例: " + status.cinemaAspectLabel, "循环切换画幅"},
                 {"cin_crop", status.cinemaCropLetterbox ? "2.39去黑边: 开" : "2.39去黑边: 关", "宽银幕铺满"},
+                {"cin_online_sub", "🌐 搜/切字幕", "联网搜并切版本"},
                 {"cin_center", "◎ 视角居中", "重置巨幕正前方"}
-            }, new boolean[]{status.swapEyes, !"默认".equals(status.cinemaAspectLabel), status.cinemaCropLetterbox, false},
+            }, new boolean[]{status.swapEyes, !"自适应".equals(status.cinemaAspectLabel), status.cinemaCropLetterbox, false, false},
             new Runnable[]{
                 actions::onToggleSwapEyes,
                 actions::onCinemaCycleAspect,
                 actions::onCinemaToggleCrop,
+                actions::onCinemaCycleOnlineSubtitle,
                 actions::onRecenter
             });
         } else {
@@ -1011,28 +1016,32 @@ public final class VrHudOverlay {
 
             addRowButtons(308, 82, new String[][]{
                 {"cin_spd", "倍速 " + spdStr, "0.5x ~ 3.0x"},
-                {"cin_aud", "切换音轨", trimLabel(status.cinemaAudioTrack, 12)},
+                {"cin_aspect_p", "比例: " + status.cinemaAspectLabel, "自适应 / 16:9 / 9:16"},
+                {"cin_aud_out", "声音: " + status.cinemaAudioOutputLabel, "眼镜 / 平板切换"},
+                {"cin_aud", "切换音轨", trimLabel(status.cinemaAudioTrack, 10)},
                 {"cin_sub", status.cinemaSubEnabled ? "字幕: 开" : "字幕: 关", "内封 / 外挂"},
-                {"cin_eq", "音效: " + status.cinemaEqName, "影院均衡器"},
                 {"cin_dim", status.cinemaDim ? "暗场: 开" : "暗场: 关", "压暗环境背景"}
-            }, new boolean[]{Math.abs(status.cinemaSpeed - 1.0f) > 0.05f, false, status.cinemaSubEnabled,
-                !"标准".equals(status.cinemaEqName), status.cinemaDim},
+            }, new boolean[]{Math.abs(status.cinemaSpeed - 1.0f) > 0.05f, !"自适应".equals(status.cinemaAspectLabel),
+                status.cinemaAudioToTablet, false, status.cinemaSubEnabled, status.cinemaDim},
             new Runnable[]{
                 actions::onCinemaCycleSpeed,
+                actions::onCinemaCycleAspect,
+                actions::onCinemaToggleAudioOutput,
                 actions::onCinemaCycleAudioTrack,
                 actions::onCinemaToggleSubtitles,
-                actions::onCinemaCycleEq,
                 actions::onToggleCinemaDim
             });
 
             addRowButtons(404, 82, new String[][]{
+                {"cin_eq", "音效: " + status.cinemaEqName, "影院均衡器"},
                 {"cin_loop", status.cinemaLoopLabel, "循环 / 连播"},
                 {"cin_sleep", "定时: " + status.cinemaSleepLabel, "睡前定时停"},
                 {"cin_vol_m", "🔉 音量 -", status.volumePct + "%"},
                 {"cin_vol_p", "🔊 音量 +", "媒体音量"},
                 {"cin_stop", "⏹ 退出影院", "关闭影院幕布"}
-            }, new boolean[]{false, !"关闭".equals(status.cinemaSleepLabel), false, false, false},
+            }, new boolean[]{!"标准".equals(status.cinemaEqName), false, !"关闭".equals(status.cinemaSleepLabel), false, false, false},
             new Runnable[]{
+                actions::onCinemaCycleEq,
                 actions::onCinemaCycleLoopMode,
                 actions::onCinemaCycleSleepTimer,
                 () -> actions.onAdjustVolume(-1),
@@ -1366,7 +1375,6 @@ public final class VrHudOverlay {
     private void drawCanvasLogical(Canvas c, long now) {
 
         if (collapsed) {
-            drawSubtitleOverlay(c, 540f);
             for (ButtonItem b : buttons) drawCollapsedPill(c, b);
             return;
         }
@@ -1391,16 +1399,16 @@ public final class VrHudOverlay {
                 case DRAWER_PHONE:
                     header = "投屏控制台";
                     sub = (status.phoneCapturing ? "投屏运行中" : "未开启投屏")
-                        + (status.phoneTheaterMode ? " · 影院巨幕" : "")
+                        + (status.phoneTheaterMode ? " · 投屏巨幕" : "")
                         + " · " + VrEngineNative.stereoShortName(status.phoneStereoMode)
                         + (status.phoneStereoMode != 0 && VrEngineNative.projectionOf(status.phoneStereoMode) == VrEngineNative.PROJ_FLAT && status.phoneCrop169 ? " · 16:9去黑边" : "");
                     break;
                 case DRAWER_CINEMA: {
                     if (cinemaSubTab == CINEMA_TAB_PICKER) {
-                        header = "3D 影院 · 选片库";
+                        header = "影院 · 选片库";
                         sub = "VR 内直接选片 · 支持本地视频、播放历史、局域网与已登录云盘";
                     } else if (cinemaSubTab == CINEMA_TAB_STEREO) {
-                        header = "3D 影院 · 画面与 3D 格式";
+                        header = "影院 · 画面与 3D 格式";
                         sub = VrEngineNative.stereoShortName(status.stereoMode)
                             + " · 比例 " + status.cinemaAspectLabel
                             + (status.cinemaCropLetterbox ? " · 去黑边" : "");
@@ -1408,7 +1416,7 @@ public final class VrHudOverlay {
                         String shortT = status.cinemaTitle != null && status.cinemaTitle.length() > 16
                             ? status.cinemaTitle.substring(0, 15) + "…"
                             : status.cinemaTitle;
-                        header = "3D 影院 · " + shortT;
+                        header = "影院 · " + shortT;
                         sub = status.cinemaBackendLabel + " · " + VrEngineNative.stereoShortName(status.stereoMode);
                     }
                     break;
@@ -1523,11 +1531,6 @@ public final class VrHudOverlay {
             drawButton(c, b);
         }
 
-        // Live subtitle line when dock is open without a covering drawer
-        if (activeDrawer == DRAWER_NONE) {
-            drawSubtitleOverlay(c, 420f);
-        }
-
         // Toast pill at very top if active (width adapts dynamically to text length so long Chinese never clips!)
         if (!toastText.isEmpty() && now < toastExpireMs) {
             pText.setTextSize(24);
@@ -1559,7 +1562,7 @@ public final class VrHudOverlay {
                 {"扳机键 / 确认键：", "点击画面或菜单；手机投屏画面内按住拖动可滑动手机"},
                 {"屏幕外四角：", "靠近显现 → 按住拖动缩放大小；按住四角时点上/下推远拉近（最远 10m）"},
                 {"屏幕外顶部/底部白条：", "靠近显现 → 按住白条拖动调整屏幕空间位置"},
-                {"左右方向键按下：", "横屏投屏 / 3D 影院快退、快进 5 秒（按住可连续进退）"},
+                {"左右方向键按下：", "横屏投屏 / 影院快退、快进 5 秒（按住可连续进退）"},
                 {"返回键：", "短按返回 / 关菜单；手机投屏时长按返回手机桌面"},
                 {"Home / 音量键：", "Home 短按开关菜单、长按一键回正视角与射线；音量键调媒体音量"}
             };

@@ -40,6 +40,7 @@ import java.util.regex.Pattern;
 public final class CinemaPlayer {
     private static final String TAG = "PulsarCinema";
     private static final String RESUME_PREFS = "pulsar_cinema_resume";
+    private static final String CINEMA_PREFS = "pulsar_cinema_prefs";
 
     public static final int BACKEND_MPV         = 0;
     public static final int BACKEND_MEDIAPLAYER = 1;
@@ -108,6 +109,7 @@ public final class CinemaPlayer {
     private PresetReverb fxReverb;
 
     private volatile boolean prepared;
+    private volatile boolean mediaPlayerBuffering;
     private volatile int videoW = 1920, videoH = 1080;
     private volatile int cachedDurationMs = 0;
     private String currentMediaKey = null;
@@ -121,6 +123,7 @@ public final class CinemaPlayer {
     private int currentMpvSubPos = -1;
 
     private final List<CinemaSubtitleHelper.SubCue> externalSubs = new ArrayList<>();
+    private volatile String activeSubtitleLabel = "";
     private volatile String embeddedSubText = "";
     private volatile boolean subtitlesEnabled = true;
     private volatile int subtitleDelayMs = 0;
@@ -139,6 +142,45 @@ public final class CinemaPlayer {
 
     public CinemaPlayer(Context ctx) {
         this.ctx = ctx.getApplicationContext();
+        loadCinemaPrefs();
+    }
+
+    private void loadCinemaPrefs() {
+        try {
+            SharedPreferences sp = ctx.getSharedPreferences(CINEMA_PREFS, Context.MODE_PRIVATE);
+            preferredBackend = (sp.getInt("preferredBackend", BACKEND_MPV) == BACKEND_MEDIAPLAYER)
+                ? BACKEND_MEDIAPLAYER : BACKEND_MPV;
+            hwdecMode = (sp.getInt("hwdecMode", HWDEC_AUTO) == HWDEC_SW) ? HWDEC_SW : HWDEC_AUTO;
+            hdrToneMapMode = Math.max(0, Math.min(HDR_NAMES.length - 1, sp.getInt("hdrToneMapMode", HDR_BT2390)));
+            eqPreset = Math.max(0, Math.min(EQ_NAMES.length - 1, sp.getInt("eqPreset", EQ_STANDARD)));
+            playbackSpeed = Math.max(0.25f, Math.min(4.0f, sp.getFloat("playbackSpeed", 1.0f)));
+            audioDelayMs = Math.max(-5000, Math.min(5000, sp.getInt("audioDelayMs", 0)));
+            subtitlesEnabled = sp.getBoolean("subtitlesEnabled", true);
+            subtitleDelayMs = Math.max(-30_000, Math.min(30_000, sp.getInt("subtitleDelayMs", 0)));
+            subtitleBilingualMode = Math.max(0, Math.min(2, sp.getInt("subtitleBilingualMode", CinemaSubtitleHelper.BILINGUAL_ALL)));
+            subtitleSizeIdx = Math.max(0, Math.min(SUB_SCALE_PRESETS.length - 1, sp.getInt("subtitleSizeIdx", 1)));
+            subtitleColorIdx = Math.max(0, Math.min(CinemaSubtitleHelper.COLOR_PRESETS.length - 1, sp.getInt("subtitleColorIdx", 0)));
+            subtitleOffsetY = Math.max(-140, Math.min(80, sp.getInt("subtitleOffsetY", 0)));
+        } catch (Throwable ignored) {}
+    }
+
+    private void saveCinemaPrefs() {
+        try {
+            ctx.getSharedPreferences(CINEMA_PREFS, Context.MODE_PRIVATE).edit()
+                .putInt("preferredBackend", preferredBackend)
+                .putInt("hwdecMode", hwdecMode)
+                .putInt("hdrToneMapMode", hdrToneMapMode)
+                .putInt("eqPreset", eqPreset)
+                .putFloat("playbackSpeed", playbackSpeed)
+                .putInt("audioDelayMs", audioDelayMs)
+                .putBoolean("subtitlesEnabled", subtitlesEnabled)
+                .putInt("subtitleDelayMs", subtitleDelayMs)
+                .putInt("subtitleBilingualMode", subtitleBilingualMode)
+                .putInt("subtitleSizeIdx", subtitleSizeIdx)
+                .putInt("subtitleColorIdx", subtitleColorIdx)
+                .putInt("subtitleOffsetY", subtitleOffsetY)
+                .apply();
+        } catch (Throwable ignored) {}
     }
 
     // =========================================================================
@@ -159,6 +201,7 @@ public final class CinemaPlayer {
 
     public void setPreferredBackend(int backend) {
         this.preferredBackend = (backend == BACKEND_MEDIAPLAYER) ? BACKEND_MEDIAPLAYER : BACKEND_MPV;
+        saveCinemaPrefs();
     }
 
     public String getBackendLabel() {
@@ -193,6 +236,7 @@ public final class CinemaPlayer {
     public synchronized boolean setPlaybackSpeed(float speed) {
         float clamped = Math.max(0.25f, Math.min(4.0f, speed));
         this.playbackSpeed = clamped;
+        saveCinemaPrefs();
         if (isUsingMpv()) {
             MpvNative.setDouble(mpvHandle, "speed", clamped);
             return true;
@@ -222,6 +266,7 @@ public final class CinemaPlayer {
 
     public synchronized void setEqPreset(int preset) {
         this.eqPreset = ((preset % EQ_NAMES.length) + EQ_NAMES.length) % EQ_NAMES.length;
+        saveCinemaPrefs();
         if (isUsingMpv()) {
             applyMpvEqLocked();
         } else if (player != null && prepared) {
@@ -237,6 +282,7 @@ public final class CinemaPlayer {
 
     public synchronized int toggleHwdecMode() {
         hwdecMode = (hwdecMode == HWDEC_AUTO) ? HWDEC_SW : HWDEC_AUTO;
+        saveCinemaPrefs();
         if (isUsingMpv()) {
             MpvNative.setString(mpvHandle, "hwdec", hwdecMode == HWDEC_SW ? "no" : MPV_HWDEC_AUTO);
         }
@@ -247,6 +293,7 @@ public final class CinemaPlayer {
 
     public synchronized int cycleHdrToneMapMode() {
         hdrToneMapMode = (hdrToneMapMode + 1) % HDR_NAMES.length;
+        saveCinemaPrefs();
         if (isUsingMpv()) {
             MpvNative.setString(mpvHandle, "tone-mapping", HDR_MPV_VALUES[hdrToneMapMode]);
         }
@@ -261,6 +308,7 @@ public final class CinemaPlayer {
 
     public synchronized int adjustAudioDelayMs(int deltaMs) {
         audioDelayMs = Math.max(-5000, Math.min(5000, audioDelayMs + deltaMs));
+        saveCinemaPrefs();
         if (isUsingMpv()) {
             MpvNative.setDouble(mpvHandle, "audio-delay", audioDelayMs / 1000.0);
         }
@@ -269,6 +317,7 @@ public final class CinemaPlayer {
 
     public synchronized void resetAudioDelay() {
         audioDelayMs = 0;
+        saveCinemaPrefs();
         if (isUsingMpv()) {
             MpvNative.setDouble(mpvHandle, "audio-delay", 0.0);
         }
@@ -278,6 +327,7 @@ public final class CinemaPlayer {
 
     public synchronized int adjustSubtitleDelayMs(int deltaMs) {
         subtitleDelayMs = Math.max(-30_000, Math.min(30_000, subtitleDelayMs + deltaMs));
+        saveCinemaPrefs();
         if (isUsingMpv()) {
             MpvNative.setDouble(mpvHandle, "sub-delay", subtitleDelayMs / 1000.0);
         }
@@ -286,6 +336,7 @@ public final class CinemaPlayer {
 
     public synchronized void resetSubtitleDelay() {
         subtitleDelayMs = 0;
+        saveCinemaPrefs();
         if (isUsingMpv()) {
             MpvNative.setDouble(mpvHandle, "sub-delay", 0.0);
         }
@@ -295,6 +346,7 @@ public final class CinemaPlayer {
 
     public synchronized int cycleBilingualMode() {
         subtitleBilingualMode = (subtitleBilingualMode + 1) % 3;
+        saveCinemaPrefs();
         return subtitleBilingualMode;
     }
 
@@ -304,6 +356,7 @@ public final class CinemaPlayer {
 
     public synchronized float cycleSubtitleScale() {
         subtitleSizeIdx = (subtitleSizeIdx + 1) % SUB_SCALE_PRESETS.length;
+        saveCinemaPrefs();
         return getSubtitleScale();
     }
 
@@ -317,6 +370,7 @@ public final class CinemaPlayer {
 
     public synchronized String cycleSubtitleColor() {
         subtitleColorIdx = (subtitleColorIdx + 1) % CinemaSubtitleHelper.COLOR_PRESETS.length;
+        saveCinemaPrefs();
         return getSubtitleColorName();
     }
 
@@ -324,6 +378,7 @@ public final class CinemaPlayer {
 
     public synchronized int adjustSubtitleOffsetY(int deltaPx) {
         subtitleOffsetY = Math.max(-140, Math.min(80, subtitleOffsetY + deltaPx));
+        saveCinemaPrefs();
         return subtitleOffsetY;
     }
 
@@ -485,6 +540,7 @@ public final class CinemaPlayer {
         currentAudioPos = 0;
         currentMpvSubPos = -1;
         externalSubs.clear();
+        activeSubtitleLabel = "";
 
         if (preferredBackend == BACKEND_MPV && MpvNative.isAvailable()) {
             if (tryOpenMpvLocked(uri, url, surface, cb)) {
@@ -642,6 +698,26 @@ public final class CinemaPlayer {
                     mpvSubTracks.add(new SubTrackEntry(id, lbl.toString()));
                 }
             }
+            // Auto-select Chinese subtitle track (or first available track) if none was selected by default
+            if (!mpvSubTracks.isEmpty() && currentMpvSubPos < 0 && externalSubs.isEmpty()) {
+                int bestIdx = 0;
+                for (int i = 0; i < mpvSubTracks.size(); i++) {
+                    String low = mpvSubTracks.get(i).label.toLowerCase(Locale.ROOT);
+                    if (low.contains("zh") || low.contains("chi") || low.contains("chs")
+                            || low.contains("cht") || low.contains("中") || low.contains("简") || low.contains("繁")) {
+                        bestIdx = i;
+                        break;
+                    }
+                }
+                currentMpvSubPos = bestIdx;
+                MpvNative.setString(mpvHandle, "sid", String.valueOf(mpvSubTracks.get(bestIdx).sid));
+            }
+            // Route text subtitles through the 3D-safe VR HUD overlay (prevents 3D SBS/OU half-split!)
+            if (externalSubs.isEmpty() && currentMpvSubPos >= 0 && currentMpvSubPos < mpvSubTracks.size()) {
+                String lbl = mpvSubTracks.get(currentMpvSubPos).label.toLowerCase(Locale.ROOT);
+                boolean isBitmapSub = lbl.contains("pgs") || lbl.contains("dvd_subtitle") || lbl.contains("vobsub") || lbl.contains("hdmv");
+                MpvNative.setFlag(mpvHandle, "sub-visibility", subtitlesEnabled && isBitmapSub);
+            }
         } catch (Throwable t) {
             Log.w(TAG, "parse mpv track-list failed: " + t.getMessage());
         }
@@ -714,6 +790,7 @@ public final class CinemaPlayer {
             player.setOnPreparedListener(mp -> {
                 synchronized (CinemaPlayer.this) {
                     prepared = true;
+                    mediaPlayerBuffering = false;
                     cachedDurationMs = Math.max(0, mp.getDuration());
                     scanMediaPlayerTracksLocked(mp);
                     try { mp.addOnRoutingChangedListener(routingChangedListener, null); } catch (Throwable ignored) {}
@@ -740,11 +817,21 @@ public final class CinemaPlayer {
                     try { actualRoutedDevice = mp.getRoutedDevice(); } catch (Throwable ignored) {}
                     if (cb != null) {
                         String trackNote = audioTracks.size() > 1 ? (" · " + audioTracks.size() + "音轨") : "";
-                        cb.onState("3D 影院播放中 (" + videoW + "x" + videoH + trackNote + resumeTag + ")");
+                        cb.onState("影院播放中 (" + videoW + "x" + videoH + trackNote + resumeTag + ")");
                     }
                 }
             });
+            player.setOnInfoListener((mp, what, extra) -> {
+                if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
+                    mediaPlayerBuffering = true;
+                } else if (what == MediaPlayer.MEDIA_INFO_BUFFERING_END
+                        || what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                    mediaPlayerBuffering = false;
+                }
+                return false;
+            });
             player.setOnErrorListener((mp, what, extra) -> {
+                mediaPlayerBuffering = false;
                 Log.e(TAG, "MediaPlayer error " + what + "/" + extra);
                 if (cb != null) cb.onState("视频解码错误: " + what + "/" + extra + "（建议切换 libmpv 内核）");
                 return true;
@@ -868,25 +955,35 @@ public final class CinemaPlayer {
         currentMpvSubPos = (currentMpvSubPos + 1) % mpvSubTracks.size();
         SubTrackEntry st = mpvSubTracks.get(currentMpvSubPos);
         externalSubs.clear(); // Switch to embedded track
+        activeSubtitleLabel = "内封: " + st.label;
         subtitlesEnabled = true;
         MpvNative.setString(mpvHandle, "sid", String.valueOf(st.sid));
-        MpvNative.setFlag(mpvHandle, "sub-visibility", true);
+        String low = st.label.toLowerCase(Locale.ROOT);
+        boolean isBitmapSub = low.contains("pgs") || low.contains("dvd_subtitle") || low.contains("vobsub") || low.contains("hdmv");
+        MpvNative.setFlag(mpvHandle, "sub-visibility", isBitmapSub);
         return String.format(Locale.ROOT, "已切换内封字幕 %d/%d (%s)",
             currentMpvSubPos + 1, mpvSubTracks.size(), st.label);
     }
 
     public synchronized int loadExternalSrt(Uri srtUri) throws Exception {
+        String name = srtUri != null ? srtUri.getLastPathSegment() : null;
+        if (name != null && name.contains("/")) name = name.substring(name.lastIndexOf('/') + 1);
         try (InputStream in = ctx.getContentResolver().openInputStream(srtUri)) {
             if (in == null) throw new IllegalStateException("无法读取字幕文件");
-            return loadExternalSrt(in);
+            return loadExternalSrt(in, "本地: " + (name != null && !name.isEmpty() ? name : "外挂字幕"));
         }
     }
 
     public synchronized int loadExternalSrt(InputStream in) throws Exception {
+        return loadExternalSrt(in, "外挂字幕");
+    }
+
+    public synchronized int loadExternalSrt(InputStream in, String label) throws Exception {
         if (in == null) throw new IllegalStateException("无法读取字幕流");
         List<CinemaSubtitleHelper.SubCue> parsed = CinemaSubtitleHelper.parseStream(in);
         externalSubs.clear();
         externalSubs.addAll(parsed);
+        activeSubtitleLabel = (label != null && !label.isEmpty()) ? label : "外挂字幕";
         subtitlesEnabled = true;
         if (isUsingMpv()) {
             // Suppress mpv's built-in sub overlay when rendering parsed external text via crisp VR HUD
@@ -895,8 +992,37 @@ public final class CinemaPlayer {
         return parsed.size();
     }
 
+    public synchronized int getEmbeddedSubtitleTrackCount() {
+        return mpvSubTracks.size();
+    }
+
+    public synchronized boolean hasEmbeddedChineseSubtitle() {
+        for (SubTrackEntry st : mpvSubTracks) {
+            String low = st.label.toLowerCase(Locale.ROOT);
+            if (low.contains("zh") || low.contains("chi") || low.contains("chs")
+                    || low.contains("cht") || low.contains("中") || low.contains("简") || low.contains("繁")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public synchronized String getActiveSubtitleSummary() {
+        if (!subtitlesEnabled) return "已关闭";
+        if (!externalSubs.isEmpty()) {
+            return (activeSubtitleLabel.isEmpty() ? "外挂字幕" : activeSubtitleLabel)
+                + " (" + externalSubs.size() + "条)";
+        }
+        if (isUsingMpv() && !mpvSubTracks.isEmpty() && currentMpvSubPos >= 0 && currentMpvSubPos < mpvSubTracks.size()) {
+            return "内封 " + (currentMpvSubPos + 1) + "/" + mpvSubTracks.size()
+                + " " + mpvSubTracks.get(currentMpvSubPos).label;
+        }
+        return "无字幕";
+    }
+
     public synchronized boolean toggleSubtitles() {
         subtitlesEnabled = !subtitlesEnabled;
+        saveCinemaPrefs();
         if (isUsingMpv() && externalSubs.isEmpty()) {
             MpvNative.setFlag(mpvHandle, "sub-visibility", subtitlesEnabled);
         }
@@ -910,6 +1036,7 @@ public final class CinemaPlayer {
     public synchronized boolean hasSubtitles() {
         if (!subtitlesEnabled || !prepared) return false;
         if (!externalSubs.isEmpty()) return true;
+        if (isUsingMpv() && !mpvSubTracks.isEmpty()) return true;
         if (!embeddedSubText.isEmpty()) return true;
         return false;
     }
@@ -919,6 +1046,13 @@ public final class CinemaPlayer {
         if (!externalSubs.isEmpty()) {
             return CinemaSubtitleHelper.lookupAt(externalSubs, pos, subtitleDelayMs, subtitleBilingualMode);
         }
+        if (isUsingMpv() && !mpvSubTracks.isEmpty()) {
+            String raw = MpvNative.getString(mpvHandle, "sub-text");
+            if (raw != null && !raw.trim().isEmpty()) {
+                return CinemaSubtitleHelper.filterBilingual(raw.trim(), subtitleBilingualMode);
+            }
+            return "";
+        }
         return CinemaSubtitleHelper.filterBilingual(embeddedSubText, subtitleBilingualMode);
     }
 
@@ -926,6 +1060,13 @@ public final class CinemaPlayer {
         if (!subtitlesEnabled || !prepared) return "";
         if (!externalSubs.isEmpty()) {
             return getCurrentSubtitleTextAt(getPositionMsLocked());
+        }
+        if (isUsingMpv() && !mpvSubTracks.isEmpty()) {
+            String raw = MpvNative.getString(mpvHandle, "sub-text");
+            if (raw != null && !raw.trim().isEmpty()) {
+                return CinemaSubtitleHelper.filterBilingual(raw.trim(), subtitleBilingualMode);
+            }
+            return "";
         }
         return CinemaSubtitleHelper.filterBilingual(embeddedSubText, subtitleBilingualMode);
     }
@@ -1031,6 +1172,28 @@ public final class CinemaPlayer {
         return target;
     }
 
+    public boolean isPrepared() {
+        return prepared;
+    }
+
+    public synchronized boolean isBuffering() {
+        if (isUsingMpv()) {
+            if (!prepared) return true;
+            return MpvNative.getFlag(mpvHandle, "paused-for-cache", false);
+        }
+        if (player != null) {
+            if (!prepared) return true;
+            return mediaPlayerBuffering;
+        }
+        return false;
+    }
+
+    public synchronized boolean isPaused() {
+        if (!prepared) return false;
+        if (isBuffering()) return false;
+        return !isPlaying();
+    }
+
     public synchronized boolean isPlaying() {
         if (!prepared) return false;
         if (isUsingMpv()) {
@@ -1044,6 +1207,7 @@ public final class CinemaPlayer {
             saveResumePosition(currentMediaKey, getPositionMsLocked(), cachedDurationMs);
         }
         prepared = false;
+        mediaPlayerBuffering = false;
         cachedDurationMs = 0;
         embeddedSubText = "";
         actualRoutedDevice = null;

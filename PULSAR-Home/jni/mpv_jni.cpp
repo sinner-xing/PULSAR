@@ -263,6 +263,9 @@ Java_dev_pulsar_home_MpvNative_nativeCreate(JNIEnv* env, jclass, jobject surface
     gApi.mpv_set_option_string(mpv, "dscale", "bilinear");
     gApi.mpv_set_option_string(mpv, "cscale", "bilinear");
     gApi.mpv_set_option_string(mpv, "dither-depth", "no");
+    // Always fill the SurfaceTexture edge-to-edge; SpatialWindow owns the exact display aspect ratio.
+    // Prevents double-pillarboxing/double-letterboxing on portrait 9:16 gallery videos, 21:9 movies, and 2:1 VR180/360.
+    gApi.mpv_set_option_string(mpv, "keepaspect", "no");
     gApi.mpv_set_option_string(mpv, "ao", "audiotrack,opensles");
     gApi.mpv_set_option_string(mpv, "audio-pitch-correction", "yes");
     gApi.mpv_set_option_string(mpv, "tone-mapping", "bt.2390");
@@ -271,6 +274,8 @@ Java_dev_pulsar_home_MpvNative_nativeCreate(JNIEnv* env, jclass, jobject surface
     gApi.mpv_set_option_string(mpv, "idle", "yes");
     gApi.mpv_set_option_string(mpv, "sub-codepage", "auto");
     gApi.mpv_set_option_string(mpv, "sub-auto", "fuzzy");
+    gApi.mpv_set_option_string(mpv, "sub-fonts-dir", "/system/fonts");
+    gApi.mpv_set_option_string(mpv, "slang", "zh,chi,chs,cht,zh-cn,zh-hans,en");
     gApi.mpv_set_option_string(mpv, "demuxer-max-bytes", "64MiB");
     gApi.mpv_set_option_string(mpv, "demuxer-max-back-bytes", "16MiB");
     gApi.mpv_set_option_string(mpv, "cache", "yes");

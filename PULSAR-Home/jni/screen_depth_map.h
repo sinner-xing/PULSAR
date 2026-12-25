@@ -12,14 +12,19 @@ inline bool depthEligible(int slot, int stereoMode) {
     return slot >= 0 && slot <= 2 && stereoMode == STEREO_2D;
 }
 
+static constexpr float kDepthShiftAt200 = 0.024f;
+
 struct DepthProjection {
     float shift, convergence;
     DepthProjection(int strength, int position)
-        : shift(0.0175f * strength / 200.f), convergence(0.35f - 0.003f * position) {}
+        : shift(kDepthShiftAt200 * strength / 200.f)
+        , convergence(0.50f - 0.010f * position) {}
 
-    // Reserve the largest possible displacement of either eye. A single
-    // scale keeps straight lines straight and never changes with the scene.
-    float inset() const { return shift * std::max(convergence, 1.f - convergence); }
+    // Reserve the largest possible displacement of either eye across z in [0, 1].
+    // A single scale keeps straight lines straight and never changes with the scene.
+    float inset() const {
+        return shift * std::max(std::fabs(convergence), std::fabs(1.f - convergence));
+    }
 };
 
 struct DepthRegion {
@@ -60,7 +65,7 @@ public:
         history.resize(depthN);
         map.resize(depthN);
         // Bound the slope so even the maximum 250% shift has an inverse.
-        const float limit = 0.95f / (0.5f * 0.0175f * 2.5f * depthW * r.scaleX());
+        const float limit = 0.95f / (0.5f * kDepthShiftAt200 * 2.5f * depthW * r.scaleX());
         for (int y = r.y; y < depthH-r.y; ++y) {
             float* row = &history[y*depthW];
             for (int x = r.x; x < depthW-r.x; ++x) {
