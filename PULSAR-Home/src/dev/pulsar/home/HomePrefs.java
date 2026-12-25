@@ -15,6 +15,7 @@ public final class HomePrefs {
     public static final float   DEF_IPD_MM            = 64.0f;
     public static final float   DEF_CENTER_SHIFT      = 0.0f;
     public static final float   DEF_SHARPNESS         = 0.65f;
+    public static final boolean DEF_LOCAL_SR          = false;
     public static final boolean DEF_DISTORTION        = true;
     public static final boolean DEF_STABILIZATION     = true;
     public static final float   DEF_CINEMA_DIM        = 1.0f;
@@ -47,6 +48,7 @@ public final class HomePrefs {
     public float   ipdMm            = DEF_IPD_MM;
     public float   manualCenterShift= DEF_CENTER_SHIFT;
     public float   sharpness        = DEF_SHARPNESS;
+    public boolean localSr          = DEF_LOCAL_SR;
     public boolean enableDistortion = DEF_DISTORTION;
     public boolean stabilization    = DEF_STABILIZATION;
     public float   cinemaDim        = DEF_CINEMA_DIM;
@@ -81,6 +83,7 @@ public final class HomePrefs {
         p.ipdMm             = clamp(sp.getFloat("ipdMm", DEF_IPD_MM), 55f, 80f);
         p.manualCenterShift = clamp(sp.getFloat("manualCenterShift", DEF_CENTER_SHIFT), -0.15f, 0.15f);
         p.sharpness         = clamp(sp.getFloat("sharpness", DEF_SHARPNESS), 0.0f, 1.0f);
+        p.localSr           = sp.getBoolean("localSr", DEF_LOCAL_SR);
         p.enableDistortion  = sp.getBoolean("enableDistortion", DEF_DISTORTION);
         p.stabilization     = sp.getBoolean("stabilization", DEF_STABILIZATION);
         p.cinemaDim         = clamp(sp.getFloat("cinemaDim", DEF_CINEMA_DIM), 0.08f, 1.0f);
@@ -117,6 +120,10 @@ public final class HomePrefs {
         return p;
     }
 
+    static void saveLocalSr(Context ctx, boolean enabled) {
+        ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean("localSr", enabled).apply();
+    }
+
     public static void saveFromService(Context ctx, VrHostService s) {
         if (ctx == null || s == null) return;
         SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
@@ -124,6 +131,7 @@ public final class HomePrefs {
             .putFloat("ipdMm", s.ipdMm)
             .putFloat("manualCenterShift", s.manualCenterShift)
             .putFloat("sharpness", s.sharpness)
+            .putBoolean("localSr", s.localSr)
             .putBoolean("enableDistortion", s.enableDistortion)
             .putBoolean("stabilization", s.stabilizationEnabled)
             .putFloat("cinemaDim", s.cinemaDim)
@@ -158,6 +166,7 @@ public final class HomePrefs {
         s.ipdMm                = p.ipdMm;
         s.manualCenterShift    = p.manualCenterShift;
         s.sharpness            = p.sharpness;
+        s.localSr              = p.localSr;
         s.enableDistortion     = p.enableDistortion;
         s.stabilizationEnabled = p.stabilization;
         s.cinemaDim            = p.cinemaDim;
@@ -193,6 +202,7 @@ public final class HomePrefs {
             s.ipdMm                = DEF_IPD_MM;
             s.manualCenterShift    = DEF_CENTER_SHIFT;
             s.sharpness            = DEF_SHARPNESS;
+            s.localSr              = DEF_LOCAL_SR;
             s.enableDistortion     = DEF_DISTORTION;
             s.stabilizationEnabled = DEF_STABILIZATION;
             s.cinemaDim            = DEF_CINEMA_DIM;
@@ -214,6 +224,7 @@ public final class HomePrefs {
                 .putFloat("ipdMm", DEF_IPD_MM)
                 .putFloat("manualCenterShift", DEF_CENTER_SHIFT)
                 .putFloat("sharpness", DEF_SHARPNESS)
+                .putBoolean("localSr", DEF_LOCAL_SR)
                 .putBoolean("enableDistortion", DEF_DISTORTION)
                 .putBoolean("stabilization", DEF_STABILIZATION)
                 .putFloat("cinemaDim", DEF_CINEMA_DIM)

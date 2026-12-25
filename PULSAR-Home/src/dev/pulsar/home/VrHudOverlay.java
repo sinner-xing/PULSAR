@@ -55,10 +55,25 @@ public final class VrHudOverlay {
         void onTogglePhoneTheaterMode();
 
         void onPlayVideoUri(Uri uri, String title);
-        void onOpenSystemVideoPicker();
+        void onPlayHistoryEntry(CinemaPlaylistStore.HistoryEntry entry);
+        void onPlayLanItem(LanServerConfig server, LanServerConfig.MediaItem item,
+                           List<LanServerConfig.MediaItem> siblings);
+        void onLoadLanSubtitle(LanServerConfig server, LanServerConfig.MediaItem subItem);
+        void onPlayCloudItem(CloudAccountConfig account, LanServerConfig.MediaItem item,
+                             List<LanServerConfig.MediaItem> siblings);
+        void onLoadCloudSubtitle(CloudAccountConfig account, LanServerConfig.MediaItem subItem);
+        void onCinemaStop();
         void onCinemaPlayPause();
+        void onCinemaPrev();
+        void onCinemaNext();
         void onCinemaSeekDelta(int deltaMs);
         void onCinemaSeekFraction(float fraction);
+        void onCinemaCycleSpeed();
+        void onCinemaCycleEq();
+        void onCinemaCycleLoopMode();
+        void onCinemaCycleSleepTimer();
+        void onCinemaCycleAspect();
+        void onCinemaToggleCrop();
         void onCinemaCycleAudioTrack();
         void onCinemaToggleSubtitles();
         void onAdjustVolume(int step);
@@ -83,6 +98,8 @@ public final class VrHudOverlay {
         void onAdjustCurve(float delta);
         void onToggleDistortion();
         void onCycleSharpness();
+        void onToggleLocalSr();
+        void onCycleSubpixel();
         void onDepthMode(int mode);
         void onDepthStrength(int delta);
         void onDepthPosition(int delta);
@@ -108,6 +125,16 @@ public final class VrHudOverlay {
         public String cinemaAudioTrack = "默认音轨";
         public boolean cinemaSubEnabled = true;
         public String cinemaSubtitleText = "";
+        public float cinemaSubScale = 1.0f;
+        public int cinemaSubColor = 0xFFF6FAFF;
+        public int cinemaSubOffsetY = 0;
+        public float cinemaSpeed = 1.0f;
+        public String cinemaEqName = "标准";
+        public String cinemaLoopLabel = "顺序连播";
+        public String cinemaSleepLabel = "关闭";
+        public String cinemaAspectLabel = "默认";
+        public boolean cinemaCropLetterbox = false;
+        public String cinemaBackendLabel = "libmpv";
         public int volumePct = 50;
         public int stereoMode = VrEngineNative.STEREO_2D;
         public boolean swapEyes;
@@ -124,6 +151,8 @@ public final class VrHudOverlay {
         public float screenCurve = 0.35f;
         public int depthMode, depthStrength, depthPosition;
         public String depthSummary = "已关闭";
+        public boolean localSr;
+        public VrHostService.Subpixel subpixel = VrHostService.Subpixel.OFF;
         public float sharpness = HomePrefs.DEF_SHARPNESS;
         public boolean distortion = true;
         public boolean requirePulsar = false;
@@ -175,8 +204,33 @@ public final class VrHudOverlay {
     private static final class VideoEntry {
         final Uri uri;
         final String name;
-        VideoEntry(Uri u, String n) { uri = u; name = n; }
+        final long durationMs;
+        final long sizeBytes;
+        VideoEntry(Uri u, String n, long dur, long sz) {
+            uri = u; name = n; durationMs = dur; sizeBytes = sz;
+        }
     }
+
+    private static final class DirNode {
+        final String idOrPath;
+        final String shareName;
+        final String label;
+        DirNode(String idOrPath, String shareName, String label) {
+            this.idOrPath = idOrPath == null ? "" : idOrPath;
+            this.shareName = shareName == null ? "" : shareName;
+            this.label = label == null ? "" : label;
+        }
+    }
+
+    private static final int CINEMA_TAB_PICKER = 0;
+    private static final int CINEMA_TAB_PLAYER = 1;
+    private static final int CINEMA_TAB_STEREO = 2;
+
+    private static final int SRC_LOCAL   = 0;
+    private static final int SRC_HISTORY = 1;
+    private static final int SRC_LAN     = 2;
+    private static final int SRC_CLOUD   = 3;
+    private static final int PICKER_PAGE_SIZE = 6;
 
     private final Context ctx;
     private final Actions actions;
@@ -186,6 +240,21 @@ public final class VrHudOverlay {
     private volatile int activeDrawer = DRAWER_NONE;
     private volatile boolean collapsed = false;
     private boolean showCtrlGuide = false;
+
+    // Reorganized Cinema Drawer state (Sub-tabs + In-VR Media Picker)
+    private int cinemaSubTab = CINEMA_TAB_PICKER;
+    private int pickerSource = SRC_LOCAL;
+    private int pickerPage = 0;
+    private boolean pickerLoading = false;
+    private String pickerError = "";
+    private final List<CinemaPlaylistStore.HistoryEntry> historyEntries = new ArrayList<>();
+    private final List<LanServerConfig> lanServers = new ArrayList<>();
+    private LanServerConfig activeLanServer = null;
+    private final List<CloudAccountConfig> cloudAccounts = new ArrayList<>();
+    private CloudAccountConfig activeCloudAccount = null;
+    private final java.util.Deque<DirNode> remoteStack = new java.util.ArrayDeque<>();
+    private final List<LanServerConfig.MediaItem> remoteItems = new ArrayList<>();
+    private int remoteLoadSeq = 0;
     private String hoveredId = null;
     private String dwellId = null;
     private long dwellStartMs = 0;
@@ -269,6 +338,9 @@ public final class VrHudOverlay {
             dirty = true;
             return;
         }
+        if (activeDrawer == DRAWER_CINEMA && cinemaSubTab == CINEMA_TAB_PICKER && navigatePickerUp()) {
+            return;
+        }
         if (activeDrawer != DRAWER_NONE) {
             activeDrawer = DRAWER_NONE;
             showCtrlGuide = false;
@@ -305,16 +377,23 @@ public final class VrHudOverlay {
         new Thread(() -> {
             List<VideoEntry> found = new ArrayList<>();
             try {
-                String[] proj = {MediaStore.Video.Media._ID, MediaStore.Video.Media.DISPLAY_NAME};
+                String[] proj = {
+                    MediaStore.Video.Media._ID,
+                    MediaStore.Video.Media.DISPLAY_NAME,
+                    MediaStore.Video.Media.DURATION,
+                    MediaStore.Video.Media.SIZE
+                };
                 try (Cursor c = ctx.getContentResolver().query(
                         MediaStore.Video.Media.EXTERNAL_CONTENT_URI, proj, null, null,
                         MediaStore.Video.Media.DATE_MODIFIED + " DESC")) {
                     if (c != null) {
-                        while (c.moveToNext() && found.size() < 4) {
+                        while (c.moveToNext() && found.size() < 200) {
                             long id = c.getLong(0);
                             String name = c.getString(1);
+                            long dur = c.getLong(2);
+                            long sz = c.getLong(3);
                             Uri uri = Uri.withAppendedPath(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, String.valueOf(id));
-                            found.add(new VideoEntry(uri, name != null ? name : ("视频 #" + id)));
+                            found.add(new VideoEntry(uri, name != null ? name : ("视频 #" + id), dur, sz));
                         }
                     }
                 }
@@ -325,6 +404,103 @@ public final class VrHudOverlay {
                 dirty = true;
             }
         }, "HudVideoScan").start();
+    }
+
+    private void refreshPickerSources() {
+        refreshLocalVideosAsync();
+        historyEntries.clear();
+        historyEntries.addAll(CinemaPlaylistStore.loadHistory(ctx));
+        lanServers.clear();
+        lanServers.addAll(LanServerConfig.Store.loadServers(ctx));
+        cloudAccounts.clear();
+        cloudAccounts.addAll(CloudAccountConfig.loadAll(ctx));
+        dirty = true;
+    }
+
+    private boolean isInsideRemoteDir() {
+        return (pickerSource == SRC_LAN && activeLanServer != null)
+            || (pickerSource == SRC_CLOUD && activeCloudAccount != null);
+    }
+
+    private boolean navigatePickerUp() {
+        if (!isInsideRemoteDir()) return false;
+        if (remoteStack.size() > 1) {
+            remoteStack.pop();
+            pickerPage = 0;
+            loadCurrentRemoteFolderAsync();
+        } else {
+            activeLanServer = null;
+            activeCloudAccount = null;
+            remoteStack.clear();
+            remoteItems.clear();
+            pickerError = "";
+            pickerLoading = false;
+            pickerPage = 0;
+            dirty = true;
+        }
+        return true;
+    }
+
+    private void enterLanServer(LanServerConfig srv) {
+        activeLanServer = srv;
+        activeCloudAccount = null;
+        remoteStack.clear();
+        String rootShare = srv.shareOrPath != null ? srv.shareOrPath : "";
+        String rootPath = LanServerConfig.PROTO_DLNA.equals(srv.protocol) ? "0" : "";
+        remoteStack.push(new DirNode(rootPath, rootShare, srv.displayTitle()));
+        pickerPage = 0;
+        loadCurrentRemoteFolderAsync();
+    }
+
+    private void enterCloudAccount(CloudAccountConfig acc) {
+        activeCloudAccount = acc;
+        activeLanServer = null;
+        remoteStack.clear();
+        remoteStack.push(new DirNode(acc.defaultRootId(), "", acc.displayName));
+        pickerPage = 0;
+        loadCurrentRemoteFolderAsync();
+    }
+
+    private void loadCurrentRemoteFolderAsync() {
+        final int seq = ++remoteLoadSeq;
+        final LanServerConfig srv = activeLanServer;
+        final CloudAccountConfig acc = activeCloudAccount;
+        final DirNode cur = remoteStack.peek();
+        if (cur == null || (srv == null && acc == null)) return;
+        pickerLoading = true;
+        pickerError = "";
+        remoteItems.clear();
+        dirty = true;
+        Thread t = new Thread(() -> {
+            try {
+                List<LanServerConfig.MediaItem> items;
+                if (srv != null) {
+                    items = LanMediaHub.list(srv, cur.shareName, cur.idOrPath);
+                } else {
+                    items = CloudDriveClient.listDirectory(acc, cur.idOrPath);
+                    CloudAccountConfig.upsert(ctx, acc);
+                }
+                synchronized (VrHudOverlay.this) {
+                    if (seq != remoteLoadSeq) return;
+                    remoteItems.clear();
+                    if (items != null) remoteItems.addAll(items);
+                    pickerLoading = false;
+                    pickerError = "";
+                    pickerPage = 0;
+                    dirty = true;
+                }
+            } catch (Throwable e) {
+                synchronized (VrHudOverlay.this) {
+                    if (seq != remoteLoadSeq) return;
+                    remoteItems.clear();
+                    pickerLoading = false;
+                    pickerError = e.getMessage() != null ? e.getMessage() : "读取目录失败";
+                    dirty = true;
+                }
+            }
+        }, "HudRemoteList");
+        t.setDaemon(true);
+        t.start();
     }
 
     /**
@@ -424,8 +600,8 @@ public final class VrHudOverlay {
     public synchronized boolean onClick(float u, float v) {
         float px = u * W;
         float py = v * H;
-        if (!collapsed && activeDrawer == DRAWER_CINEMA && status.cinemaDurMs > 0
-                && cinemaSeekRect.contains(px, py)) {
+        if (!collapsed && activeDrawer == DRAWER_CINEMA && cinemaSubTab == CINEMA_TAB_PLAYER
+                && status.cinemaDurMs > 0 && cinemaSeekRect.contains(px, py)) {
             float frac = Math.max(0f, Math.min(1f, (px - cinemaSeekRect.left) / cinemaSeekRect.width()));
             actions.onCinemaSeekFraction(frac);
             dirty = true;
@@ -453,7 +629,10 @@ public final class VrHudOverlay {
     private void toggleDrawer(int d) {
         activeDrawer = (activeDrawer == d) ? DRAWER_NONE : d;
         showCtrlGuide = false;
-        if (activeDrawer == DRAWER_CINEMA) refreshLocalVideosAsync();
+        if (activeDrawer == DRAWER_CINEMA) {
+            cinemaSubTab = status.cinemaWinVisible ? CINEMA_TAB_PLAYER : CINEMA_TAB_PICKER;
+            refreshPickerSources();
+        }
         dirty = true;
     }
 
@@ -579,54 +758,7 @@ public final class VrHudOverlay {
                 });
             }
         } else if (activeDrawer == DRAWER_CINEMA) {
-            // Row 1 (below interactive seek bar): Playback + Swap Eyes + Audio Track + Subtitles + Dim
-            addRowButtons(206, 74, new String[][]{
-                {"cin_pp", status.cinemaPlaying ? "⏸ 暂停" : "▶ 播放", "影院控制"},
-                {"cin_rw", "⏪ -15秒", "快退"},
-                {"cin_ff", "⏩ +15秒", "快进"},
-                {"cin_swap", status.swapEyes ? "左右眼:互换" : "左右眼:正常", "景深纠偏"},
-                {"cin_aud", "切换音轨", status.cinemaAudioTrack},
-                {"cin_sub", status.cinemaSubEnabled ? "字幕:开" : "字幕:关", "内嵌/SRT"},
-                {"cin_dim", status.cinemaDim ? "暗场:开" : "暗场:关", "压暗环境"}
-            }, new boolean[]{status.cinemaPlaying, false, false, status.swapEyes, false, status.cinemaSubEnabled, status.cinemaDim},
-            new Runnable[]{
-                actions::onCinemaPlayPause,
-                () -> actions.onCinemaSeekDelta(-15000),
-                () -> actions.onCinemaSeekDelta(15000),
-                actions::onToggleSwapEyes,
-                actions::onCinemaCycleAudioTrack,
-                actions::onCinemaToggleSubtitles,
-                actions::onToggleCinemaDim
-            });
-            addStereoRows(false, 288);
-            // Row 3: Up to 3 recent local videos + System Picker + Volume -/+
-            int recentCount = Math.min(3, localVideos.size());
-            int totalSlots = Math.max(1, recentCount) + 3;
-            String[][] vids = new String[totalSlots][];
-            boolean[] vAct = new boolean[totalSlots];
-            Runnable[] vRun = new Runnable[totalSlots];
-            int slotIdx = 0;
-            if (recentCount == 0) {
-                vids[slotIdx] = new String[]{"vid_empty", "暂无相册影片", "点右侧选片"};
-                vRun[slotIdx] = actions::onOpenSystemVideoPicker;
-                slotIdx++;
-            } else {
-                for (int i = 0; i < recentCount; i++) {
-                    final VideoEntry ve = localVideos.get(i);
-                    String shortName = ve.name.length() > 12 ? ve.name.substring(0, 11) + "…" : ve.name;
-                    vids[slotIdx] = new String[]{"vid_" + i, shortName, "点击播放"};
-                    vAct[slotIdx] = ve.name.equals(status.cinemaTitle);
-                    vRun[slotIdx] = () -> { actions.onPlayVideoUri(ve.uri, ve.name); showToast("正在播放: " + shortName); };
-                    slotIdx++;
-                }
-            }
-            vids[slotIdx] = new String[]{"cin_pick", "📂 系统选片", "本地 3D 文件"};
-            vRun[slotIdx++] = actions::onOpenSystemVideoPicker;
-            vids[slotIdx] = new String[]{"cin_vol_m", "🔉 音量 -", status.volumePct + "%"};
-            vRun[slotIdx++] = () -> actions.onAdjustVolume(-1);
-            vids[slotIdx] = new String[]{"cin_vol_p", "🔊 音量 +", "媒体音量"};
-            vRun[slotIdx] = () -> actions.onAdjustVolume(1);
-            addRowButtons(424, 80, vids, vAct, vRun);
+            buildCinemaDrawerLayout();
         } else if (activeDrawer == DRAWER_PC) {
             addRowButtons(252, new String[][]{
                 {"pc_conn", status.pcConnected ? "断开 PC 桌面" : "连接 PC 桌面", status.pcHost + ":" + status.pcPort},
@@ -803,12 +935,17 @@ public final class VrHudOverlay {
                 actions::onToggleAudioOutput
             });
             addRowButtons(384, 92, new String[][]{
+                {"cfg_sr", "局部 AI 超分", status.localSr ? "已开启" : "已关闭"},
+                {"cfg_subpixel", "静态子像素", status.subpixel.label + " · 实验"},
                 {"cfg_reset", "↺ 恢复默认参数", "双击确认 · 保留视角"},
                 {"dbg_toggle", status.debugLogging ? "● 调试日志: 开" : "调试日志: 关", "默认关闭 · 写日志"},
                 {"dbg_mark", "⚑ 标记异常时刻", "在日志中打点"},
                 {"dbg_snap", "📋 导出诊断快照", "含 USB/显示/logcat"}
-            }, new boolean[]{false, status.debugLogging, false, false},
+            }, new boolean[]{status.localSr, status.subpixel != VrHostService.Subpixel.OFF,
+                    false, status.debugLogging, false, false},
             new Runnable[]{
+                actions::onToggleLocalSr,
+                actions::onCycleSubpixel,
                 () -> {
                     long now = System.currentTimeMillis();
                     if (now < resetConfirmUntilMs) {
@@ -827,8 +964,300 @@ public final class VrHudOverlay {
         syncButtonRectsToNative();
     }
 
+    private void buildCinemaDrawerLayout() {
+        // Top-right Sub-Tab Switcher (3 spacious pill tabs right in the Cinema header: y = 92..146)
+        float tabW = 148f, tabGap = 12f, tabY1 = 92f, tabY2 = 146f;
+        float tabX0 = W - 96f - (tabW * 3 + tabGap * 2);
+        String[] tabIds = {"ctab_pick", "ctab_play", "ctab_3d"};
+        String[] tabLabels = {"📂 选片", "🎬 播控", "🥽 3D格式"};
+        for (int i = 0; i < 3; i++) {
+            final int tabIdx = i;
+            float x = tabX0 + i * (tabW + tabGap);
+            buttons.add(new ButtonItem(tabIds[i], tabLabels[i], null,
+                new RectF(x, tabY1, x + tabW, tabY2), cinemaSubTab == i, cinemaSubTab == i,
+                () -> {
+                    cinemaSubTab = tabIdx;
+                    if (tabIdx == CINEMA_TAB_PICKER) refreshPickerSources();
+                    dirty = true;
+                }));
+        }
+
+        if (cinemaSubTab == CINEMA_TAB_PICKER) {
+            buildCinemaPickerLayout();
+        } else if (cinemaSubTab == CINEMA_TAB_STEREO) {
+            addStereoRows(false, 180);
+            addRowButtons(332, 92, new String[][]{
+                {"cin_swap", status.swapEyes ? "左右眼: 互换" : "左右眼: 正常", "纠正景深反了"},
+                {"cin_aspect", "比例: " + status.cinemaAspectLabel, "循环切换画幅"},
+                {"cin_crop", status.cinemaCropLetterbox ? "2.39去黑边: 开" : "2.39去黑边: 关", "宽银幕铺满"},
+                {"cin_center", "◎ 视角居中", "重置巨幕正前方"}
+            }, new boolean[]{status.swapEyes, !"默认".equals(status.cinemaAspectLabel), status.cinemaCropLetterbox, false},
+            new Runnable[]{
+                actions::onToggleSwapEyes,
+                actions::onCinemaCycleAspect,
+                actions::onCinemaToggleCrop,
+                actions::onRecenter
+            });
+        } else {
+            // CINEMA_TAB_PLAYER: Clean 5-button rows (large hit targets, zero clutter!)
+            String spdStr = String.format(Locale.ROOT, "%.2fx", status.cinemaSpeed).replace(".00x", "x").replace("0x", "x");
+            addRowButtons(212, 82, new String[][]{
+                {"cin_prev", "⏮ 上一集", "播放队列"},
+                {"cin_rw", "⏪ -15秒", "快退"},
+                {"cin_pp", status.cinemaPlaying ? "⏸ 暂停" : "▶ 播放", status.cinemaPlaying ? "正在播放" : "点击继续"},
+                {"cin_ff", "⏩ +15秒", "快进"},
+                {"cin_next", "⏭ 下一集", "播放队列"}
+            }, new boolean[]{false, false, status.cinemaPlaying, false, false},
+            new Runnable[]{
+                actions::onCinemaPrev,
+                () -> actions.onCinemaSeekDelta(-15000),
+                actions::onCinemaPlayPause,
+                () -> actions.onCinemaSeekDelta(15000),
+                actions::onCinemaNext
+            });
+
+            addRowButtons(308, 82, new String[][]{
+                {"cin_spd", "倍速 " + spdStr, "0.5x ~ 3.0x"},
+                {"cin_aud", "切换音轨", trimLabel(status.cinemaAudioTrack, 12)},
+                {"cin_sub", status.cinemaSubEnabled ? "字幕: 开" : "字幕: 关", "内封 / 外挂"},
+                {"cin_eq", "音效: " + status.cinemaEqName, "影院均衡器"},
+                {"cin_dim", status.cinemaDim ? "暗场: 开" : "暗场: 关", "压暗环境背景"}
+            }, new boolean[]{Math.abs(status.cinemaSpeed - 1.0f) > 0.05f, false, status.cinemaSubEnabled,
+                !"标准".equals(status.cinemaEqName), status.cinemaDim},
+            new Runnable[]{
+                actions::onCinemaCycleSpeed,
+                actions::onCinemaCycleAudioTrack,
+                actions::onCinemaToggleSubtitles,
+                actions::onCinemaCycleEq,
+                actions::onToggleCinemaDim
+            });
+
+            addRowButtons(404, 82, new String[][]{
+                {"cin_loop", status.cinemaLoopLabel, "循环 / 连播"},
+                {"cin_sleep", "定时: " + status.cinemaSleepLabel, "睡前定时停"},
+                {"cin_vol_m", "🔉 音量 -", status.volumePct + "%"},
+                {"cin_vol_p", "🔊 音量 +", "媒体音量"},
+                {"cin_stop", "⏹ 退出影院", "关闭影院幕布"}
+            }, new boolean[]{false, !"关闭".equals(status.cinemaSleepLabel), false, false, false},
+            new Runnable[]{
+                actions::onCinemaCycleLoopMode,
+                actions::onCinemaCycleSleepTimer,
+                () -> actions.onAdjustVolume(-1),
+                () -> actions.onAdjustVolume(1),
+                () -> {
+                    actions.onCinemaStop();
+                    cinemaSubTab = CINEMA_TAB_PICKER;
+                    dirty = true;
+                }
+            });
+        }
+    }
+
+    private void buildCinemaPickerLayout() {
+        // Row 1 (y = 160..212): 4 Media Sources + optional Up + Refresh
+        float y1 = 160f, bh = 52f;
+        boolean inDir = isInsideRemoteDir();
+        String[][] srcSpec = {
+            {"pk_src_local",   "📱 本地 (" + localVideos.size() + ")"},
+            {"pk_src_hist",    "🕒 历史 (" + historyEntries.size() + ")"},
+            {"pk_src_lan",     "🌐 局域网 (" + lanServers.size() + ")"},
+            {"pk_src_cloud",   "☁ 云盘 (" + cloudAccounts.size() + ")"}
+        };
+        float x = 96f;
+        float srcW = 224f;
+        float gap = 12f;
+        for (int i = 0; i < srcSpec.length; i++) {
+            final int src = i;
+            buttons.add(new ButtonItem(srcSpec[i][0], srcSpec[i][1], null,
+                new RectF(x, y1, x + srcW, y1 + bh), pickerSource == i, false,
+                () -> {
+                    if (pickerSource != src) {
+                        pickerSource = src;
+                        pickerPage = 0;
+                        activeLanServer = null;
+                        activeCloudAccount = null;
+                        remoteStack.clear();
+                        remoteItems.clear();
+                        pickerLoading = false;
+                        pickerError = "";
+                        refreshPickerSources();
+                    } else if (isInsideRemoteDir()) {
+                        activeLanServer = null;
+                        activeCloudAccount = null;
+                        remoteStack.clear();
+                        remoteItems.clear();
+                        pickerPage = 0;
+                        dirty = true;
+                    }
+                }));
+            x += srcW + gap;
+        }
+
+        // Right side of source row: Up (when inside folder) + Refresh
+        float refW = 136f;
+        float refX = W - 96f - refW;
+        buttons.add(new ButtonItem("pk_refresh", "🔄 刷新", null,
+            new RectF(refX, y1, refX + refW, y1 + bh), false, false, () -> {
+                if (isInsideRemoteDir()) loadCurrentRemoteFolderAsync();
+                else refreshPickerSources();
+                showToast("正在刷新片库...");
+            }));
+        if (inDir) {
+            float upW = 148f;
+            float upX = refX - gap - upW;
+            buttons.add(new ButtonItem("pk_up", "⬅ 返回上级", null,
+                new RectF(upX, y1, upX + upW, y1 + bh), false, true, this::navigatePickerUp));
+        }
+
+        // Content Grid (y = 226..442): 2 columns x 3 rows = 6 large cards per page
+        int totalItems = getCurrentPickerItemCount();
+        int totalPages = Math.max(1, (totalItems + PICKER_PAGE_SIZE - 1) / PICKER_PAGE_SIZE);
+        if (pickerPage >= totalPages) pickerPage = totalPages - 1;
+        if (pickerPage < 0) pickerPage = 0;
+
+        if (!pickerLoading && pickerError.isEmpty() && totalItems > 0) {
+            int start = pickerPage * PICKER_PAGE_SIZE;
+            int end = Math.min(totalItems, start + PICKER_PAGE_SIZE);
+            float colGap = 16f, rowGap = 12f;
+            float cardW = (W - 96f * 2 - colGap) / 2f;
+            float cardH = 64f;
+            for (int idx = start; idx < end; idx++) {
+                int slot = idx - start;
+                int col = slot % 2;
+                int row = slot / 2;
+                float cx = 96f + col * (cardW + colGap);
+                float cy = 226f + row * (cardH + rowGap);
+                addPickerItemButton(idx, new RectF(cx, cy, cx + cardW, cy + cardH));
+            }
+        }
+
+        // Bottom Pagination Bar (y = 456..506)
+        float py1 = 456f, py2 = 506f, pBtnW = 176f;
+        if (pickerPage > 0) {
+            buttons.add(new ButtonItem("pk_prev_pg", "◀ 上一页", null,
+                new RectF(96f, py1, 96f + pBtnW, py2), false, false, () -> {
+                    pickerPage = Math.max(0, pickerPage - 1);
+                    dirty = true;
+                }));
+        }
+        if (pickerPage + 1 < totalPages) {
+            buttons.add(new ButtonItem("pk_next_pg", "下一页 ▶", null,
+                new RectF(W - 96f - pBtnW, py1, W - 96f, py2), false, false, () -> {
+                    pickerPage++;
+                    dirty = true;
+                }));
+        }
+    }
+
+    private int getCurrentPickerItemCount() {
+        switch (pickerSource) {
+            case SRC_LOCAL:   return localVideos.size();
+            case SRC_HISTORY: return historyEntries.size();
+            case SRC_LAN:     return activeLanServer != null ? remoteItems.size() : lanServers.size();
+            case SRC_CLOUD:   return activeCloudAccount != null ? remoteItems.size() : cloudAccounts.size();
+            default:          return 0;
+        }
+    }
+
+    private void addPickerItemButton(int index, RectF rect) {
+        if (pickerSource == SRC_LOCAL) {
+            VideoEntry v = localVideos.get(index);
+            String sub = (v.durationMs > 0 ? CinemaPlayer.formatTimeMs((int) v.durationMs) : "本地视频")
+                + (v.sizeBytes > 0 ? (" · " + formatShortSize(v.sizeBytes)) : "");
+            buttons.add(new ButtonItem("pk_loc_" + index, "🎬 " + trimLabel(v.name, 26), sub, rect, false, false, () -> {
+                actions.onPlayVideoUri(v.uri, v.name);
+                cinemaSubTab = CINEMA_TAB_PLAYER;
+                activeDrawer = DRAWER_NONE;
+                dirty = true;
+            }));
+        } else if (pickerSource == SRC_HISTORY) {
+            CinemaPlaylistStore.HistoryEntry h = historyEntries.get(index);
+            buttons.add(new ButtonItem("pk_hist_" + index, "🕒 " + trimLabel(h.title, 26),
+                trimLabel(h.summary, 32), rect, false, false, () -> {
+                    actions.onPlayHistoryEntry(h);
+                    cinemaSubTab = CINEMA_TAB_PLAYER;
+                    activeDrawer = DRAWER_NONE;
+                    dirty = true;
+                }));
+        } else if (pickerSource == SRC_LAN) {
+            if (activeLanServer == null) {
+                LanServerConfig srv = lanServers.get(index);
+                buttons.add(new ButtonItem("pk_srv_" + index,
+                    "🌐 [" + srv.protocolLabel() + "] " + trimLabel(srv.displayTitle(), 20),
+                    trimLabel(srv.endpointSummary(), 34), rect, false, false,
+                    () -> enterLanServer(srv)));
+            } else {
+                addRemoteItemButton(index, rect, true);
+            }
+        } else if (pickerSource == SRC_CLOUD) {
+            if (activeCloudAccount == null) {
+                CloudAccountConfig acc = cloudAccounts.get(index);
+                buttons.add(new ButtonItem("pk_cld_" + index,
+                    "☁ [" + CloudAccountConfig.providerBadge(acc.provider) + "] " + trimLabel(acc.displayName, 20),
+                    acc.summaryLabel() + " · 点击浏览目录", rect, false, false,
+                    () -> enterCloudAccount(acc)));
+            } else {
+                addRemoteItemButton(index, rect, false);
+            }
+        }
+    }
+
+    private void addRemoteItemButton(int index, RectF rect, boolean isLan) {
+        LanServerConfig.MediaItem it = remoteItems.get(index);
+        String icon = it.directory ? "📁 " : (it.isVideo() ? "🎬 " : (it.isSubtitle() ? "💬 " : "📄 "));
+        String sub = it.directory ? "文件夹 · 点击进入"
+            : (it.isVideo() ? ("视频" + (it.sizeBytes > 0 ? (" · " + formatShortSize(it.sizeBytes)) : ""))
+                : (it.isSubtitle() ? "外挂字幕 · 点击加载" : "其他文件"));
+        final List<LanServerConfig.MediaItem> siblingsSnap = new ArrayList<>(remoteItems);
+        buttons.add(new ButtonItem("pk_rem_" + index, icon + trimLabel(it.name, 26), sub, rect, false, false, () -> {
+            if (it.directory) {
+                if (isLan) {
+                    String nextShare = (it.shareName != null && !it.shareName.isEmpty())
+                        ? it.shareName
+                        : (remoteStack.peek() != null ? remoteStack.peek().shareName : "");
+                    remoteStack.push(new DirNode(it.path, nextShare, it.name));
+                } else {
+                    remoteStack.push(new DirNode(it.path, "", it.name));
+                }
+                pickerPage = 0;
+                loadCurrentRemoteFolderAsync();
+            } else if (it.isVideo()) {
+                if (isLan && activeLanServer != null) {
+                    actions.onPlayLanItem(activeLanServer, it, siblingsSnap);
+                } else if (!isLan && activeCloudAccount != null) {
+                    actions.onPlayCloudItem(activeCloudAccount, it, siblingsSnap);
+                }
+                cinemaSubTab = CINEMA_TAB_PLAYER;
+                activeDrawer = DRAWER_NONE;
+                dirty = true;
+            } else if (it.isSubtitle()) {
+                if (isLan && activeLanServer != null) {
+                    actions.onLoadLanSubtitle(activeLanServer, it);
+                } else if (!isLan && activeCloudAccount != null) {
+                    actions.onLoadCloudSubtitle(activeCloudAccount, it);
+                }
+                showToast("正在加载外挂字幕: " + it.name);
+            } else {
+                showToast("暂不支持直接播放此文件类型");
+            }
+        }));
+    }
+
+    private static String trimLabel(String s, int maxChars) {
+        if (s == null) return "";
+        if (s.length() <= maxChars) return s;
+        return s.substring(0, Math.max(1, maxChars - 1)) + "…";
+    }
+
+    private static String formatShortSize(long bytes) {
+        if (bytes < 1024L * 1024L) return String.format(Locale.US, "%.0fKB", bytes / 1024.0);
+        if (bytes < 1024L * 1024L * 1024L) return String.format(Locale.US, "%.0fMB", bytes / (1024.0 * 1024.0));
+        return String.format(Locale.US, "%.2fGB", bytes / (1024.0 * 1024.0 * 1024.0));
+    }
+
     private void syncButtonRectsToNative() {
-        boolean hasSeek = (!collapsed && activeDrawer == DRAWER_CINEMA && status.cinemaDurMs > 0);
+        boolean hasSeek = (!collapsed && activeDrawer == DRAWER_CINEMA
+            && cinemaSubTab == CINEMA_TAB_PLAYER && status.cinemaDurMs > 0);
         int count = buttons.size() + (hasSeek ? 1 : 0);
         float[] rects = new float[count * 4];
         int h = 17;
@@ -974,11 +1403,21 @@ public final class VrHudOverlay {
                         + (status.phoneStereoMode != 0 && VrEngineNative.projectionOf(status.phoneStereoMode) == VrEngineNative.PROJ_FLAT && status.phoneCrop169 ? " · 16:9去黑边" : "");
                     break;
                 case DRAWER_CINEMA: {
-                    String shortT = status.cinemaTitle != null && status.cinemaTitle.length() > 14
-                        ? status.cinemaTitle.substring(0, 13) + "…"
-                        : status.cinemaTitle;
-                    header = "3D 影院 · " + shortT;
-                    sub = "当前 · " + VrEngineNative.stereoShortName(status.stereoMode);
+                    if (cinemaSubTab == CINEMA_TAB_PICKER) {
+                        header = "3D 影院 · 选片库";
+                        sub = "VR 内直接选片 · 支持本地视频、播放历史、局域网与已登录云盘";
+                    } else if (cinemaSubTab == CINEMA_TAB_STEREO) {
+                        header = "3D 影院 · 画面与 3D 格式";
+                        sub = VrEngineNative.stereoShortName(status.stereoMode)
+                            + " · 比例 " + status.cinemaAspectLabel
+                            + (status.cinemaCropLetterbox ? " · 去黑边" : "");
+                    } else {
+                        String shortT = status.cinemaTitle != null && status.cinemaTitle.length() > 16
+                            ? status.cinemaTitle.substring(0, 15) + "…"
+                            : status.cinemaTitle;
+                        header = "3D 影院 · " + shortT;
+                        sub = status.cinemaBackendLabel + " · " + VrEngineNative.stereoShortName(status.stereoMode);
+                    }
                     break;
                 }
                 case DRAWER_PC:
@@ -1031,7 +1470,11 @@ public final class VrHudOverlay {
             c.drawText(sub, 98, 152, pSub);
 
             if (activeDrawer == DRAWER_CINEMA) {
-                drawCinemaSeekBar(c);
+                if (cinemaSubTab == CINEMA_TAB_PLAYER) {
+                    drawCinemaSeekBar(c);
+                } else if (cinemaSubTab == CINEMA_TAB_PICKER) {
+                    drawCinemaPickerOverlayText(c);
+                }
             } else if (activeDrawer == DRAWER_PULSAR && showCtrlGuide) {
                 drawControlGuide(c);
             }
@@ -1045,33 +1488,35 @@ public final class VrHudOverlay {
         pStroke.setStrokeWidth(2.5f);
         c.drawRoundRect(dockBg, 34, 34, pStroke);
 
-        // Floating Status Strip right above Dock (when no drawer open) or top-right of drawer
+        // Floating Status Strip right above Dock (when no drawer open) or top-right of drawer (except Cinema which has sub-tabs there)
         float stripY = activeDrawer == DRAWER_NONE ? 516 : 122;
-        String trackBadge;
-        int badgeCol;
-        if (status.trackingState == 2) { trackBadge = "● PULSAR 6DoF 头+手柄"; badgeCol = 0xFF42F5D8; }
-        else if (status.trackingState == 1) { trackBadge = "● PULSAR 6DoF 头显"; badgeCol = 0xFF42F5D8; }
-        else if (status.trackingState == 3) { trackBadge = "● 等待 PULSAR 6DoF"; badgeCol = 0xFFF5B842; }
-        else { trackBadge = "● CV10 3DoF 模式"; badgeCol = 0xFF60B5FF; }
+        if (activeDrawer != DRAWER_CINEMA) {
+            String trackBadge;
+            int badgeCol;
+            if (status.trackingState == 2) { trackBadge = "● PULSAR 6DoF 头+手柄"; badgeCol = 0xFF42F5D8; }
+            else if (status.trackingState == 1) { trackBadge = "● PULSAR 6DoF 头显"; badgeCol = 0xFF42F5D8; }
+            else if (status.trackingState == 3) { trackBadge = "● 等待 PULSAR 6DoF"; badgeCol = 0xFFF5B842; }
+            else { trackBadge = "● CV10 3DoF 模式"; badgeCol = 0xFF60B5FF; }
 
-        int badgeLock = Math.max(0, Math.min(2, status.cinemaLockMode));
-        String ctrlBadge;
-        if (status.controlMode == VrEngineNative.CTRL_GAZE) ctrlBadge = "注视操作";
-        else if (status.controlMode == VrEngineNative.CTRL_CF20) ctrlBadge = status.cf20Connected ? "CF20已连" : "CF20待连";
-        else if (status.controlMode == VrEngineNative.CTRL_GESTURE) {
-            ctrlBadge = status.gestureConnected
-                ? ("手势(" + (status.gestureHand0Ok ? "L✓" : "L-") + (status.gestureHand1Ok ? "R✓" : "R-") + ")")
-                : "手势待连";
+            int badgeLock = Math.max(0, Math.min(2, status.cinemaLockMode));
+            String ctrlBadge;
+            if (status.controlMode == VrEngineNative.CTRL_GAZE) ctrlBadge = "注视操作";
+            else if (status.controlMode == VrEngineNative.CTRL_CF20) ctrlBadge = status.cf20Connected ? "CF20已连" : "CF20待连";
+            else if (status.controlMode == VrEngineNative.CTRL_GESTURE) {
+                ctrlBadge = status.gestureConnected
+                    ? ("手势(" + (status.gestureHand0Ok ? "L✓" : "L-") + (status.gestureHand1Ok ? "R✓" : "R-") + ")")
+                    : "手势待连";
+            }
+            else ctrlBadge = "6DoF手柄";
+            String rightMeta = trackBadge + "  ·  " + LOCK_NAMES[badgeLock]
+                + "  ·  " + (status.hz90 ? "90Hz" : "70Hz")
+                + "  ·  " + ctrlBadge
+                + "  ·  " + clockFmt.format(new Date(now));
+            pSub.setColor(badgeCol);
+            pSub.setTextSize(21);
+            pSub.setTextAlign(Paint.Align.RIGHT);
+            c.drawText(rightMeta, W - 96, stripY, pSub);
         }
-        else ctrlBadge = "6DoF手柄";
-        String rightMeta = trackBadge + "  ·  " + LOCK_NAMES[badgeLock]
-            + "  ·  " + (status.hz90 ? "90Hz" : "70Hz")
-            + "  ·  " + ctrlBadge
-            + "  ·  " + clockFmt.format(new Date(now));
-        pSub.setColor(badgeCol);
-        pSub.setTextSize(21);
-        pSub.setTextAlign(Paint.Align.RIGHT);
-        c.drawText(rightMeta, W - 96, stripY, pSub);
 
         if (activeDrawer == DRAWER_NONE) {
             pText.setColor(0xFF67EAD2);
@@ -1165,6 +1610,75 @@ public final class VrHudOverlay {
         }
     }
 
+    private void drawCinemaPickerOverlayText(Canvas c) {
+        int totalItems = getCurrentPickerItemCount();
+        int totalPages = Math.max(1, (totalItems + PICKER_PAGE_SIZE - 1) / PICKER_PAGE_SIZE);
+
+        // Center empty/loading/error message when grid has no cards
+        String centerMsg = null;
+        String centerSub = null;
+        if (pickerLoading) {
+            centerMsg = "正在读取目录…";
+            centerSub = "请稍候";
+        } else if (!pickerError.isEmpty()) {
+            centerMsg = "目录读取失败";
+            centerSub = trimLabel(pickerError, 46);
+        } else if (totalItems == 0) {
+            if (pickerSource == SRC_LOCAL) {
+                centerMsg = "未检测到本地视频";
+                centerSub = "请先在手机/平板 APP「影院」授予视频读取权限后点击「刷新」";
+            } else if (pickerSource == SRC_HISTORY) {
+                centerMsg = "暂无播放历史";
+                centerSub = "播放任意本地、局域网或云盘视频后将自动记录在此";
+            } else if (pickerSource == SRC_LAN) {
+                centerMsg = activeLanServer != null ? "此目录为空" : "尚未添加局域网设备";
+                centerSub = activeLanServer != null ? "点击「返回上级」查看其他文件夹"
+                    : "请在手机/平板 APP「影院 → 局域网」添加 SMB / WebDAV / DLNA / FTP";
+            } else {
+                centerMsg = activeCloudAccount != null ? "此云盘文件夹为空" : "尚未登录云盘账号";
+                centerSub = activeCloudAccount != null ? "点击「返回上级」查看其他文件夹"
+                    : "云盘登录请在手机/平板 APP「影院 → 云盘直连」完成，登录后此处自动显示";
+            }
+        }
+        if (centerMsg != null) {
+            RectF box = new RectF(160, 256, W - 160, 412);
+            pFill.setColor(0x88101D33);
+            c.drawRoundRect(box, 22f, 22f, pFill);
+            pStroke.setColor(0x55405C7D);
+            pStroke.setStrokeWidth(2f);
+            c.drawRoundRect(box, 22f, 22f, pStroke);
+            pText.setTextAlign(Paint.Align.CENTER);
+            pText.setColor(0xFFE8F1FF);
+            pText.setTextSize(28f);
+            c.drawText(centerMsg, W * 0.5f, 322f, pText);
+            if (centerSub != null) {
+                pSub.setTextAlign(Paint.Align.CENTER);
+                pSub.setColor(0xFF93AAC8);
+                pSub.setTextSize(21f);
+                c.drawText(centerSub, W * 0.5f, 368f, pSub);
+            }
+        }
+
+        // Bottom status/breadcrumb + page indicator centered between Prev/Next page buttons
+        StringBuilder pathLbl = new StringBuilder();
+        if (isInsideRemoteDir() && !remoteStack.isEmpty()) {
+            List<DirNode> rev = new ArrayList<>(remoteStack);
+            for (int i = rev.size() - 1; i >= 0; i--) {
+                if (pathLbl.length() > 0) pathLbl.append(" / ");
+                pathLbl.append(rev.get(i).label);
+            }
+        } else {
+            String[] srcNames = {"本地视频", "最近播放", "局域网设备", "已登录云盘（APP端管理登录）"};
+            pathLbl.append(srcNames[Math.max(0, Math.min(3, pickerSource))]);
+        }
+        String footer = trimLabel(pathLbl.toString(), 34) + "  ·  第 " + (pickerPage + 1) + "/" + totalPages
+            + " 页（共 " + totalItems + " 项）";
+        pSub.setTextAlign(Paint.Align.CENTER);
+        pSub.setColor(0xFF9DB8D6);
+        pSub.setTextSize(21f);
+        c.drawText(footer, W * 0.5f, 488f, pSub);
+    }
+
     private void drawCinemaSeekBar(Canvas c) {
         String posStr = CinemaPlayer.formatTimeMs(status.cinemaPosMs);
         String durStr = CinemaPlayer.formatTimeMs(status.cinemaDurMs);
@@ -1199,23 +1713,26 @@ public final class VrHudOverlay {
             return;
         }
         String[] lines = status.cinemaSubtitleText.split("\\r?\\n");
-        pText.setTextSize(28);
+        float scale = Math.max(0.75f, Math.min(1.6f, status.cinemaSubScale));
+        float textSize = 28f * scale;
+        pText.setTextSize(textSize);
         pText.setTextAlign(Paint.Align.CENTER);
         float maxW = 0f;
-        int lineCount = Math.min(2, lines.length);
+        int lineCount = Math.min(3, lines.length);
         for (int i = 0; i < lineCount; i++) {
             maxW = Math.max(maxW, pText.measureText(lines[i]));
         }
         if (maxW < 1f) return;
-        float padX = 28f, lineH = 36f;
-        float boxH = lineCount * lineH + 18f;
+        float padX = 28f * scale, lineH = 36f * scale;
+        float boxH = lineCount * lineH + 18f * scale;
         float halfW = Math.min(W * 0.5f - 60f, maxW * 0.5f + padX);
-        RectF bg = new RectF(W * 0.5f - halfW, bottomY - boxH, W * 0.5f + halfW, bottomY);
+        float effBottom = Math.max(boxH + 20f, Math.min(H - 20f, bottomY + status.cinemaSubOffsetY));
+        RectF bg = new RectF(W * 0.5f - halfW, effBottom - boxH, W * 0.5f + halfW, effBottom);
         pFill.setColor(0xB8060B14);
         c.drawRoundRect(bg, 14f, 14f, pFill);
-        pText.setColor(0xFFF6FAFF);
+        pText.setColor(status.cinemaSubColor != 0 ? status.cinemaSubColor : 0xFFF6FAFF);
         for (int i = 0; i < lineCount; i++) {
-            c.drawText(lines[i], W * 0.5f, bg.top + 34f + i * lineH, pText);
+            c.drawText(lines[i], W * 0.5f, bg.top + textSize + 8f + i * lineH, pText);
         }
     }
 
@@ -1267,18 +1784,23 @@ public final class VrHudOverlay {
         pStroke.setStrokeWidth(isHover ? 3.5f : 2.0f);
         c.drawRoundRect(b.rect, 20, 20, pStroke);
 
-        float cx = b.rect.centerX();
-        pText.setTextAlign(Paint.Align.CENTER);
+        boolean compact = b.rect.height() <= 68f;
+        boolean listCard = b.id.startsWith("pk_loc_") || b.id.startsWith("pk_hist_")
+            || b.id.startsWith("pk_srv_") || b.id.startsWith("pk_cld_") || b.id.startsWith("pk_rem_");
+        float tx = listCard ? (b.rect.left + 22f) : b.rect.centerX();
+        pText.setTextAlign(listCard ? Paint.Align.LEFT : Paint.Align.CENTER);
         pText.setColor(isHover ? 0xFFFFFFFF : (b.active ? 0xFF7AF5E2 : 0xFFE8F1FF));
-        pText.setTextSize(b.subtitle != null ? 26 : 27);
-        float ty = b.subtitle != null ? (b.rect.centerY() - 4) : (b.rect.centerY() + 10);
-        c.drawText(b.title, cx, ty, pText);
+        pText.setTextSize(compact ? (b.subtitle != null ? 23 : 24) : (b.subtitle != null ? 26 : 27));
+        float ty = b.subtitle != null
+            ? (b.rect.centerY() - (compact ? 3f : 4f))
+            : (b.rect.centerY() + (compact ? 8f : 10f));
+        c.drawText(b.title, tx, ty, pText);
 
         if (b.subtitle != null) {
-            pSub.setTextAlign(Paint.Align.CENTER);
+            pSub.setTextAlign(listCard ? Paint.Align.LEFT : Paint.Align.CENTER);
             pSub.setColor(isHover ? 0xFFB8F8EC : 0xFF8CA5C4);
-            pSub.setTextSize(19);
-            c.drawText(b.subtitle, cx, b.rect.centerY() + 28, pSub);
+            pSub.setTextSize(compact ? 17 : 19);
+            c.drawText(b.subtitle, tx, b.rect.centerY() + (compact ? 22f : 28f), pSub);
         }
     }
 }

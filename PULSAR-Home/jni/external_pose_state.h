@@ -215,24 +215,47 @@ enum ControlMode : int {
 };
 
 // Monotonic-clock state for the official Huawei CF20 BLE 3DoF controller.
-// Orientation comes directly from the controller's onboard quaternion; yaw is aligned
-// to the current head yaw on first packet and whenever the user recenters the remote.
+// Follows the official Huawei SDK & Launcher architecture (libvrsdk.so Controller::getPose + HVRArmModel):
+// - Pure Y-axis yaw offset (never skews yaw or alters pitch/roll);
+// - Deterministic alignment ONLY on cold/reconnected stream start, display/screen wake, or explicit recenter
+//   (no surprise mid-session idle-wake auto-recenter);
+// - Velocity-gated torso yaw Slerp + elbow/wrist rotation split + elevation arm extension.
 struct Cf20PoseState {
     static constexpr int64_t kTimeoutNs = 1500LL * 1000000LL; // 1.50 s disconnect/expiry
-    static constexpr float kHandRightX = 0.15f;
-    static constexpr float kHandDownY = -0.34f;
-    static constexpr float kElbowBackZ = -0.06f;
-    static constexpr float kForearmLen = 0.34f;
-    static constexpr float kTipUpY = 0.04f;
-    static constexpr float kConvergeYawRad = 0.06401f; // atan2(0.15, 2.34) ≈ +3.67 deg inward left -> x=0 at z=-2.4m
-    static constexpr float kAimPitchRad = 4.0f * DEG2RAD; // +4 deg gentle upward aim
+    static constexpr float kIdleSec = 4.0f;                   // Visual ray fade-out after 4s stillness
+
+    // Official Huawei HVRArmModel kinematics constants (verified from 华为VR桌面.apk.1 & HVRArmModel.cs)
+    static constexpr float kMinAngVelRad = 0.2f;              // rad/s deadzone before torso follows head gaze
+    static constexpr float kGazeFollowDiv = 45.0f;            // (angVel - 0.2) / 45.0
+    static constexpr float kMaxGazeFilter = 0.1f;             // Max per-70Hz-frame slerp weight
+    static constexpr float kMinExtAngleDeg = 0.0f;            // Elevation start for arm extension
+    static constexpr float kMaxExtAngleDeg = 60.0f;           // Elevation saturation for arm extension
+    static constexpr float kExtensionWeight = 0.4f;           // Extra wrist-share weight at full elevation
+    static constexpr float kBaseWristWeight = 0.4f;           // 40%..64% wrist, 60%..36% elbow
+
+    // 1:1 human-meter elbow/wrist anchor (OpenGL -Z forward; proportional to HVRArmModel for 1.65m..3.2m screens)
+    static constexpr float kElbowRestX =  0.195f;
+    static constexpr float kElbowRestY = -0.34f;
+    static constexpr float kElbowRestZ =  0.04f;
+    static constexpr float kForearmLen =  0.28f;
+    static constexpr float kExtOffsetX = -0.08f;
+    static constexpr float kExtOffsetY =  0.12f;
+    static constexpr float kExtOffsetZ = -0.06f;
+    static constexpr float kBeamTipFwdZ = -0.062f;            // Official HVRLinePointer 3DoF nose offset along forward
 
     bool connected = false;
     bool hasOrientation = false;
-    bool pendingWearAlign = false;
+    bool pendingAlign = false;       // Armed ONLY on stream start, timeout reconnect, or display/screen wake
+    bool hasPrevRawQ = false;
+    bool leftHanded = false;
+    float idleSec = 0.0f;            // Visual fade timer ONLY (never modifies yawOffsetRad)
     int64_t lastHostNs = 0;
     Quat rawQ = Quat::identity();
+    Quat prevRawQ = Quat::identity();
     float yawOffsetRad = 0.0f;
+    float torsoYawRad = 0.0f;
+    Vec3 elbowOffsetFromHead{kElbowRestX, kElbowRestY, kElbowRestZ};
+    Vec3 wristOffsetFromHead{kElbowRestX, kElbowRestY, kElbowRestZ - kForearmLen};
 
     static float wrapAnglePi(float a) {
         while (a > PI) a -= 2.0f * PI;
@@ -245,51 +268,175 @@ struct Cf20PoseState {
         return (nowNs - lastNs) < kTimeoutNs;
     }
 
-    static Vec3 virtualHandOrigin(const Vec3& headP, float headYawRad, const Quat& ctrlWorldQ) {
-        Quat headYawQ = Quat::fromAxisAngle({0.0f, 1.0f, 0.0f}, headYawRad);
-        Vec3 elbow = headP + headYawQ.rotate({kHandRightX, kHandDownY, kElbowBackZ});
-        return elbow + ctrlWorldQ.rotate({0.0f, kTipUpY, -kForearmLen});
+    // Pole-safe horizontal yaw around world +Y: remains well-defined even when looking straight up (reclined) or down.
+    static float safeYaw(const Quat& q, float fallbackYaw = 0.0f) {
+        const Vec3 fwd = q.rotate({0.0f, 0.0f, -1.0f});
+        if (fwd.x * fwd.x + fwd.z * fwd.z > 0.04f) {
+            return std::atan2(-fwd.x, -fwd.z);
+        }
+        const Vec3 up = q.rotate({0.0f, 1.0f, 0.0f});
+        const Vec3 ref = (fwd.y >= 0.0f) ? (-up) : up;
+        if (ref.x * ref.x + ref.z * ref.z > 1e-4f) {
+            return std::atan2(-ref.x, -ref.z);
+        }
+        return fallbackYaw;
     }
 
-    void feed(int64_t nowNs, const Quat& q, float headYawRad, bool headOnDesk = false) {
+    static float quatAngleRad(const Quat& a, const Quat& b) {
+        float d = std::fabs(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w);
+        d = std::max(0.0f, std::min(1.0f, d));
+        return 2.0f * std::acos(d);
+    }
+
+    static Quat fromToRotation(const Vec3& a, const Vec3& b) {
+        const float d = std::max(-1.0f, std::min(1.0f, a.dot(b)));
+        if (d > 0.999999f) return Quat::identity();
+        if (d < -0.999999f) {
+            Vec3 ortho = Vec3{0.0f, 1.0f, 0.0f}.cross(a);
+            if (ortho.len2() < 1e-4f) ortho = Vec3{1.0f, 0.0f, 0.0f}.cross(a);
+            return Quat::fromAxisAngle(ortho, PI);
+        }
+        const Vec3 c = a.cross(b);
+        return Quat{c.x, c.y, c.z, 1.0f + d}.normalized();
+    }
+
+    void updateArmPose() {
+        const float handSign = leftHanded ? -1.0f : 1.0f;
+        const Quat shoulderQ = Quat::fromAxisAngle({0.0f, 1.0f, 0.0f}, torsoYawRad);
+        const Quat ctrlWorldQ = worldOrientation();
+        const Quat ctrlRelQ = (shoulderQ.conj() * ctrlWorldQ).normalized();
+        const Vec3 ctrlFwd = ctrlRelQ.rotate({0.0f, 0.0f, -1.0f}).normalized();
+
+        const float pitchDeg = std::asin(std::max(-1.0f, std::min(1.0f, ctrlFwd.y))) / DEG2RAD;
+        const float extRatio = std::max(0.0f, std::min(1.0f,
+            (pitchDeg - kMinExtAngleDeg) / (kMaxExtAngleDeg - kMinExtAngleDeg)));
+
+        const Quat xyRot = fromToRotation({0.0f, 0.0f, -1.0f}, ctrlFwd);
+        const float totalAngleDeg = quatAngleRad(Quat::identity(), xyRot) / DEG2RAD;
+        const float r = totalAngleDeg / 180.0f;
+        const float r2 = r * r;
+        const float lerpSuppression = 1.0f - (r2 * r2 * r2);
+        const float wristWeight = lerpSuppression * (kBaseWristWeight + (1.0f - kBaseWristWeight) * extRatio * kExtensionWeight);
+        const Quat lerpRot = Quat::slerp(Quat::identity(), xyRot, wristWeight);
+
+        const Quat elbowRot = (shoulderQ * lerpRot.conj() * ctrlRelQ).normalized();
+        const Vec3 elbowLocal{
+            (kElbowRestX + kExtOffsetX * extRatio) * handSign,
+            kElbowRestY + kExtOffsetY * extRatio,
+            kElbowRestZ + kExtOffsetZ * extRatio
+        };
+        elbowOffsetFromHead = shoulderQ.rotate(elbowLocal);
+        wristOffsetFromHead = elbowOffsetFromHead + elbowRot.rotate({0.0f, 0.0f, -kForearmLen});
+    }
+
+    Vec3 wristOrigin(const Vec3& headP) const {
+        return headP + wristOffsetFromHead;
+    }
+
+    Vec3 beamTipOrigin(const Vec3& headP) const {
+        return wristOrigin(headP) + worldOrientation().rotate({0.0f, 0.0f, kBeamTipFwdZ});
+    }
+
+    void feed(int64_t nowNs, const Quat& q, const Quat& headQ) {
+        const bool wasLive = isLive(nowNs);
         rawQ = q.normalized();
-        if (!hasOrientation) {
-            yawOffsetRad = wrapAnglePi(headYawRad + kConvergeYawRad - rawQ.yaw());
+        if (!wasLive) {
             hasOrientation = true;
-            pendingWearAlign = headOnDesk;
+            hasPrevRawQ = false;
+            // Provisional alignment using cached head pose so early button clicks work before first rendered frame.
+            recenterToHead(headQ);
+            pendingAlign = true;
+        } else {
+            updateArmPose();
         }
         lastHostNs = nowNs;
         connected = true;
     }
 
+    void feed(int64_t nowNs, const Quat& q, float headYawRad) {
+        feed(nowNs, q, Quat::fromAxisAngle({0.0f, 1.0f, 0.0f}, headYawRad));
+    }
+
+    void resetActivity() {
+        idleSec = 0.0f;
+        prevRawQ = rawQ;
+        hasPrevRawQ = hasOrientation;
+    }
+
+    void requestWakeAlign() {
+        pendingAlign = true;
+    }
+
     void recenterToHeadYaw(float headYawRad) {
         if (hasOrientation) {
-            yawOffsetRad = wrapAnglePi(headYawRad + kConvergeYawRad - rawQ.yaw());
+            const float ctrlYaw = safeYaw(rawQ, 0.0f);
+            yawOffsetRad = wrapAnglePi(headYawRad - ctrlYaw);
         }
-        pendingWearAlign = false;
+        torsoYawRad = wrapAnglePi(headYawRad);
+        pendingAlign = false;
+        resetActivity();
+        updateArmPose();
+    }
+
+    void recenterToHead(const Quat& headQ) {
+        recenterToHeadYaw(safeYaw(headQ, torsoYawRad));
+    }
+
+    bool alignIfPending(const Quat& headQ) {
+        if (!pendingAlign || !hasOrientation) return false;
+        recenterToHead(headQ);
+        return true;
+    }
+
+    void updateArmAndActivity(float dtSec, const Quat& headQ, bool interacting) {
+        float angVelRad = 0.0f;
+        if (hasPrevRawQ && dtSec > 0.0005f) {
+            // Measure physical remote rotation only; gimbal yaw deltas never trigger torso follow or idle wake.
+            angVelRad = quatAngleRad(prevRawQ, rawQ) / dtSec;
+        }
+        prevRawQ = rawQ;
+        hasPrevRawQ = hasOrientation;
+
+        if (interacting || angVelRad > 1.5f * DEG2RAD) {
+            idleSec = 0.0f;
+        } else if (dtSec > 0.0f) {
+            idleSec = std::min(kIdleSec, idleSec + dtSec);
+        }
+
+        // Official Huawei HVRArmModel::UpdateShoulderDirection (velocity-gated torso yaw follow)
+        if (dtSec > 0.0005f && angVelRad > kMinAngVelRad) {
+            const float gazeFilter = std::max(0.0f, std::min(kMaxGazeFilter, (angVelRad - kMinAngVelRad) / kGazeFollowDiv));
+            const float frameScale = std::max(0.25f, std::min(2.5f, dtSec * 70.0f));
+            const float t = std::min(kMaxGazeFilter, gazeFilter * frameScale);
+            if (t > 0.0f) {
+                const float gazeYaw = safeYaw(headQ, torsoYawRad);
+                const float diff = wrapAnglePi(gazeYaw - torsoYawRad);
+                torsoYawRad = wrapAnglePi(torsoYawRad + diff * t);
+            }
+        }
+        updateArmPose();
     }
 
     void applyYawDelta(float deltaRad) {
         if (hasOrientation) {
             yawOffsetRad = wrapAnglePi(yawOffsetRad + deltaRad);
+            torsoYawRad = wrapAnglePi(torsoYawRad + deltaRad);
+            updateArmPose();
         }
-    }
-
-    bool maybeCompleteWearAlign(float headYawRad, float headPitchDeg) {
-        if (hasOrientation && pendingWearAlign && std::fabs(headPitchDeg) < 35.0f) {
-            recenterToHeadYaw(headYawRad);
-            return true;
-        }
-        return false;
     }
 
     void disconnect() {
         connected = false;
         hasOrientation = false;
-        pendingWearAlign = false;
+        pendingAlign = false;
+        hasPrevRawQ = false;
         lastHostNs = 0;
         rawQ = Quat::identity();
+        prevRawQ = Quat::identity();
         yawOffsetRad = 0.0f;
+        torsoYawRad = 0.0f;
+        idleSec = 0.0f;
+        updateArmPose();
     }
 
     bool isLive(int64_t nowNs) const {
@@ -297,8 +444,7 @@ struct Cf20PoseState {
     }
 
     Quat worldOrientation() const {
-        return (Quat::fromAxisAngle({0, 1, 0}, yawOffsetRad) * rawQ
-              * Quat::fromAxisAngle({1, 0, 0}, kAimPitchRad)).normalized();
+        return (Quat::fromAxisAngle({0.0f, 1.0f, 0.0f}, yawOffsetRad) * rawQ).normalized();
     }
 };
 

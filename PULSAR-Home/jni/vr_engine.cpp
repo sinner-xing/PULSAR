@@ -43,6 +43,7 @@ typedef EGLBoolean (EGLAPIENTRYP PFNEGLGETFRAMETIMESTAMPSANDROIDPROC)(EGLDisplay
 #include "controller_model.h"
 #include "cv10_optics.h"
 #include "fsr1.h"
+#include "local_sr.h"
 #include "external_pose_state.h"
 #include "gesture_state.h"
 #include "imu_fusion.h"
@@ -337,9 +338,11 @@ layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec2 aUv;
 uniform mat4 uMVP;
 out vec2 vUv;
+out vec3 vViewRay;
 void main() {
     vUv = aUv;
     gl_Position = uMVP * vec4(aPos, 1.0);
+    vViewRay = vec3(gl_Position.xy * 1.0913084, gl_Position.w);
 }
 )GLSL";
 
@@ -352,6 +355,8 @@ static constexpr const char* kWinFrag = R"GLSL(
 in vec2 vUv;
 out vec4 fragColor;
 
+in vec3 vViewRay;
+uniform bool uSrCast;
 uniform float uSharpness;
 uniform int uHasFrame;
 uniform int uStereoMode; // 0..4=Flat, 5/8/9=VR180 Equirect, 6/7/10=VR360 Equirect, 11..13=Fisheye180, 14..16=EAC360
@@ -487,6 +492,12 @@ void main() {
                 vec2 b = (0.375*dy - 0.125*dx) * uTexSize;
                 tex.rgb = 0.25 * (easuLoad(q+a,lo,hi) + easuLoad(q-a,lo,hi)
                                 + easuLoad(q+b,lo,hi) + easuLoad(q-b,lo,hi));
+            }
+            if (uLocalSr && uIsHud == 0) {
+                bool wrapX = uStereoMode == 6 || uStereoMode == 7 || uStereoMode == 10;
+                float detail = srDetail(uTexMat, uTexSize, sampleUv, lower, upper,
+                    wrapX, uSrCast, false, footprint, vViewRay.xy / vViewRay.z, tex.rgb);
+                tex.rgb = clamp(tex.rgb + detail, 0.0, 1.0);
             }
         }
     } else if (uIsHud != 0) {
@@ -899,9 +910,56 @@ public:
     ScreenDepth depth;
     int presentedDepthSlot = -1;
     float presentedDepthInset = 0.f;
-    GLuint probeProgram = 0, probeFbo = 0;
-    // Inspect the unprojected OES frame only on source/projection changes.
-    bool readStereoProbe(int slot, uint8_t* rgba) {
+    GLuint probeProgram = 0, sizeProgram = 0, probeFbo = 0;
+    GLuint panelProgram = 0;
+    // Diagnostic only. Pixel coordinates must not pass through the lens warp or the video filter.
+    bool drawPanelChart() {
+        EGLint width, height;
+        if (!eglQuerySurface(eglDisplay, eglSurface, EGL_WIDTH, &width) ||
+            !eglQuerySurface(eglDisplay, eglSurface, EGL_HEIGHT, &height) ||
+            width != 3200 || height != 1600) return false;
+        if (!panelProgram) {
+            panelProgram = linkProgram(kWarpVertShader, R"GLSL(#version 300 es
+precision highp float;
+out vec4 color;
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy) % 1600 - 800;
+    vec3 rgb = vec3(0.0);
+    if (abs(p.x) < 320 && abs(p.y) < 320) {
+        if (p.y >= 80) {
+            int line = p.x < 0 ? p.x : p.y;
+            rgb = vec3(float((line + (abs(p.x) / 80)) & 1));
+        } else if (p.y >= -80) {
+            rgb = p.x < -160 ? vec3(1,0,0) : p.x < 0 ? vec3(0,1,0)
+                : p.x < 160 ? vec3(0,0,1) : vec3(1);
+        } else {
+            int line = (p.x < 0 ? p.x : p.y) & 15;
+            rgb = vec3(line == 0, line == 4, line == 8);
+        }
+    }
+    color = vec4(rgb, 1.0);
+}
+)GLSL");
+            GLint linked = 0;
+            glGetProgramiv(panelProgram, GL_LINK_STATUS, &linked);
+            if (!linked) {
+                glDeleteProgram(panelProgram);
+                panelProgram = 0;
+                return false;
+            }
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, width, height);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_BLEND);
+        glUseProgram(panelProgram);
+        glBindVertexArray(vaoEmpty);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindVertexArray(0);
+        return glGetError() == GL_NO_ERROR && eglSwapBuffers(eglDisplay, eglSurface) == EGL_TRUE;
+    }
+    // Read a 64x64 stereo probe or a single RGBA8 pixel encoding the OES dimensions.
+    bool readOesProbe(int slot, uint8_t* rgba, bool sizeOnly) {
         GLuint texture;
         float matrix[16];
         {
@@ -910,15 +968,29 @@ public:
             texture = windows[slot].oesTexId;
             std::memcpy(matrix, texMats[slot], sizeof(matrix));
         }
-        if (!probeProgram) {
-            probeProgram = linkProgram(kWarpVertShader, kDepthCapture);
+        // Read the latched texture, independent of player metadata and producer defaults.
+        static constexpr const char* sizeFrag = R"GLSL(#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+uniform highp samplerExternalOES uSource;
+out vec4 color;
+void main() {
+    highp ivec2 s = textureSize(uSource, 0);
+    color = vec4(s & 255, s >> 8) / 255.0;
+}
+)GLSL";
+        GLuint& program = sizeOnly ? sizeProgram : probeProgram;
+        if (!program) {
+            program = linkProgram(kWarpVertShader, sizeOnly ? sizeFrag : kDepthCapture);
             GLint linked = 0;
-            glGetProgramiv(probeProgram, GL_LINK_STATUS, &linked);
+            glGetProgramiv(program, GL_LINK_STATUS, &linked);
             if (!linked) {
-                glDeleteProgram(probeProgram);
-                probeProgram = 0;
+                glDeleteProgram(program);
+                program = 0;
                 return false;
             }
+        }
+        if (!probeFbo) {
             glGenFramebuffers(1, &probeFbo);
             glBindFramebuffer(GL_FRAMEBUFFER, probeFbo);
             GLuint color;
@@ -934,19 +1006,22 @@ public:
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             return false;
         }
-        glViewport(0, 0, 64, 64);
+        const int edge = sizeOnly ? 1 : 64;
+        glViewport(0, 0, edge, edge);
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_BLEND);
-        glUseProgram(probeProgram);
+        glUseProgram(program);
         glActiveTexture(GL_TEXTURE2);
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, texture);
-        glUniform1i(glGetUniformLocation(probeProgram, "uSource"), 2);
-        glUniformMatrix4fv(glGetUniformLocation(probeProgram, "uMatrix"), 1, GL_FALSE, matrix);
-        glUniform4f(glGetUniformLocation(probeProgram, "uCrop"), 0, 0, 1, 1);
-        glUniform2f(glGetUniformLocation(probeProgram, "uScale"), 1, 1);
+        glUniform1i(glGetUniformLocation(program, "uSource"), 2);
+        if (!sizeOnly) {
+            glUniformMatrix4fv(glGetUniformLocation(program, "uMatrix"), 1, GL_FALSE, matrix);
+            glUniform4f(glGetUniformLocation(program, "uCrop"), 0, 0, 1, 1);
+            glUniform2f(glGetUniformLocation(program, "uScale"), 1, 1);
+        }
         glBindVertexArray(vaoEmpty);
         glDrawArrays(GL_TRIANGLES, 0, 3);
-        glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        glReadPixels(0, 0, edge, edge, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         return glGetError() == GL_NO_ERROR;
     }
@@ -1001,6 +1076,7 @@ public:
     struct { GLint uVP = -1, uTime = -1, uDim = -1; } locDome;
     struct { GLint uVP = -1, uDim = -1, uTime = -1; } locFloor;
     struct {
+        GLint uLocalSr = -1, uSrCast = -1;
         GLint uSharpness = -1, uMVP = -1, uTexMat = -1, uHasFrame = -1, uStereoMode = -1, uEye = -1;
         GLint uTexSize = -1, uUvCrop = -1, uHoverAlpha = -1, uAspect = -1, uHitUv = -1;
         GLint uIsHud = -1, uTime = -1, uGrabbed = -1, uDim = -1, uTex = -1;
@@ -1026,7 +1102,8 @@ public:
     bool ctrlPreviewEnabled = false;
     bool ctrlPreviewShowHand = false;
     struct {
-        GLint uLeftEye = -1, uRightEye = -1, uDist = -1, uDisp = -1;
+        GLint uEyeTex = -1, uEye = -1, uDist = -1, uDisp = -1;
+        GLint uLocalSr = -1, uSubpixelShift = -1;
         GLint uCenterShift = -1, uSharpness = -1, uDim = -1, uEnableDistort = -1, uCv10Rotate = -1;
         GLint uHasSecondaryWin = -1, uHasEyeFg = -1, uTimewarpMat = -1;
         GLint uScreenDepth = -1, uDepthParams = -1, uDepthInset = -1;
@@ -1063,12 +1140,8 @@ public:
     bool cf20PressHasPhoneEnd = false;
     HandHit cf20LiveHit;
     float cf20StickY = 0.0f;
-    float cf20IdleSec = 0.0f;
     bool cf20PrimaryHeld = false;
-    Vec3 prevCf20Dir{0.0f, 0.0f, -1.0f};
-    bool hasPrevCf20Dir = false;
     float lastHeadYawRad = 0.0f;
-    float lastHeadPitchDeg = 0.0f;
     float prevGimbalYawDeg = 0.0f;
     bool hasPrevGimbalYaw = false;
     Quat lastHeadQ = Quat::identity();
@@ -1263,7 +1336,7 @@ public:
     }
 
     bool isHudButtonAtLocked(float u, float v) const {
-        if (hudCollapsed) return true; // Collapsed HUD pill is strictly a click button
+        if (hudCollapsed) return false; // Collapsed HUD expand pill supports tap-to-expand and press-drag-to-move
         if (hudButtonRects.empty()) return true; // Safe default until first HUD layout sync
         for (const auto& r : hudButtonRects) {
             if (r.contains(u, v)) return true;
@@ -1334,9 +1407,8 @@ public:
         gesturePressHasPhoneEnd[0] = gesturePressHasPhoneEnd[1] = false;
         cf20LiveHit = HandHit{};
         cf20StickY = 0.0f;
-        cf20IdleSec = 0.0f;
+        cf20Pose.resetActivity();
         cf20PrimaryHeld = false;
-        hasPrevCf20Dir = false;
         handLiveHit[0] = HandHit{};
         handLiveHit[1] = HandHit{};
         hasPrevHandRay[0] = hasPrevHandRay[1] = false;
@@ -1350,7 +1422,7 @@ public:
 
     int findCf20CornerSlotLocked(int64_t nowNs) const {
         (void)nowNs;
-        if (grabHand == kGrabHandCf20 && grabSlot >= 0 && grabSlot < kSlotHud && grabIsResize && windows[grabSlot].visible) {
+        if (grabHand == kGrabHandCf20 && grabSlot >= 0 && grabSlot < kSlotHud && windows[grabSlot].visible) {
             return grabSlot;
         }
         return -1;
@@ -1387,9 +1459,9 @@ public:
         }
         Vec3 hp = (cinemaLockMode == kLockFixed0Dof) ? Vec3{0, 0, 0} : lastHeadP;
         Quat cf20Q = cf20Pose.worldOrientation();
-        Vec3 orig = Cf20PoseState::virtualHandOrigin(hp, lastHeadYawRad, cf20Q);
+        Vec3 orig = cf20Pose.wristOrigin(hp);
         Vec3 dir = cf20Q.rotate({0, 0, -1}).normalized();
-        cf20IdleSec = 0.0f;
+        cf20Pose.resetActivity();
         cf20PrimaryHeld = pressed;
         HandHit hit{};
         castRayLocked(orig, dir, hp, hit.slot, hit.u, hit.v, hit.worldHit);
@@ -2245,10 +2317,13 @@ public:
         progDome  = linkProgram(kDomeVert,  kDomeFrag);
         progFloor = linkProgram(kFloorVert, kFloorFrag);
         const std::string easuShader = std::string(kFsrHeader) + kEasu;
-        progWin   = linkProgram(kWinVert, (easuShader + kWinFrag).c_str());
+        progWin   = linkProgram(kWinVert, (easuShader + "#define SR_SOURCE uTex\n" + kLocalSr + kWinFrag).c_str());
         progRay   = linkProgram(kRayVert,   kRayFrag);
         progModel = linkProgram(kModelVert, kModelFrag);
-        progWarp  = linkProgram(kWarpVertShader, (std::string(kFsrHeader) + kRcas + kWarpFragShader).c_str());
+        const std::string warpShader = std::string(kFsrHeader) + kRcas
+            + "uniform highp samplerExternalOES uDirectTex;\n#define SR_SOURCE uDirectTex\n"
+            + kLocalSr + kWarpFragShader;
+        progWarp  = linkProgram(kWarpVertShader, warpShader.c_str());
         easu.program = linkProgram(kWarpVertShader, (easuShader + kDirectEasu).c_str());
         for (GLuint p : {progWin, progWarp, easu.program}) {
             GLint linked = 0;
@@ -2268,6 +2343,10 @@ public:
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        locWin.uLocalSr = glGetUniformLocation(progWin, "uLocalSr");
+        locWin.uSrCast = glGetUniformLocation(progWin, "uSrCast");
+        locWarp.uLocalSr = glGetUniformLocation(progWarp, "uLocalSr");
+        locWarp.uSubpixelShift = glGetUniformLocation(progWarp, "uSubpixelShift");
         locWin.uSharpness = glGetUniformLocation(progWin, "uSharpness");
         locWarp.uEasuTex = glGetUniformLocation(progWarp, "uEasuTex");
         locWarp.uEasuActive = glGetUniformLocation(progWarp, "uEasuActive");
@@ -2306,8 +2385,8 @@ public:
         locModel.uUseTex = glGetUniformLocation(progModel, "uUseTex");
         locModel.uTint   = glGetUniformLocation(progModel, "uTint");
 
-        locWarp.uLeftEye          = glGetUniformLocation(progWarp, "uLeftEye");
-        locWarp.uRightEye         = glGetUniformLocation(progWarp, "uRightEye");
+        locWarp.uEyeTex           = glGetUniformLocation(progWarp, "uEyeTex");
+        locWarp.uEye              = glGetUniformLocation(progWarp, "uEye");
         locWarp.uDist             = glGetUniformLocation(progWarp, "uDist");
         locWarp.uDisp             = glGetUniformLocation(progWarp, "uDisp");
         locWarp.uCenterShift      = glGetUniformLocation(progWarp, "uCenterShift");
@@ -2785,7 +2864,7 @@ public:
 
     void drawWindowMesh(int slot, const SpatialWindow& win, const float texMat[16],
                         const Mat4& vp, const Vec3& headPos, int eye,
-                        float hudAlpha, float contentAlpha, float tSec, float dimVal, float sharpness) {
+                        float hudAlpha, float contentAlpha, float tSec, float dimVal, const Cv10Optics& viewOptics) {
         if (!win.visible) return;
         ensureWindowMesh(slot, win);
         const bool isSphere = isSphereStereoMode(win.stereoMode);
@@ -2811,7 +2890,9 @@ public:
         glUniform1f(locWin.uTime, tSec);
         glUniform1f(locWin.uGrabbed, win.resizing ? (2.0f + static_cast<float>(std::max(0, win.resizeCorner))) : (win.grabbed ? 1.0f : 0.0f));
         glUniform1f(locWin.uDim, dimVal);
-        glUniform1f(locWin.uSharpness, sharpness);
+        glUniform1f(locWin.uSharpness, viewOptics.sharpness);
+        glUniform1i(locWin.uLocalSr, viewOptics.localSr && !win.isHud);
+        glUniform1i(locWin.uSrCast, slot == 0 || slot == 2);
 
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, win.oesTexId);
@@ -2939,10 +3020,6 @@ public:
             lastHeadQ = headQ;
             lastHeadP = headP;
             lastHeadYawRad = headQ.yaw();
-            {
-                Vec3 hFwd = headQ.rotate({0, 0, -1});
-                lastHeadPitchDeg = std::asin(std::max(-1.0f, std::min(1.0f, hFwd.y))) / DEG2RAD;
-            }
 
             // RayNeo / XREAL-grade 2nd-order critically-damped Smooth Follow Gimbal (runs ONLY in kLockGimbal!)
             // - 6.5 deg gentle feathered deadzone eats unconscious watching micro-movements
@@ -2977,15 +3054,13 @@ public:
                 }
             }
 
-            // Keep CF20 ray aligned after desk-down cold connect and synchronized with Gimbal follow yaw
-            if (cf20Pose.isLive(frameStartNs)) {
-                if (std::fabs(lastHeadPitchDeg) > 55.0f) {
-                    cf20Pose.pendingWearAlign = true;
-                } else {
-                    cf20Pose.maybeCompleteWearAlign(lastHeadYawRad, lastHeadPitchDeg);
-                }
+            // A BLE notification can arrive between frameStartNs and acquiring stateMu.
+            const bool cf20Live = controlMode == CTRL_CF20 && cf20Pose.isLive(ExternalPoseState::monotonicNowNs());
+            if (cf20Live) {
+                const bool cf20Interacting = cf20PrimaryHeld || grabHand == kGrabHandCf20 || std::fabs(cf20StickY) > 0.05f;
+                const bool aligned = cf20Pose.alignIfPending(headQ);
                 if (cinemaLockMode == kLockGimbal) {
-                    if (hasPrevGimbalYaw) {
+                    if (hasPrevGimbalYaw && !aligned) {
                         float dGimbalYawDeg = gimbalYawDeg - prevGimbalYawDeg;
                         while (dGimbalYawDeg > 180.0f) dGimbalYawDeg -= 360.0f;
                         while (dGimbalYawDeg < -180.0f) dGimbalYawDeg += 360.0f;
@@ -2996,6 +3071,7 @@ public:
                 } else {
                     hasPrevGimbalYaw = false;
                 }
+                cf20Pose.updateArmAndActivity(dtSec, headQ, cf20Interacting);
             } else {
                 hasPrevGimbalYaw = false;
             }
@@ -3024,28 +3100,9 @@ public:
             };
             bool h0Live = activeHandLive[0];
             bool h1Live = activeHandLive[1];
-            bool cf20Live = (controlMode == CTRL_CF20) && cf20Pose.isLive(frameStartNs);
             Quat cf20WorldQ = cf20Live ? cf20Pose.worldOrientation() : Quat::identity();
             Vec3 cf20Dir = cf20Live ? cf20WorldQ.rotate({0, 0, -1}).normalized() : Vec3{0, 0, -1};
-            if (cf20Live) {
-                float cf20DegPerSec = 0.0f;
-                if (hasPrevCf20Dir && dtSec > 0.0005f) {
-                    float c = std::max(-1.0f, std::min(1.0f, cf20Dir.dot(prevCf20Dir)));
-                    cf20DegPerSec = (std::acos(c) / DEG2RAD) / dtSec;
-                }
-                prevCf20Dir = cf20Dir;
-                hasPrevCf20Dir = true;
-                if (cf20DegPerSec > 1.5f || std::fabs(cf20StickY) > 0.05f || cf20PrimaryHeld || !hudCollapsed
-                    || (grabHand == kGrabHandCf20)) {
-                    cf20IdleSec = 0.0f;
-                } else {
-                    cf20IdleSec = std::min(60.0f, cf20IdleSec + dtSec);
-                }
-            } else {
-                hasPrevCf20Dir = false;
-                cf20IdleSec = 0.0f;
-            }
-            bool cf20Awake = cf20Live && (!hudCollapsed || cf20PrimaryHeld || (grabHand == kGrabHandCf20) || cf20IdleSec <= 4.0f);
+            bool cf20Awake = cf20Live && (!hudCollapsed || cf20Pose.idleSec < Cf20PoseState::kIdleSec);
             // Head-gaze works whenever CTRL_GAZE is explicitly selected and in Space Hover mode
             // (independent of 3DoF vs 6DoF head tracking!).
             bool gazeAllowed = (controlMode == CTRL_GAZE) && (cinemaLockMode == kLockSpace);
@@ -3140,7 +3197,7 @@ public:
                 } else {
                     auto& gw = windows[grabSlot];
                     Vec3 gOrig = isCf20Grab
-                        ? Cf20PoseState::virtualHandOrigin(headP, lastHeadYawRad, cf20WorldQ)
+                        ? cf20Pose.wristOrigin(headP)
                         : curHandOrig[grabHand];
                     Vec3 gDir = isCf20Grab ? cf20Dir : curHandDir[grabHand];
                     float gStickY = isCf20Grab ? cf20StickY : (use6DofHands ? grabStickY[grabHand] : 0.0f);
@@ -3153,9 +3210,14 @@ public:
                     int64_t heldNs = frameStartNs - grabPressNs;
 
                     if (!grabActive) {
-                        bool byMove = grabIsResize ? (moveAngleDeg > 2.2f) : (moveAngleDeg > 3.0f);
-                        bool byDepthStick = grabIsResize && (std::fabs(gStickY) > 0.18f);
-                        bool byHold = !grabIsResize && (heldNs >= 220000000LL);
+                        bool isCollapsedHudGrab = (grabSlot == kSlotHud && hudCollapsed);
+                        bool isContentGrab = (grabSlot >= 0 && grabSlot < kSlotHud);
+                        bool byMove = grabIsResize
+                            ? (moveAngleDeg > 2.2f)
+                            : (isCollapsedHudGrab ? (moveAngleDeg > 2.5f) : (moveAngleDeg > 3.0f));
+                        bool byDepthStick = isContentGrab && (std::fabs(gStickY) > 0.18f);
+                        // Collapsed expand pill activates drag strictly on movement so a slightly slower stationary click still expands the menu.
+                        bool byHold = !grabIsResize && !isCollapsedHudGrab && (heldNs >= 220000000LL);
                         if (byHold || byMove || byDepthStick) {
                             grabActive = true;
                             grabEverMoved = true;
@@ -3166,7 +3228,8 @@ public:
                             grabJustStarted = true;
                             grabStartReason = grabIsResize
                                 ? (byDepthStick ? "cornerDepthStick" : "cornerResizeMove")
-                                : (byMove ? "move>3deg" : "hold>=220ms");
+                                : (byDepthStick ? "barDepthStick"
+                                    : (byMove ? (isCollapsedHudGrab ? "collapsedHudMove>2.5deg" : "move>3deg") : "hold>=220ms"));
                             grabStartMoveDeg = moveAngleDeg;
                             grabWinBeforeDy = gw.dragYawDeg;
                             grabWinBeforeDp = gw.dragPitchDeg;
@@ -3187,7 +3250,6 @@ public:
                                 grabResizeStartWidth = gw.effectiveWidth();
                                 grabResizeStartLocal = gw.localPoint(grabU, grabV);
                                 grabStartDirFromAnchor = curDirFromAnchor;
-                                if (isCf20Grab) cf20IdleSec = 0.0f;
                             } else if (!grabDidDepth) {
                                 gw.dragWidthScale = solveWindowCornerResizeScale(
                                     gw, headP, grabCorner, grabResizeStartWidth, grabResizeStartLocal, gOrig, gDir);
@@ -3195,7 +3257,15 @@ public:
                                 grabDidDepth = false;
                             }
                         } else {
-                            // Bottom-bar move drag: pure orientation move (depth is strictly corner-only!)
+                            // Top/bottom bar long-press drag: orientation move + depth push/pull via stick or CF20 touchpad
+                            if (grabSlot < kSlotHud && std::fabs(gStickY) > 0.18f) {
+                                grabDidDepth = true;
+                                float cdt = std::min(dtSec, 0.05f);
+                                float speed = std::max(1.6f, gw.effectiveDistance() * 0.60f);
+                                gw.dragDistOffset = std::max(1.20f - gw.distance,
+                                                             std::min(SpatialWindow::kMaxContentDistance - gw.distance,
+                                                                      gw.dragDistOffset + gStickY * speed * cdt));
+                            }
                             float newDragYaw = gw.dragYawDeg;
                             float newDragPitch = gw.dragPitchDeg;
                             solveWindowDragOrientation(
@@ -3220,8 +3290,8 @@ public:
                     secRayDir = curHandDir[0];
                 }
             } else if (cf20Live) {
-                // CF20 BLE 3DoF remote: yaw-only shoulder-elbow anchor + forearm pivot
-                rayOrig = Cf20PoseState::virtualHandOrigin(headP, lastHeadYawRad, cf20WorldQ);
+                // Official Huawei HVRArmModel: velocity-gated torso follow + elbow/wrist split + arm extension
+                rayOrig = cf20Pose.wristOrigin(headP);
                 rayDir = cf20Dir;
             } else if (touchpadLive) {
                 // Temporary virtual ray while actively sliding Phone Touchpad (auto-hides 3s after release)
@@ -3238,7 +3308,10 @@ public:
                 rayDir = {0.0f, 0.0f, -1.0f};
             }
             beamOrig = rayOrig;
-            if (!useDualHands && !cf20Live && !touchpadLive && gazeVisible) {
+            if (cf20Live) {
+                // Official HVRLinePointer 3DoF visual beam starts at controller nose along ray direction
+                beamOrig = cf20Pose.beamTipOrigin(headP);
+            } else if (!useDualHands && !touchpadLive && gazeVisible) {
                 // Visible laser starts from a lower-right 'hand' point so it is a readable line (not end-on)
                 beamOrig = headP + headQ.rotate({0.13f, -0.17f, -0.40f});
             }
@@ -3649,6 +3722,10 @@ public:
         }
         const bool drawAnyGestureSkeleton = snapGestJointsValid[0] || snapGestJointsValid[1];
         const bool hasEyeFg = hasSecondaryWin || drawAnyModel || drawAnyGestureSkeleton || snapDrawPrimaryBeam;
+        // A ray alone needs alpha blending, but no depth buffer or MSAA resolve.
+        const bool useLightEye = (directSlot == 0 || directSlot == 1) && snapDrawPrimaryBeam
+                            && !hasSecondaryWin && !drawAnyModel && !drawAnyGestureSkeleton
+                            && bgEyeFbo[0] != 0 && bgEyeFbo[1] != 0;
         const bool useFastBg = shouldUseFastBgEyePass(directSlot >= 0, hasSecondaryWin,
                                                       drawAnyModel || drawAnyGestureSkeleton, snapDrawPrimaryBeam)
                             && (bgEyeFbo[0] != 0 && bgEyeFbo[1] != 0);
@@ -3729,10 +3806,12 @@ public:
             }
             const bool pureDark = isPureDarkBackdrop(snapCinemaDim);
             const bool skipBackdrop = shouldSkipHomeBackdrop(hasOpaqueFull360) || pureDark;
-            glEnable(GL_DEPTH_TEST);
+            if (useLightEye) glDisable(GL_DEPTH_TEST);
+            else glEnable(GL_DEPTH_TEST);
             for (int eye = 0; eye < 2; ++eye) {
-            glBindFramebuffer(GL_FRAMEBUFFER, eyeMsaaSamples > 0 ? eyeMsaaFbo[eye] : eyeFbo[eye]);
-            glViewport(0, 0, eyeW, eyeH);
+            glBindFramebuffer(GL_FRAMEBUFFER, useLightEye ? bgEyeFbo[eye] :
+                              (eyeMsaaSamples > 0 ? eyeMsaaFbo[eye] : eyeFbo[eye]));
+            glViewport(0, 0, useLightEye ? bgEyeW : eyeW, useLightEye ? bgEyeH : eyeH);
             glClearColor(pureDark ? 0.0f : 0.01f, pureDark ? 0.0f : 0.015f, pureDark ? 0.0f : 0.03f, 0.0f); // alpha=0 -> background
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
@@ -3782,7 +3861,7 @@ public:
                         if (i == directSlot) continue;
                         if (isSphereStereoMode(snapWindows[i].stereoMode) != drawSpheres) continue;
                         drawWindowMesh(i, snapWindows[i], snapTexMats[i], vp, drawSpheres ? eyePos : headP, eye,
-                                       snapHudReticleAlpha, snapContentReticleAlpha, snapTimeSec, snapCinemaDim, snapOptics.sharpness);
+                                       snapHudReticleAlpha, snapContentReticleAlpha, snapTimeSec, snapCinemaDim, snapOptics);
                     }
                 }
             }
@@ -3973,7 +4052,7 @@ public:
             }
 
             // Resolve 4x MSAA on-chip into eyeFbo[eye] and discard MSAA tiles (zero DRAM writeback!)
-            if (eyeMsaaSamples > 0) {
+            if (!useLightEye && eyeMsaaSamples > 0) {
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, eyeMsaaFbo[eye]);
                 glBindFramebuffer(GL_DRAW_FRAMEBUFFER, eyeFbo[eye]);
                 glBlitFramebuffer(0, 0, eyeW, eyeH, 0, 0, eyeW, eyeH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
@@ -4056,19 +4135,19 @@ public:
         glClearColor(0, 0, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT);
 
+        const bool sampleBgEye = useFastBg || useLightEye;
         glUseProgram(progWarp);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, useFastBg ? bgEyeColor[0] : eyeColor[0]);
-        if (!useFastBg) glGenerateMipmap(GL_TEXTURE_2D);
-        glUniform1i(locWarp.uLeftEye, 0);
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, useFastBg ? bgEyeColor[1] : eyeColor[1]);
-        if (!useFastBg) glGenerateMipmap(GL_TEXTURE_2D);
-        glUniform1i(locWarp.uRightEye, 1);
+        glUniform1i(locWarp.uEyeTex, 0);
         glUniform4fv(locWarp.uDist, 1, snapOptics.dist);
         glUniform4fv(locWarp.uDisp, 1, snapOptics.disp);
         glUniform1f(locWarp.uCenterShift, snapOptics.totalCenterShift());
         glUniform1f(locWarp.uSharpness, snapOptics.sharpness);
+        glUniform1i(locWarp.uLocalSr, snapOptics.localSr && directSlot >= 0);
+        const bool subpixelTarget = snapOptics.cv10PanelRotate && (directSlot == 0 || directSlot == 1);
+        const int direction = subpixelTarget ? snapOptics.subpixelDirection : 0;
+        const float shift = direction < 0 ? -1.f / 3.f : 1.f / 3.f;
+        glUniform2f(locWarp.uSubpixelShift, std::abs(direction) == 1 ? shift : 0.f,
+                    std::abs(direction) == 2 ? shift : 0.f);
         glUniform1f(locWarp.uDim, snapCinemaDim);
         glUniform1i(locWarp.uEnableDistort, snapOptics.distortionEnabled ? 1 : 0);
         glUniform1i(locWarp.uCv10Rotate, snapOptics.cv10PanelRotate ? 1 : 0);
@@ -4182,7 +4261,18 @@ public:
         }
 
         glBindVertexArray(vaoEmpty);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glActiveTexture(GL_TEXTURE0);
+        // Keep a single copy of the optical shader per fragment on Adreno.
+        // Both viewports use the same late pose and are presented together.
+        const int split = surfaceW / 2;
+        for (int eye = 0; eye < 2; ++eye) {
+            glBindTexture(GL_TEXTURE_2D, sampleBgEye ? bgEyeColor[eye] : eyeColor[eye]);
+            if (!sampleBgEye) glGenerateMipmap(GL_TEXTURE_2D);
+            glUniform1i(locWarp.uEye, eye);
+            glViewport(eye * split, 0, eye == 0 ? split : surfaceW - split, surfaceH);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
+        glViewport(0, 0, surfaceW, surfaceH);
         glBindVertexArray(0);
 
         // Submit frame asynchronously (no glFinish stall!), then place 1-frame fence for next frame pacing
@@ -4280,7 +4370,7 @@ public:
 
     void releaseEgl() {
         depth.release();
-        probeProgram = probeFbo = 0;
+        panelProgram = probeProgram = sizeProgram = probeFbo = 0;
         easu = {};
         if (eglDisplay != EGL_NO_DISPLAY) {
             if (prevFrameSync != nullptr && eglContext != EGL_NO_CONTEXT) {
@@ -4354,10 +4444,46 @@ JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_releaseSurface(JNIEnv
 JNIEXPORT jbyteArray JNICALL Java_dev_pulsar_home_VrEngineNative_readStereoProbe(
     JNIEnv* env, jclass, jint slot) {
     uint8_t pixels[64 * 64 * 4];
-    if (!ph::gEngine || slot < 0 || slot > 1 || !ph::gEngine->readStereoProbe(slot, pixels)) return nullptr;
+    if (!ph::gEngine || slot < 0 || slot > 1 || !ph::gEngine->readOesProbe(slot, pixels, false)) return nullptr;
     auto bytes = env->NewByteArray(sizeof(pixels));
     if (bytes) env->SetByteArrayRegion(bytes, 0, sizeof(pixels), reinterpret_cast<jbyte*>(pixels));
     return bytes;
+}
+
+JNIEXPORT jboolean JNICALL Java_dev_pulsar_home_VrEngineNative_drawPanelChart(JNIEnv*, jclass) {
+    return ph::gEngine && ph::gEngine->drawPanelChart();
+}
+
+JNIEXPORT jstring JNICALL Java_dev_pulsar_home_VrEngineNative_inspectSampling(JNIEnv* env, jclass) {
+    auto* e = ph::gEngine;
+    EGLint width, height;
+    if (!e || !eglQuerySurface(e->eglDisplay, e->eglSurface, EGL_WIDTH, &width) ||
+              !eglQuerySurface(e->eglDisplay, e->eglSurface, EGL_HEIGHT, &height))
+        return env->NewStringUTF("EGL query failed");
+    std::string result = "EGL " + std::to_string(width) + "x" + std::to_string(height);
+    for (int slot : {0, 1}) {
+        ph::SpatialWindow w;
+        float m[16];
+        {
+            std::lock_guard<std::mutex> lock(e->stateMu);
+            w = e->windows[slot];
+            std::memcpy(m, e->texMats[slot], sizeof(m));
+        }
+        result += slot == 0 ? "\nCast " : "\nCinema ";
+        if (!w.visible) { result += "hidden"; continue; }
+        if (!w.hasFrame) { result += "no frame"; continue; }
+        uint8_t p[4];
+        if (!e->readOesProbe(slot, p, true)) { result += "OES probe failed"; continue; }
+        int tw = p[0] + 256 * p[2], th = p[1] + 256 * p[3];
+        if (!tw || !th) { result += "invalid OES size"; continue; }
+        char line[256];
+        std::snprintf(line, sizeof(line),
+            "OES %dx%d / configured %dx%d / mode %d\ncrop %.4f %.4f %.4f %.4f\nST [%.5f %.5f %.5f / %.5f %.5f %.5f]",
+            tw, th, w.texW, w.texH, w.stereoMode, w.cropOffX, w.cropOffY, w.cropScaleX, w.cropScaleY,
+            m[0], m[4], m[12], m[1], m[5], m[13]);
+        result += line;
+    }
+    return env->NewStringUTF(result.c_str());
 }
 
 JNIEXPORT jint JNICALL Java_dev_pulsar_home_VrEngineNative_getWindowTexture(JNIEnv*, jclass, jint slot) {
@@ -4414,6 +4540,20 @@ JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_setWindowTexSize(
     auto& w = ph::gEngine->windows[slot];
     if (texW > 0) w.texW = texW;
     if (texH > 0) w.texH = texH;
+}
+
+JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_setLocalSr(
+    JNIEnv*, jclass, jboolean enabled) {
+    if (!ph::gEngine) return;
+    std::lock_guard<std::mutex> lk(ph::gEngine->stateMu);
+    ph::gEngine->optics.localSr = enabled == JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_setSubpixelDirection(
+    JNIEnv*, jclass, jint direction) {
+    if (!ph::gEngine) return;
+    std::lock_guard<std::mutex> lk(ph::gEngine->stateMu);
+    ph::gEngine->optics.subpixelDirection = direction;
 }
 
 JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_setSharpness(
@@ -4764,8 +4904,7 @@ JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_feedCf20Pose(
     if (!ph::gEngine) return;
     int64_t nowNs = ph::ExternalPoseState::monotonicNowNs();
     std::lock_guard<std::mutex> lk(ph::gEngine->stateMu);
-    bool headOnDesk = std::fabs(ph::gEngine->lastHeadPitchDeg) > 52.0f;
-    ph::gEngine->cf20Pose.feed(nowNs, ph::Quat{qx, qy, qz, qw}, ph::gEngine->lastHeadYawRad, headOnDesk);
+    ph::gEngine->cf20Pose.feed(nowNs, ph::Quat{qx, qy, qz, qw}, ph::gEngine->lastHeadQ);
 }
 
 JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_setCf20Disconnected(JNIEnv*, jclass) {
@@ -4790,16 +4929,19 @@ JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_setCf20Disconnected(J
     ph::gEngine->cf20PressHasPhoneEnd = false;
     ph::gEngine->cf20LiveHit = ph::HandHit{};
     ph::gEngine->cf20StickY = 0.0f;
-    ph::gEngine->cf20IdleSec = 0.0f;
     ph::gEngine->cf20PrimaryHeld = false;
-    ph::gEngine->hasPrevCf20Dir = false;
 }
 
 JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_recenterCf20(JNIEnv*, jclass) {
     if (!ph::gEngine) return;
     std::lock_guard<std::mutex> lk(ph::gEngine->stateMu);
-    ph::gEngine->cf20Pose.recenterToHeadYaw(ph::gEngine->lastHeadYawRad);
-    ph::gEngine->cf20IdleSec = 0.0f;
+    ph::gEngine->cf20Pose.recenterToHead(ph::gEngine->lastHeadQ);
+}
+
+JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_requestCf20WakeAlign(JNIEnv*, jclass) {
+    if (!ph::gEngine) return;
+    std::lock_guard<std::mutex> lk(ph::gEngine->stateMu);
+    ph::gEngine->cf20Pose.requestWakeAlign();
 }
 
 JNIEXPORT jfloatArray JNICALL Java_dev_pulsar_home_VrEngineNative_handleCf20Button(
@@ -4818,7 +4960,7 @@ JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_setCf20StickY(JNIEnv*
     if (!ph::gEngine) return;
     std::lock_guard<std::mutex> lk(ph::gEngine->stateMu);
     ph::gEngine->cf20StickY = sy;
-    if (std::fabs(sy) > 0.05f) ph::gEngine->cf20IdleSec = 0.0f;
+    if (std::fabs(sy) > 0.05f) ph::gEngine->cf20Pose.resetActivity();
 }
 
 JNIEXPORT jboolean JNICALL Java_dev_pulsar_home_VrEngineNative_isCf20OnScreenCorner(JNIEnv*, jclass) {
@@ -4909,10 +5051,8 @@ JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_recenter(JNIEnv*, jcl
     ph::gEngine->extPose.recenter();
     ph::gEngine->bareHands.resetRayFilters();
     ph::gEngine->lastHeadYawRad = 0.0f;
-    ph::gEngine->lastHeadPitchDeg = 0.0f;
     ph::gEngine->lastHeadQ = ph::Quat::identity();
     ph::gEngine->lastHeadP = {0.0f, 0.0f, 0.0f};
-    ph::gEngine->cf20IdleSec = 0.0f;
     ph::gEngine->cf20Pose.recenterToHeadYaw(0.0f);
 }
 

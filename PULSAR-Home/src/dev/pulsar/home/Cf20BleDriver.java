@@ -46,7 +46,9 @@ public final class Cf20BleDriver {
     private static final long BACK_LONG_PRESS_MS = 650L;
     private static final long VOLUME_REPEAT_INITIAL_MS = 380L;
     private static final long VOLUME_REPEAT_MS = 160L;
-    private static final int SWIPE_THRESHOLD = 46;
+    private static final int TOUCH_DRAG_START_SLOP = 10;
+    private static final int TOUCH_FAST_SWIPE_MIN = 16;
+    private static final int TOUCH_MAX_SINGLE_STEP = 64;
     private static final int MAX_RECONNECT_BACKOFF_MS = 8000;
     private static final long CONNECT_DISCOVER_TIMEOUT_MS = 20000L; // Matches official Huawei VrDeviceService
     private static final long DISCOVER_SERVICES_DELAY_MS = 1000L;   // Official Huawei waits 1s after STATE_CONNECTED
@@ -90,6 +92,9 @@ public final class Cf20BleDriver {
         void onVolume(int delta);
         void onTouchSwipe(int dx, int dy);
         void onTouchTap();
+        default void onTouchScrollStart(int tx, int ty) {}
+        default void onTouchScrollMove(int dx, int dy, int totalDx, int totalDy) {}
+        default void onTouchScrollEnd(int totalDx, int totalDy, long durationMs, boolean cancelled) {}
     }
 
     private final Context appCtx;
@@ -130,6 +135,7 @@ public final class Cf20BleDriver {
     private int touchLastX = 0, touchLastY = 0;
     private long touchDownMs = 0L;
     private boolean touchSwiped = false;
+    private boolean touchScrolling = false;
     private boolean touchSuppressedByButton = false;
 
     // Packet rate tracking
@@ -351,6 +357,7 @@ public final class Cf20BleDriver {
 
     private void resetInputState() {
         boolean confirmWasHeld = (prevButtons & Cf20Report.BTN_CONFIRM) != 0;
+        boolean wasScrolling = touchScrolling;
         prevButtons = 0;
         homeLongFired = false;
         backLongFired = false;
@@ -360,10 +367,14 @@ public final class Cf20BleDriver {
         curTouchX = 0;
         curTouchY = 0;
         touchSwiped = false;
+        touchScrolling = false;
         touchSuppressedByButton = false;
         mainHandler.removeCallbacks(homeLongRunnable);
         mainHandler.removeCallbacks(backLongRunnable);
         mainHandler.removeCallbacks(volumeRepeatRunnable);
+        if (wasScrolling && listener != null) {
+            listener.onTouchScrollEnd(0, 0, 0L, true);
+        }
         if (confirmWasHeld && listener != null) {
             listener.onConfirmButton(false, false, 0, 0);
         }
@@ -759,22 +770,52 @@ public final class Cf20BleDriver {
             touchLastY = ty;
             touchDownMs = nowMs;
             touchSwiped = false;
+            touchScrolling = false;
             touchSuppressedByButton = (prevButtons & (Cf20Report.BTN_TRIGGER | Cf20Report.BTN_CONFIRM)) != 0;
         } else if (touched) {
-            touchLastX = tx;
-            touchLastY = ty;
             if ((prevButtons & (Cf20Report.BTN_TRIGGER | Cf20Report.BTN_CONFIRM)) != 0) {
+                if (touchScrolling) {
+                    touchScrolling = false;
+                    if (listener != null) listener.onTouchScrollEnd(0, 0, Math.max(1L, nowMs - touchDownMs), true);
+                }
                 touchSuppressedByButton = true;
+                touchLastX = tx;
+                touchLastY = ty;
+            } else if (!touchSuppressedByButton) {
+                int stepX = tx - touchLastX;
+                int stepY = ty - touchLastY;
+                // Ignore isolated single-packet capacitive edge jumps on touch entry/release
+                if (Math.abs(stepX) <= TOUCH_MAX_SINGLE_STEP && Math.abs(stepY) <= TOUCH_MAX_SINGLE_STEP) {
+                    touchLastX = tx;
+                    touchLastY = ty;
+                    int totalDx = tx - touchDownX;
+                    int totalDy = ty - touchDownY;
+                    if (!touchScrolling && Math.hypot(totalDx, totalDy) >= TOUCH_DRAG_START_SLOP) {
+                        touchScrolling = true;
+                        touchSwiped = true;
+                        if (listener != null) {
+                            listener.onTouchScrollStart(touchDownX, touchDownY);
+                            listener.onTouchScrollMove(totalDx, totalDy, totalDx, totalDy);
+                        }
+                    } else if (touchScrolling && (stepX != 0 || stepY != 0)) {
+                        if (listener != null) {
+                            listener.onTouchScrollMove(stepX, stepY, totalDx, totalDy);
+                        }
+                    }
+                }
             }
         } else if (prevTouched) {
-            int dx = touchLastX - touchDownX;
-            int dy = touchLastY - touchDownY;
-            long durMs = nowMs - touchDownMs;
-            if (!touchSuppressedByButton && !touchSwiped) {
-                if (Math.abs(dx) >= SWIPE_THRESHOLD || Math.abs(dy) >= SWIPE_THRESHOLD) {
+            int totalDx = touchLastX - touchDownX;
+            int totalDy = touchLastY - touchDownY;
+            long durMs = Math.max(1L, nowMs - touchDownMs);
+            if (touchScrolling) {
+                touchScrolling = false;
+                if (listener != null) listener.onTouchScrollEnd(totalDx, totalDy, durMs, false);
+            } else if (!touchSuppressedByButton && !touchSwiped) {
+                if (Math.hypot(totalDx, totalDy) >= TOUCH_FAST_SWIPE_MIN) {
                     touchSwiped = true;
-                    if (listener != null) listener.onTouchSwipe(dx, dy);
-                } else if (durMs < 240L && Math.abs(dx) < 20 && Math.abs(dy) < 20) {
+                    if (listener != null) listener.onTouchSwipe(totalDx, totalDy);
+                } else if (durMs < 240L && Math.abs(totalDx) < 18 && Math.abs(totalDy) < 18) {
                     if (listener != null) listener.onTouchTap();
                 }
             }

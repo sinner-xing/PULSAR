@@ -131,6 +131,8 @@ public final class VrEngineNative {
     public static native void releaseSurface();
     public static native int getWindowTexture(int slot);
     static native byte[] readStereoProbe(int slot);
+    static native String inspectSampling();
+    static native boolean drawPanelChart();
     public static native void setWindowTexMatrix(int slot, float[] matrix16, boolean hasFrame);
     public static native void configureWindow(
         int slot, boolean visible, float yawDeg, float pitchDeg,
@@ -139,6 +141,8 @@ public final class VrEngineNative {
     public static native void setWindowUvCrop(int slot, float offX, float offY, float scaleX, float scaleY);
     public static native void setWindowTexSize(int slot, int texW, int texH);
     public static native void setSharpness(float sharpness);
+    public static native void setLocalSr(boolean enabled);
+    public static native void setSubpixelDirection(int direction); // 0 off, ±1 X, ±2 Y
     public static native void setOptics(float ipdMm, boolean enableDistort, float cinemaDim,
                                         float centerShift, boolean cv10Rotate);
     public static final int LOCK_SPACE      = 0; // 3DoF Space Hover (nailed to wall)
@@ -209,6 +213,7 @@ public final class VrEngineNative {
     public static native void feedCf20Pose(float qx, float qy, float qz, float qw);
     public static native void setCf20Disconnected();
     public static native void recenterCf20();
+    public static native void requestCf20WakeAlign();
     public static native float[] handleCf20Button(boolean pressed);
     public static native void setCf20StickY(float sy);
     public static native boolean isCf20OnScreenCorner();

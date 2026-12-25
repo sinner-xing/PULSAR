@@ -12,7 +12,9 @@ mkdir -p build
 tmp=$(mktemp -d "$PWD/build/run.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
-lib="$tmp/lib/arm64-v8a"
+lib_dir=lib/arm64-v8a
+lib="$tmp/$lib_dir"
+native_libs=("$lib_dir"/{libMNN.so,libMNN_CL.so,libpulsar_home.so,libpulsar_mpv.so})
 mkdir -p "$lib" "$tmp/classes" "$tmp/res_compiled" "$tmp/gen" "$tmp/assets/models"
 
 # Copy Mode-2 fallback calibration template (no proprietary .so bundled!)
@@ -32,8 +34,31 @@ depth=build/depth
 mnn=mnn_3.6.2_android_armv7_armv8_cpu_opencl_vulkan
 echo "0b4cc255964de1e3ac8dce75dce316699a0a28b914ecacb7bea8465666858ece  $depth/$mnn.zip" | shasum -a 256 -c -
 echo "fe012ae0a47e471922194b6eb03d86660d84d1f3ac3f030543d2ec7333274fb2  $depth/depth_compat.mnn" | shasum -a 256 -c -
-unzip -qj "$depth/$mnn.zip" "$mnn/arm64-v8a/"{libMNN.so,libMNN_CL.so,libc++_shared.so} -d "$lib"
+unzip -qj "$depth/$mnn.zip" "$mnn/arm64-v8a/"{libMNN.so,libMNN_CL.so} -d "$lib"
 cp "$depth/depth_compat.mnn" "$tmp/assets/"
+
+# The optional mpv bundle supplies the C++ runtime for both mpv and MNN.
+mpv_dir=build/mpv/arm64-v8a
+if [[ -d "$mpv_dir" ]]; then
+    while read -r sha256 name; do
+        cp "$mpv_dir/$name" "$lib/$name"
+        echo "$sha256  $lib/$name" | shasum -a 256 -c -
+        native_libs+=("$lib_dir/$name")
+    done <<'MPV_LIBS'
+49cfa1a3725eb71d5de80a60d6049af6bb0041d2fb3fce4f61db6d07ea484ba7  libmpv.so
+04d39d1c055262f2aa5859419b46873d1e306be39c21311db73df038fec59211  libavcodec.so
+97679cfa285a8c7edb302da038bd6d0e2c7b6084b6c1268829c27143be91a948  libavdevice.so
+95134b1c19ed905f2d70149dd3004b13ee9cea6ff33da0214f023c3d7ec5bb35  libavfilter.so
+676117a5811da9263070605b9551e2b9b887bb0b5ffcbd3ea7209603b288200d  libavformat.so
+cf2c00d45d8071d91c3328d2cd1d7dc629a8abc6bd8c2dbc0b1251ed61f7fc7a  libavutil.so
+c04246063903701a664dae21c31c112197c17837de5c9ab323a798eb817b8bd7  libswresample.so
+161beb1d92b7ae17d92f47fdb1af008f8c91deb9ca0f58d2ba9ebca046043547  libswscale.so
+c4c2fe5cbcb1fba0003a31fc7ab29a9bb12df6cc187ec45a806462540e83d93b  libc++_shared.so
+MPV_LIBS
+else
+    unzip -qj "$depth/$mnn.zip" "$mnn/arm64-v8a/libc++_shared.so" -d "$lib"
+    native_libs+=("$lib_dir/libc++_shared.so")
+fi
 
 # 1. Link the OpenCL registration library even though the session API lives in libMNN.
 "$cxx" -std=c++17 -Wall -Werror -O2 -fPIC -shared -I"$depth/include" \
@@ -42,6 +67,13 @@ cp "$depth/depth_compat.mnn" "$tmp/assets/"
     -L"$lib" -Wl,--no-as-needed -lMNN_CL -lMNN -Wl,--as-needed \
     -landroid -lEGL -lGLESv3 -lm -ldl -llog \
     -o "$lib/libpulsar_home.so"
+
+# 1b. Build lightweight libmpv JNI bridge (dynamic dlopen; zero build-time mpv headers required)
+"$cxx" -std=c++17 -Wall -Werror -O2 -fPIC -shared \
+    -Wl,-z,max-page-size=16384,-z,defs,-soname,libpulsar_mpv.so \
+    jni/mpv_jni.cpp \
+    -ldl -llog \
+    -o "$lib/libpulsar_mpv.so"
 
 # 2. Compile & link Android resources (accessibility & USB filter XML)
 "$bt/aapt2" compile --dir res -o "$tmp/res.zip"
@@ -61,10 +93,10 @@ javac -encoding UTF-8 -source 8 -target 8 \
 "$bt/d8" --lib "$jar" --min-api 28 --output "$tmp" \
     "$tmp"/classes/dev/pulsar/home/*.class
 
-# 4. Package APK (classes.dex + assets compressed; ARM64 native .so STORED uncompressed for 16 KB page mmap)
-(cd "$tmp" && zip -q -r base.apk classes.dex assets && zip -0 -q base.apk lib/arm64-v8a/*.so)
+# 4. Compress ARM64 libraries for extraction at install time (extractNativeLibs=true).
+(cd "$tmp" && zip -q -r base.apk classes.dex assets && zip -9 -q base.apk "${native_libs[@]}")
 
-# 5. Zipalign (16 KB page-aligned uncompressed .so for Android 15/16) & verify + sign
+# 5. Align uncompressed entries, verify alignment and sign.
 "$bt/zipalign" -P 16 4 "$tmp/base.apk" "$tmp/aligned.apk"
 "$bt/zipalign" -c -P 16 4 "$tmp/aligned.apk"
 key=build/debug.p12

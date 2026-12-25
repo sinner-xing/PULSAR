@@ -15,6 +15,8 @@ struct Cv10Optics {
     float centerShiftX = 0.0f;    // Optical center shift derived from IPD delta
     float manualShiftX = 0.0f;    // User fine-tune horizontal fusion shift (-0.20..+0.20)
     float sharpness = 0.65f;      // FSR RCAS sharpness (0.0=off, 0.35=soft, 0.65=standard, 1.0=crisp)
+    bool localSr = false;
+    int subpixelDirection = 0;  // 0 off, ±1 output X, ±2 output Y
     bool distortionEnabled = true;
     bool cv10PanelRotate = true;  // Official CV10 dual-panel hardware rotation: L +90 deg, R -90 deg
 
@@ -71,12 +73,13 @@ static constexpr const char* kWarpFragShader = R"GLSL(
 in vec2 vUv;
 out vec4 fragColor;
 
-uniform sampler2D uLeftEye;
-uniform sampler2D uRightEye;
+uniform sampler2D uEyeTex;
+uniform int uEye;
 uniform vec4 uDist;            // reserved
 uniform vec4 uDisp;            // reserved
 uniform float uCenterShift;    // IPD + manual optical center shift
 uniform float uSharpness;      // 0.0..1.0 FSR RCAS sharpness
+uniform vec2 uSubpixelShift;
 uniform float uDim;            // 1.0 = starry home (lights on), 0.14 = dark cinema (lights off)
 uniform int uEnableDistort;
 uniform int uCv10Rotate;       // 1 = CV10 dual-panel hardware rotation (driver_huaweiVR.dll 0x6164/0x617e)
@@ -86,7 +89,6 @@ uniform mat3 uTimewarpMat;     // Late-latch ATW rotation matrix: headQ_render^-
 
 // Direct Single-Pass Compositor Layer 1: Primary Content Screen (Phone Cast / 3D Cinema / PC)
 uniform int uDirectSlot; // -1 = inactive, 0 = phone, 1 = cinema, 2 = PC
-uniform highp samplerExternalOES uDirectTex;
 uniform highp sampler2D uEasuTex;
 uniform int uEasuActive;
 uniform highp sampler2D uScreenDepth;
@@ -212,7 +214,7 @@ float screenShift(vec2 uv, int eye) {
     return base - shift * screenNearness(0.5 * (lo + hi), uv.y) - uv.x;
 }
 
-vec2 directStereoTransform(vec2 uv, int eyeIdx) {
+vec2 directStereoUv(vec2 uv, int eyeIdx) {
     int effEye = (uDirectSwapEyes != 0) ? (1 - eyeIdx) : eyeIdx;
     vec2 s = uv;
     if (uDirectStereoMode == 1 || uDirectStereoMode == 2) {
@@ -222,6 +224,11 @@ vec2 directStereoTransform(vec2 uv, int eyeIdx) {
         float trim = 2.0 / (uDirectTexSize.y * uDirectUvCrop.w);
         s.y = mix(trim, 0.5-trim, uv.y) + 0.5 * float(effEye);
     }
+    return s;
+}
+
+vec2 directStereoTransform(vec2 uv, int eyeIdx) {
+    vec2 s = directStereoUv(uv, eyeIdx);
     if (uEasuActive != 0) return s; // EASU already applied crop and SurfaceTexture matrix.
     // Crop into active video rect (e.g., 16:9 inside 16:10 Y700 or 20:9 phone) BEFORE sampling OES!
     s = uDirectUvCrop.xy + s * uDirectUvCrop.zw;
@@ -339,6 +346,13 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
         vec2 dx = clamp(dFdx(tG), vec2(-0.004), vec2(0.004));
         vec2 dy = clamp(dFdy(tG), vec2(-0.004), vec2(0.004));
 
+        vec2 srFootprint = vec2(0.0);
+        if (uLocalSr) {
+            vec2 logical = directStereoUv(clamp(framedG, 0.0, 1.0), eyeIdx)
+                         * uDirectUvCrop.zw * uDirectTexSize;
+            srFootprint = max(abs(dFdx(logical)), abs(dFdy(logical)));
+        }
+
         if (hitG) {
             bool hitR = false, hitB = false;
             vec2 dUvR = intersectLayerRay(rayR, eyeOrig, uDirectRayRot, uDirectGeom, kDirectPad, hitR);
@@ -355,6 +369,14 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
             vec2 tR = clamp(directStereoTransform(clamp(depthFrameUv(hitR ? dUvR : dUvG) + offset, 0.0, 1.0), eyeIdx), uvMin, uvMax);
             vec2 tB = clamp(directStereoTransform(clamp(depthFrameUv(hitB ? dUvB : dUvG) + offset, 0.0, 1.0), eyeIdx), uvMin, uvMax);
 
+            // dx and dy already include eye rotation, layout, crop and texture transform.
+            // Move each channel's whole filter footprint within its own eye.
+            if (any(notEqual(uSubpixelShift, vec2(0.0)))) {
+                vec2 shift = dx * uSubpixelShift.x + dy * uSubpixelShift.y;
+                tR = clamp(tR + shift, uvMin, uvMax);
+                tB = clamp(tB - shift, uvMin, uvMax);
+            }
+
             // Exact source texel footprint per physical CV10 LCD pixel
             vec2 srcFootprint = max(abs(dx), abs(dy)) * directSize();
             float texelsPerPx = max(srcFootprint.x, srcFootprint.y);
@@ -362,32 +384,44 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
             float rgssBlend = smoothstep(0.95, 1.75, texelsPerPx);
             bool needRgss = (rgssBlend > 0.02);
 
-            // Phone OES: same three points about each chromatically corrected
-            // ray. Vertices 15, 135, 255 degrees have zero mean and equal
-            // spread along both axes. Contract to the center near 1:1.
             bool phone = uDirectSlot == 0 && uEasuActive == 0;
-            vec2 point1 = phone && needRgss ? (0.375 * dx + 0.100481 * dy) * rgssBlend : vec2(0.0);
-            vec3 base = directLoad(clamp(tGc + point1, uvMin, uvMax));
-            float r = directLoad(clamp(tR + point1, uvMin, uvMax)).r;
-            float b = directLoad(clamp(tB + point1, uvMin, uvMax)).b;
-            if (needRgss) {
-                // Share six reads with the cinema/PC grid. Only that grid
-                // needs the two further green samples below.
-                vec2 o1 =  0.375 * dx + 0.125 * dy;
-                vec2 o2 = -0.125 * dx + 0.375 * dy;
-                vec2 point2 = 0.274519 * (dy - dx) * rgssBlend;
-                vec2 point3 = -point1 - point2;
-                vec3 c1 = directLoad(clamp(tGc + (phone ? point2 : o1), uvMin, uvMax));
-                vec3 c3 = directLoad(clamp(tGc + (phone ? point3 : -o1), uvMin, uvMax));
-                float r1 = directLoad(clamp(tR + (phone ? point2 : o1*0.65), uvMin, uvMax)).r;
-                float r2 = directLoad(clamp(tR + (phone ? point3 : -o1*0.65), uvMin, uvMax)).r;
-                float b1 = directLoad(clamp(tB + (phone ? point2 : o2*0.65), uvMin, uvMax)).b;
-                float b2 = directLoad(clamp(tB + (phone ? point3 : -o2*0.65), uvMin, uvMax)).b;
-                if (phone) {
-                    base = toSrgb((toLin(base)+toLin(c1)+toLin(c3))/3.0);
-                    r = sqrt((r*r + r1*r1 + r2*r2)/3.0);
-                    b = sqrt((b*b + b1*b1 + b2*b2)/3.0);
-                } else {
+            vec3 base;
+            float r, b;
+            if (phone && needRgss) {
+                // Four symmetric taps per ray. Each axis covers four equally
+                // spaced strata. Contract the footprint near 1:1 per source axis.
+                vec2 span = smoothstep(vec2(0.95), vec2(1.75), srcFootprint)
+                          * mix(vec2(0.96), vec2(1.04), smoothstep(vec2(1.75), vec2(2.75), srcFootprint));
+                vec2 a = (0.375 * dx + 0.125 * dy) * span;
+                vec2 d = (-0.125 * dx + 0.375 * dy) * span;
+                vec3 p0 = directLoad(clamp(tGc+a, uvMin, uvMax));
+                vec3 p1 = directLoad(clamp(tGc-a, uvMin, uvMax));
+                vec3 p2 = directLoad(clamp(tGc+d, uvMin, uvMax));
+                vec3 p3 = directLoad(clamp(tGc-d, uvMin, uvMax));
+                base = toSrgb((toLin(p0)+toLin(p1)+toLin(p2)+toLin(p3))*0.25);
+                vec4 red = vec4(directLoad(clamp(tR+a, uvMin, uvMax)).r,
+                                directLoad(clamp(tR-a, uvMin, uvMax)).r,
+                                directLoad(clamp(tR+d, uvMin, uvMax)).r,
+                                directLoad(clamp(tR-d, uvMin, uvMax)).r);
+                vec4 blue = vec4(directLoad(clamp(tB+a, uvMin, uvMax)).b,
+                                 directLoad(clamp(tB-a, uvMin, uvMax)).b,
+                                 directLoad(clamp(tB+d, uvMin, uvMax)).b,
+                                 directLoad(clamp(tB-d, uvMin, uvMax)).b);
+                r = sqrt(dot(red,red)*0.25);
+                b = sqrt(dot(blue,blue)*0.25);
+            } else {
+                base = directLoad(tGc);
+                r = directLoad(tR).r;
+                b = directLoad(tB).b;
+                if (needRgss) {
+                    vec2 o1 =  0.375 * dx + 0.125 * dy;
+                    vec2 o2 = -0.125 * dx + 0.375 * dy;
+                    vec3 c1 = directLoad(clamp(tGc + o1, uvMin, uvMax));
+                    vec3 c3 = directLoad(clamp(tGc - o1, uvMin, uvMax));
+                    float r1 = directLoad(clamp(tR + o1*0.65, uvMin, uvMax)).r;
+                    float r2 = directLoad(clamp(tR - o1*0.65, uvMin, uvMax)).r;
+                    float b1 = directLoad(clamp(tB + o2*0.65, uvMin, uvMax)).b;
+                    float b2 = directLoad(clamp(tB - o2*0.65, uvMin, uvMax)).b;
                     vec3 c2 = directLoad(clamp(tGc + o2, uvMin, uvMax));
                     vec3 c4 = directLoad(clamp(tGc - o2, uvMin, uvMax));
                     base = mix(base, toSrgb((toLin(c1)+toLin(c2)+toLin(c3)+toLin(c4))*0.25), rgssBlend);
@@ -418,7 +452,33 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
                     s = toSrgb(mix(se, sw, k));
                 }
                 vec3 sharp = rcas(base, n, w, e, s, uSharpness);
+                if (uDirectSlot == 0) {
+                    // Keep the lens-corrected RGB rays. Add the same luma detail
+                    // to each channel so RCAS does not sharpen chroma transitions.
+                    const vec3 luma = vec3(0.299, 0.587, 0.114);
+                    float detail = dot(sharp - base, luma);
+                    vec3 lo = min(base, min(min(n, s), min(w, e)));
+                    vec3 hi = max(base, max(max(n, s), max(w, e)));
+                    float span = dot(hi - lo, luma);
+                    // Fade out near-flat noise and softly limit halos on hard edges.
+                    detail *= smoothstep(1.0/255.0, 2.5/255.0, span);
+                    float limit = mix(14.0, 6.0, smoothstep(0.08, 0.4, span)) / 255.0;
+                    float ratio = detail / limit;
+                    sharp = base + detail * inversesqrt(1.0 + ratio * ratio);
+                }
                 directRgb = clamp(directRgb + (sharp-base), 0.0, 1.0);
+                base = sharp;
+            }
+
+            if (uLocalSr) {
+                vec2 origin = uDirectUvCrop.xy, extent = uDirectUvCrop.zw;
+                vec2 logical = directStereoUv(clamp(framedG + offset, 0.0, 1.0), eyeIdx);
+                float detail = srDetail(uDirectTexMat, uDirectTexSize,
+                    origin + logical * extent,
+                    origin + directStereoUv(vec2(0.0), eyeIdx) * extent,
+                    origin + directStereoUv(vec2(1.0), eyeIdx) * extent,
+                    false, uDirectSlot != 1, phone, srFootprint, rayG.xy, base);
+                directRgb = clamp(directRgb + detail, 0.0, 1.0);
             }
 
             // Ultra-thin machined glass hairline bezel (stealth-fades when lights are off for pure OLED immersion)
@@ -734,13 +794,7 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
 }
 
 void main() {
-    if (vUv.x < 0.5) {
-        vec2 eyeUv = vec2(vUv.x * 2.0, vUv.y);
-        fragColor = vec4(sampleEye(uLeftEye, eyeUv, -1.0, 0), 1.0);
-    } else {
-        vec2 eyeUv = vec2((vUv.x - 0.5) * 2.0, vUv.y);
-        fragColor = vec4(sampleEye(uRightEye, eyeUv, 1.0, 1), 1.0);
-    }
+    fragColor = vec4(sampleEye(uEyeTex, vUv, uEye == 0 ? -1.0 : 1.0, uEye), 1.0);
 }
 )GLSL";
 

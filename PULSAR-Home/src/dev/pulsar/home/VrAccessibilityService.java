@@ -159,6 +159,168 @@ public final class VrAccessibilityService extends AccessibilityService {
             : swipeNormalized(0.54f, 0.50f, 0.46f, 0.50f, 200);
     }
 
+    // Continuous real-time finger-tracking scroll via StrokeDescription.continueStroke (API 26+).
+    // Eliminates fixed ballistic flings: slow thumb movement scrolls 1:1 with zero fling on stop,
+    // while brisk flicks naturally hand velocity to Android's native VelocityTracker.
+    private static final long SCROLL_SEG_MS = 40L;
+    private static final long SCROLL_LIFT_MS = 32L;
+    private static final long SCROLL_CANCEL_MS = 16L;
+    private static final long SCROLL_MAX_HOLD_MS = 12000L;
+
+    private final Object touchScrollLock = new Object();
+    private boolean touchScrollActive = false;
+    private boolean touchScrollInFlight = false;
+    private boolean touchScrollCancel = false;
+    private GestureDescription.StrokeDescription activeScrollStroke = null;
+    private float scrollCurX, scrollCurY;
+    private float scrollPendingDx, scrollPendingDy;
+    private float scrollMinX, scrollMaxX, scrollMinY, scrollMaxY;
+    private int scrollScreenW = 1920, scrollScreenH = 1080;
+    private long scrollStartUptimeMs = 0L;
+
+    private final GestureResultCallback scrollGestureCallback = new GestureResultCallback() {
+        @Override public void onCompleted(GestureDescription gestureDescription) {
+            dispatchNextTouchScrollSegment();
+        }
+        @Override public void onCancelled(GestureDescription gestureDescription) {
+            synchronized (touchScrollLock) {
+                touchScrollActive = false;
+                touchScrollInFlight = false;
+                touchScrollCancel = false;
+                activeScrollStroke = null;
+                scrollPendingDx = 0f;
+                scrollPendingDy = 0f;
+            }
+        }
+    };
+
+    private static float clamp(float v, float lo, float hi) {
+        return Math.max(lo, Math.min(hi, v));
+    }
+
+    public void beginTouchScroll(float anchorU, float anchorV, float initialDu, float initialDv) {
+        int[] sz = getRealScreenSize();
+        GestureDescription gesture = null;
+        synchronized (touchScrollLock) {
+            // If a previous scroll is still finishing its lift segment, ignore overlap cleanly
+            if (touchScrollInFlight) {
+                touchScrollActive = true;
+                touchScrollCancel = false;
+                scrollPendingDx += initialDu * scrollScreenW;
+                scrollPendingDy += initialDv * scrollScreenH;
+                return;
+            }
+            scrollScreenW = Math.max(100, sz[0]);
+            scrollScreenH = Math.max(100, sz[1]);
+            // Keep synthetic pointer safely away from system edge-back / status bar / home gesture strips
+            scrollMinX = scrollScreenW * 0.08f;
+            scrollMaxX = scrollScreenW * 0.92f;
+            scrollMinY = scrollScreenH * 0.10f;
+            scrollMaxY = scrollScreenH * 0.90f;
+
+            float x0 = clamp(anchorU * scrollScreenW, scrollMinX, scrollMaxX);
+            float y0 = clamp(anchorV * scrollScreenH, scrollMinY, scrollMaxY);
+            float x1 = clamp(x0 + initialDu * scrollScreenW, scrollMinX, scrollMaxX);
+            float y1 = clamp(y0 + initialDv * scrollScreenH, scrollMinY, scrollMaxY);
+
+            Path p = new Path();
+            p.moveTo(x0, y0);
+            if (Math.abs(x1 - x0) > 0.25f || Math.abs(y1 - y0) > 0.25f) {
+                p.lineTo(x1, y1);
+            }
+            GestureDescription.StrokeDescription stroke =
+                new GestureDescription.StrokeDescription(p, 0L, SCROLL_SEG_MS, true);
+            activeScrollStroke = stroke;
+            scrollCurX = x1;
+            scrollCurY = y1;
+            scrollPendingDx = 0f;
+            scrollPendingDy = 0f;
+            touchScrollActive = true;
+            touchScrollInFlight = true;
+            touchScrollCancel = false;
+            scrollStartUptimeMs = SystemClock.uptimeMillis();
+            gesture = new GestureDescription.Builder().addStroke(stroke).build();
+        }
+        markSyntheticGesture(SCROLL_SEG_MS);
+        boolean ok = dispatchGesture(gesture, scrollGestureCallback, null);
+        if (!ok) {
+            synchronized (touchScrollLock) {
+                touchScrollActive = false;
+                touchScrollInFlight = false;
+                activeScrollStroke = null;
+            }
+        }
+    }
+
+    public void moveTouchScroll(float du, float dv) {
+        synchronized (touchScrollLock) {
+            if (!touchScrollActive) return;
+            scrollPendingDx += du * scrollScreenW;
+            scrollPendingDy += dv * scrollScreenH;
+        }
+    }
+
+    public void endTouchScroll(boolean cancel) {
+        synchronized (touchScrollLock) {
+            touchScrollActive = false;
+            if (cancel) {
+                touchScrollCancel = true;
+                scrollPendingDx = 0f;
+                scrollPendingDy = 0f;
+            }
+        }
+    }
+
+    private void dispatchNextTouchScrollSegment() {
+        GestureDescription gesture = null;
+        long dur = SCROLL_SEG_MS;
+        synchronized (touchScrollLock) {
+            if (activeScrollStroke == null) {
+                touchScrollInFlight = false;
+                touchScrollActive = false;
+                return;
+            }
+            boolean timedOut = (SystemClock.uptimeMillis() - scrollStartUptimeMs) > SCROLL_MAX_HOLD_MS;
+            boolean cont = touchScrollActive && !touchScrollCancel && !timedOut;
+            float dx = touchScrollCancel ? 0f : scrollPendingDx;
+            float dy = touchScrollCancel ? 0f : scrollPendingDy;
+            scrollPendingDx = 0f;
+            scrollPendingDy = 0f;
+
+            float x0 = scrollCurX;
+            float y0 = scrollCurY;
+            float x1 = clamp(x0 + dx, scrollMinX, scrollMaxX);
+            float y1 = clamp(y0 + dy, scrollMinY, scrollMaxY);
+            Path p = new Path();
+            p.moveTo(x0, y0);
+            if (Math.abs(x1 - x0) > 0.25f || Math.abs(y1 - y0) > 0.25f) {
+                p.lineTo(x1, y1);
+            }
+            dur = cont ? SCROLL_SEG_MS : (touchScrollCancel ? SCROLL_CANCEL_MS : SCROLL_LIFT_MS);
+            GestureDescription.StrokeDescription next = activeScrollStroke.continueStroke(p, 0L, dur, cont);
+            scrollCurX = x1;
+            scrollCurY = y1;
+            if (cont) {
+                activeScrollStroke = next;
+            } else {
+                activeScrollStroke = null;
+                touchScrollActive = false;
+                touchScrollCancel = false;
+            }
+            gesture = new GestureDescription.Builder().addStroke(next).build();
+        }
+        markSyntheticGesture(dur);
+        boolean ok = dispatchGesture(gesture, scrollGestureCallback, null);
+        if (!ok) {
+            synchronized (touchScrollLock) {
+                touchScrollActive = false;
+                touchScrollInFlight = false;
+                touchScrollCancel = false;
+                activeScrollStroke = null;
+            }
+        }
+    }
+
     public boolean actionBack()    { return performGlobalAction(GLOBAL_ACTION_BACK); }
     public boolean actionHome()    { return performGlobalAction(GLOBAL_ACTION_HOME); }
     public boolean actionRecents() { return performGlobalAction(GLOBAL_ACTION_RECENTS); }
