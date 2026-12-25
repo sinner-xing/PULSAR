@@ -255,8 +255,14 @@ Java_dev_pulsar_home_MpvNative_nativeCreate(JNIEnv* env, jclass, jobject surface
     gApi.mpv_set_option_string(mpv, "vo", "gpu");
     gApi.mpv_set_option_string(mpv, "gpu-context", "android");
     gApi.mpv_set_option_string(mpv, "opengl-es", "yes");
-    gApi.mpv_set_option_string(mpv, "hwdec", "mediacodec-copy");
-    gApi.mpv_set_option_string(mpv, "hwdec-codecs", "h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1");
+    // Prefer zero-copy MediaCodec (AImageReader/AHardwareBuffer -> EGLImage) for 8K60 HEVC;
+    // automatically fall back to mediacodec-copy on older devices / unsupported streams.
+    gApi.mpv_set_option_string(mpv, "hwdec", "mediacodec,mediacodec-copy");
+    gApi.mpv_set_option_string(mpv, "hwdec-codecs", "all");
+    gApi.mpv_set_option_string(mpv, "scale", "bilinear");
+    gApi.mpv_set_option_string(mpv, "dscale", "bilinear");
+    gApi.mpv_set_option_string(mpv, "cscale", "bilinear");
+    gApi.mpv_set_option_string(mpv, "dither-depth", "no");
     gApi.mpv_set_option_string(mpv, "ao", "audiotrack,opensles");
     gApi.mpv_set_option_string(mpv, "audio-pitch-correction", "yes");
     gApi.mpv_set_option_string(mpv, "tone-mapping", "bt.2390");

@@ -837,14 +837,14 @@ public final class Smb2Client {
             if (idx < 0 || idx + 48 > secBuf.length) {
                 throw new IOException("服务器未返回 NTLMSSP Challenge");
             }
-            ByteBuffer bb = ByteBuffer.wrap(secBuf, idx, secBuf.length - idx).order(ByteOrder.LITTLE_ENDIAN);
+            ByteBuffer bb = ByteBuffer.wrap(secBuf, idx, secBuf.length - idx).slice().order(ByteOrder.LITTLE_ENDIAN);
             int msgType = bb.getInt(8);
             if (msgType != 2) throw new IOException("非 NTLM Type 2 挑战消息: " + msgType);
             byte[] serverChal = Arrays.copyOfRange(secBuf, idx + 24, idx + 32);
             int tiLen = bb.getShort(40) & 0xffff;
             int tiOff = bb.getInt(44);
             byte[] targetInfo = new byte[0];
-            if (tiLen > 0 && idx + tiOff + tiLen <= secBuf.length) {
+            if (tiLen > 0 && tiOff >= 0 && idx + tiOff + tiLen <= secBuf.length) {
                 targetInfo = Arrays.copyOfRange(secBuf, idx + tiOff, idx + tiOff + tiLen);
             }
             return new Challenge(serverChal, targetInfo);

@@ -31,6 +31,7 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
@@ -110,8 +111,6 @@ public final class MainActivity extends Activity {
     private TextView ctrlModeHintView;
     private TextView cf20StatusView;
     private TextView gestureStatusView;
-    private TextView audioRouteStatusView;
-    private final Button[] audioOutButtons = new Button[2];
     private TextView authHeaderBadge;
     private Button authUsbBtn;
     private Button authAccBtn;
@@ -127,6 +126,7 @@ public final class MainActivity extends Activity {
     private TextView modelStatusView;
     private CheckBox debugEnableCheck;
     private AlertDialog panelChartDialog;
+    private AlertDialog huaweiGuideDialog;
     private CheckBox cbCtrlModelPreview;
     private FrameLayout tabContainer;
     private final View[] tabPages = new View[5];
@@ -141,11 +141,12 @@ public final class MainActivity extends Activity {
     private boolean userDraggingSlider;
     private long lastSyncedSettingsVersion = -1L;
     private final Button[] depthButtons = new Button[3];
-    private final Button[] subpixelButtons = new Button[VrHostService.Subpixel.values().length];
     private TextView depthStatus;
+    private final Button[] upscaleButtons = new Button[5];
+    private TextView aiSrStatusView;
     private SliderBinding slDepthStrength, slDepthPosition;
     private SliderBinding slIpd, slShift, slSharp, slWidth, slDist, slCurve, slPitch, slPredict;
-    private CheckBox cbRequirePulsar, cbScreenInteract, cbLocalSr, cbDist, cbStab, cbRollLock, cbDim, cbPhoneCrop169, cbPhoneSwapEyes, cbPhoneFull3d, cbCinemaFull3d, cbSwapEyes;
+    private CheckBox cbRequirePulsar, cbScreenInteract, cbHardwareMipmap, cbDist, cbStab, cbRollLock, cbDim, cbPhoneCrop169, cbPhoneSwapEyes, cbPhoneFull3d, cbCinemaFull3d, cbSwapEyes;
     private final Button[] lockModeButtons = new Button[3];
     private final Button[] ctrlModeButtons = new Button[4];
     private LinearLayout ctrlPanelGaze, ctrlPanelCf20, ctrlPanelGesture, ctrlPanel6Dof;
@@ -180,9 +181,6 @@ public final class MainActivity extends Activity {
                 if (gestureStatusView != null) {
                     gestureStatusView.setText("手势状态：" + svc.getGestureSummaryText());
                 }
-                if (audioRouteStatusView != null) {
-                    audioRouteStatusView.setText("声音输出：" + svc.getAudioOutputSummaryText());
-                }
                 if (svc.settingsVersion != lastSyncedSettingsVersion && !userDraggingSlider) {
                     lastSyncedSettingsVersion = svc.settingsVersion;
                     syncControlsFromService(svc);
@@ -203,6 +201,7 @@ public final class MainActivity extends Activity {
                 updateCinemaProgressBanner(svc);
                 if (cinemaControlsUi != null) cinemaControlsUi.refreshButtons(svc);
                 syncDepthPanel(svc);
+                updateUpscaleButtons(svc.upscaleMode, svc.getAiSrSummaryText());
             }
             updateAuthBadges();
             uiHandler.postDelayed(this, 800);
@@ -224,10 +223,16 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        DebugLogger.installCrashHandler(this);
 
         Intent svc = new Intent(this, VrHostService.class);
-        if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc);
-        else startService(svc);
+        try {
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc);
+            else startService(svc);
+        } catch (Throwable t) {
+            DebugLogger.log("SVC", "startForegroundService failed, fallback startService: " + t);
+            try { startService(svc); } catch (Throwable ignored) {}
+        }
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -305,6 +310,19 @@ public final class MainActivity extends Activity {
         selectTab(0);
         setContentView(root);
         requestDisplay0Match90Hz();
+
+        if (savedInstanceState == null && DeviceCompat.isHuaweiDevice()
+                && !HomePrefs.isHuaweiGuideDismissed(this)) {
+            VrHostService host = VrHostService.getInstance();
+            if (host == null || !host.isPhoneCapturing()) {
+                DebugLogger.log("DEVICE", "Huawei device detected (" + DeviceCompat.deviceLabel() + "), showing startup guide");
+                uiHandler.post(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        showHuaweiGuideDialog(true);
+                    }
+                });
+            }
+        }
     }
 
     /** Match built-in Display 0 to 90Hz (when supported, e.g. Y700 modeId=4) so SurfaceFlinger runs 1:1 with CV10 90Hz! */
@@ -362,6 +380,10 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         if (panelChartDialog != null) panelChartDialog.dismiss();
+        if (huaweiGuideDialog != null) {
+            huaweiGuideDialog.dismiss();
+            huaweiGuideDialog = null;
+        }
         uiHandler.removeCallbacks(statusPoller);
         super.onPause();
     }
@@ -401,6 +423,31 @@ public final class MainActivity extends Activity {
         box.setPadding(0, dp(8), 0, dp(20));
 
         HomePrefs p = HomePrefs.load(this);
+
+        if (DeviceCompat.isHuaweiDevice()) {
+            LinearLayout hwBanner = new LinearLayout(this);
+            hwBanner.setOrientation(LinearLayout.HORIZONTAL);
+            hwBanner.setGravity(Gravity.CENTER_VERTICAL);
+            hwBanner.setBackground(pillBg(WARN_BG, WARN_STROKE, 12));
+            hwBanner.setPadding(dp(12), dp(9), dp(10), dp(9));
+            LinearLayout.LayoutParams hwLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            hwLp.setMargins(0, 0, 0, dp(10));
+
+            TextView hwText = new TextView(this);
+            hwText.setText("华为机型：请先点「开启巨幕投屏」，再插上眼镜");
+            hwText.setTextColor(0xffffe29e);
+            hwText.setTextSize(12);
+            hwText.setTypeface(Typeface.DEFAULT_BOLD);
+            hwBanner.addView(hwText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            Button hwGuideBtn = btn("查看指南", v -> showHuaweiGuideDialog(false));
+            LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            btnLp.setMargins(dp(8), 0, 0, 0);
+            hwBanner.addView(hwGuideBtn, btnLp);
+            box.addView(hwBanner, hwLp);
+        }
 
         // =====================================================================
         // Card 1: Everyday Actions (日常观影)
@@ -470,21 +517,6 @@ public final class MainActivity extends Activity {
         depth.addView(slDepthStrength.view);
         depth.addView(slDepthPosition.view);
         box.addView(depth);
-
-        LinearLayout subpixel = card("静态子像素（实验）",
-                "CV10 投屏与影院平面主屏 · 红蓝各偏移 1/3 像素 · 服务重启后关闭");
-        LinearLayout subpixelRow = row();
-        for (VrHostService.Subpixel mode : VrHostService.Subpixel.values()) {
-            Button b = btn(mode.label, v -> runSvc(s -> {
-                s.setSubpixel(mode);
-                updateSubpixelButtons(mode);
-            }));
-            subpixelButtons[mode.ordinal()] = b;
-            subpixelRow.addView(b, weightLp());
-        }
-        subpixel.addView(subpixelRow);
-        box.addView(subpixel);
-        updateSubpixelButtons(VrHostService.Subpixel.OFF);
 
         // =====================================================================
         // Card 2: Four-Way Mutually Exclusive Control Mode Switcher
@@ -639,43 +671,6 @@ public final class MainActivity extends Activity {
         habitRow.addView(cbScreenInteract, weightLp());
         cardScreen.addView(habitRow);
 
-        // Audio output switcher (Glasses vs Phone/Tablet speaker + system media output panel)
-        audioRouteStatusView = new TextView(this);
-        audioRouteStatusView.setTextColor(0xff7af5d8);
-        audioRouteStatusView.setTextSize(11);
-        audioRouteStatusView.setPadding(dp(4), dp(8), dp(4), dp(4));
-        audioRouteStatusView.setText("声音输出：" + (VrHostService.getInstance() != null
-            ? VrHostService.getInstance().getAudioOutputSummaryText()
-            : (p.audioOutputMode == HomePrefs.AUDIO_OUT_PHONE ? "手机/平板扬声器" : "CV10 眼镜")));
-        cardScreen.addView(audioRouteStatusView);
-
-        LinearLayout audioRow = row();
-        String[] audioLabels = {"👓 眼镜声音", "📱 手机/平板"};
-        for (int i = 0; i < 2; i++) {
-            final int mode = i;
-            Button ab = btn(audioLabels[i], v -> {
-                runSvc(s -> toast(s.setAudioOutputModeUser(mode)));
-                updateAudioOutButtons(mode);
-            });
-            audioOutButtons[i] = ab;
-            audioRow.addView(ab, weightLp());
-        }
-        audioRow.addView(btn("系统输出", v -> {
-            VrHostService s = VrHostService.getInstance();
-            boolean ok = s != null && s.openSystemAudioOutputSwitcher(this);
-            if (!ok) toast("请在系统下拉控制中心切换全局媒体输出");
-        }), weightLp());
-        audioRow.addView(btn("USB音频设置", v -> {
-            VrHostService s = VrHostService.getInstance();
-            if (s != null && s.openUsbAudioRoutingSettings(this)) {
-                toast("在开发者选项中找到「停用 USB 音频路由」即可全局切到平板喇叭");
-            } else {
-                toast("请打开系统 设置 → 开发者选项 → 停用 USB 音频路由");
-            }
-        }), weightLp());
-        cardScreen.addView(audioRow);
-        updateAudioOutButtons(p.audioOutputMode);
-
         // Collapsible advanced optics & reset inside Card 4
         LinearLayout advOpticsBox = new LinearLayout(this);
         advOpticsBox.setOrientation(LinearLayout.VERTICAL);
@@ -693,12 +688,38 @@ public final class MainActivity extends Activity {
             val -> runSvc(s -> { s.predictLeadMs = val; s.saveSettings(); }));
         advOpticsBox.addView(slShift.view);
         advOpticsBox.addView(slSharp.view);
-        cbLocalSr = check("局部 AI 超分（投屏 / 影院 / PC）", p.localSr, enabled -> {
+        TextView upscaleLabel = new TextView(this);
+        upscaleLabel.setText("直采超分重建算法（互斥切换 · 支持同帧盲测）");
+        upscaleLabel.setTextColor(TEXT_LO);
+        upscaleLabel.setTextSize(12);
+        upscaleLabel.setPadding(0, dp(6), 0, dp(4));
+        advOpticsBox.addView(upscaleLabel);
+        LinearLayout upscaleRow = row();
+        String[] upscaleNames = {"FSR 1.0", "SGSR 1.0", "局部轻AI", "MNN超分", "直采关"};
+        for (int i = 0; i < upscaleButtons.length; i++) {
+            final int mode = i;
+            upscaleButtons[i] = btn(upscaleNames[i], v -> {
+                VrHostService service = VrHostService.getInstance();
+                if (service == null) HomePrefs.saveUpscaleMode(this, mode);
+                else service.setUpscaleMode(mode);
+                updateUpscaleButtons(mode, service != null ? service.getAiSrSummaryText() : "待连接");
+            });
+            upscaleButtons[i].setTextSize(11);
+            upscaleRow.addView(upscaleButtons[i], weightLp());
+        }
+        advOpticsBox.addView(upscaleRow);
+        aiSrStatusView = new TextView(this);
+        aiSrStatusView.setTextColor(TEXT_LO);
+        aiSrStatusView.setTextSize(11);
+        aiSrStatusView.setPadding(0, dp(3), 0, dp(4));
+        advOpticsBox.addView(aiSrStatusView);
+        updateUpscaleButtons(p.upscaleMode, "待启动");
+        cbHardwareMipmap = check("抗闪烁 Mipmap + 4× 各向异性过滤（投屏 / 影院）", p.hardwareMipmap, enabled -> {
             VrHostService service = VrHostService.getInstance();
-            if (service == null) HomePrefs.saveLocalSr(this, enabled);
-            else service.setLocalSr(enabled);
+            if (service == null) HomePrefs.saveHardwareMipmap(this, enabled);
+            else service.setHardwareMipmap(enabled);
         });
-        advOpticsBox.addView(cbLocalSr);
+        advOpticsBox.addView(cbHardwareMipmap);
         advOpticsBox.addView(slPredict.view);
 
         LinearLayout advCheckRow = row();
@@ -1726,6 +1747,112 @@ public final class MainActivity extends Activity {
             .show();
     }
 
+    private void showHuaweiGuideDialog(boolean allowDontShowAgain) {
+        if (huaweiGuideDialog != null && huaweiGuideDialog.isShowing()) {
+            return;
+        }
+        ScrollView sv = new ScrollView(this);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(14), dp(18), dp(8));
+
+        String devLabel = DeviceCompat.deviceLabel();
+        TextView intro = new TextView(this);
+        intro.setText((devLabel.isEmpty() ? "检测到华为设备。" : ("检测到华为设备（" + devLabel + "）。"))
+            + "\n华为手机直接插入 VR Glass 时会自动输出系统画面，可能导致戴上眼镜后看不到 PULSAR Home 画面。请按图示顺序操作：");
+        intro.setTextColor(TEXT_LO);
+        intro.setTextSize(13);
+        intro.setLineSpacing(dp(3), 1f);
+        content.addView(intro);
+
+        ImageView guideImg = new ImageView(this);
+        guideImg.setImageResource(R.drawable.huawei_connect_guide);
+        guideImg.setAdjustViewBounds(true);
+        guideImg.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        guideImg.setClipToOutline(true);
+        guideImg.setOutlineProvider(new android.view.ViewOutlineProvider() {
+            @Override public void getOutline(View view, android.graphics.Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(12));
+            }
+        });
+        LinearLayout.LayoutParams imgLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        imgLp.setMargins(0, dp(12), 0, dp(4));
+        content.addView(guideImg, imgLp);
+
+        String[][] steps = {
+            {"1. 断开眼镜", "如果已连接，请先拔掉 VR Glass 连接线。"},
+            {"2. 打开 APP", "在手机上启动 PULSAR Home。"},
+            {"3. 点击投屏", "点下方「立即开启投屏」（或首页「▶ 开启巨幕投屏」）并同意授权。"},
+            {"4. 重连眼镜", "投屏启动后再插上 VR Glass 并佩戴，即可看到空间桌面。"}
+        };
+        LinearLayout stepsCard = new LinearLayout(this);
+        stepsCard.setOrientation(LinearLayout.VERTICAL);
+        stepsCard.setBackground(pillBg(CARD_BG, CARD_STROKE, 10));
+        stepsCard.setPadding(dp(12), dp(8), dp(12), dp(8));
+        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        scLp.setMargins(0, dp(8), 0, 0);
+        for (int i = 0; i < steps.length; i++) {
+            TextView line = new TextView(this);
+            line.setText(steps[i][0] + "：" + steps[i][1]);
+            line.setTextColor(TEXT_HI);
+            line.setTextSize(12);
+            line.setLineSpacing(dp(2), 1f);
+            if (i > 0) line.setPadding(0, dp(5), 0, 0);
+            stepsCard.addView(line);
+        }
+        content.addView(stepsCard, scLp);
+
+        final CheckBox cbDontShow;
+        if (allowDontShowAgain) {
+            cbDontShow = new CheckBox(this);
+            cbDontShow.setText("下次启动不再自动提示（可在首页顶部随时重看）");
+            cbDontShow.setTextColor(TEXT_LO);
+            cbDontShow.setTextSize(12);
+            LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cbLp.setMargins(0, dp(12), 0, 0);
+            content.addView(cbDontShow, cbLp);
+        } else {
+            cbDontShow = null;
+        }
+        sv.addView(content);
+
+        VrHostService host = VrHostService.getInstance();
+        boolean alreadyCasting = (host != null && host.isPhoneCapturing());
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+            .setTitle("华为机型使用指南")
+            .setView(sv);
+
+        if (!alreadyCasting) {
+            builder.setPositiveButton("立即开启投屏", (d, w) -> {
+                if (cbDontShow != null && cbDontShow.isChecked()) {
+                    HomePrefs.setHuaweiGuideDismissed(this, true);
+                }
+                requestProjection();
+            });
+            builder.setNegativeButton("知道了", (d, w) -> {
+                if (cbDontShow != null && cbDontShow.isChecked()) {
+                    HomePrefs.setHuaweiGuideDismissed(this, true);
+                }
+            });
+        } else {
+            builder.setPositiveButton("知道了", (d, w) -> {
+                if (cbDontShow != null && cbDontShow.isChecked()) {
+                    HomePrefs.setHuaweiGuideDismissed(this, true);
+                }
+            });
+        }
+
+        huaweiGuideDialog = builder.create();
+        huaweiGuideDialog.setOnDismissListener(d -> {
+            if (huaweiGuideDialog == d) huaweiGuideDialog = null;
+        });
+        huaweiGuideDialog.show();
+    }
+
     private void startCf20ScanFlow() {
         if (!Cf20BleDriver.hasBlePermissions(this)) {
             if (android.os.Build.VERSION.SDK_INT >= 31) {
@@ -2018,37 +2145,15 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void updateSubpixelButtons(VrHostService.Subpixel mode) {
-        for (int i = 0; i < subpixelButtons.length; i++) {
-            Button b = subpixelButtons[i];
-            boolean active = i == mode.ordinal();
-            b.setSelected(active);
-            b.setTextColor(active ? BG_DARK : TEXT_HI);
-            b.setBackground(pillBg(active ? ACCENT : BTN_BG, active ? ACCENT : BTN_STROKE, 10));
-        }
-    }
-
-    private void updateAudioOutButtons(int activeMode) {
-        for (int i = 0; i < audioOutButtons.length; i++) {
-            Button b = audioOutButtons[i];
-            if (b == null) continue;
-            boolean sel = (i == activeMode);
-            b.setTextColor(sel ? BG_DARK : TEXT_HI);
-            b.setBackground(pillBg(sel ? ACCENT : BTN_BG, sel ? ACCENT : BTN_STROKE, 10));
-        }
-    }
-
     private void syncControlsFromPrefs(HomePrefs p) {
         if (p == null) return;
         syncingUi = true;
         try {
             updateLockModeButtons(p.cinemaLockMode);
             updateControlModeButtons(p.controlMode);
-            updateAudioOutButtons(p.audioOutputMode);
             updateCinema3dButtons(p.cinemaStereoMode);
             updatePhoneTheaterButton(p.phoneTheaterMode);
             VrHostService liveSvc = VrHostService.getInstance();
-            updateSubpixelButtons(liveSvc == null ? VrHostService.Subpixel.OFF : liveSvc.subpixel);
             if (liveSvc != null) {
                 updatePhone3dButtons(liveSvc.phoneStereoMode);
                 updateCinema3dButtons(liveSvc.cinemaStereoMode);
@@ -2064,7 +2169,8 @@ public final class MainActivity extends Activity {
             if (slPredict != null) slPredict.setValue(Math.round(p.predictLeadMs));
             if (cbRequirePulsar != null) cbRequirePulsar.setChecked(p.requirePulsar);
             if (cbScreenInteract != null) cbScreenInteract.setChecked(p.screenInteract);
-            if (cbLocalSr != null) cbLocalSr.setChecked(p.localSr);
+            updateUpscaleButtons(p.upscaleMode, liveSvc != null ? liveSvc.getAiSrSummaryText() : "待启动");
+            if (cbHardwareMipmap != null) cbHardwareMipmap.setChecked(p.hardwareMipmap);
             if (cbDist != null) cbDist.setChecked(p.enableDistortion);
             if (cbStab != null) cbStab.setChecked(p.stabilization);
             if (cbRollLock != null) cbRollLock.setChecked(p.rollLock);
@@ -2102,8 +2208,6 @@ public final class MainActivity extends Activity {
         try {
             updateLockModeButtons(svc.cinemaLockMode);
             updateControlModeButtons(svc.controlMode);
-            updateAudioOutButtons(svc.audioOutputMode);
-            updateSubpixelButtons(svc.subpixel);
             updatePhone3dButtons(svc.phoneStereoMode);
             updateCinema3dButtons(svc.cinemaStereoMode);
             updatePhoneTheaterButton(svc.phoneTheaterMode);
@@ -2117,7 +2221,8 @@ public final class MainActivity extends Activity {
             if (slPredict != null) slPredict.setValue(Math.round(svc.predictLeadMs));
             if (cbRequirePulsar != null) cbRequirePulsar.setChecked(svc.requirePulsar);
             if (cbScreenInteract != null) cbScreenInteract.setChecked(svc.screenInteract);
-            if (cbLocalSr != null) cbLocalSr.setChecked(svc.localSr);
+            updateUpscaleButtons(svc.upscaleMode, svc.getAiSrSummaryText());
+            if (cbHardwareMipmap != null) cbHardwareMipmap.setChecked(svc.hardwareMipmap);
             if (cbDist != null) cbDist.setChecked(svc.enableDistortion);
             if (cbStab != null) cbStab.setChecked(svc.stabilizationEnabled);
             if (cbRollLock != null) cbRollLock.setChecked(svc.rollLock);
@@ -2127,6 +2232,25 @@ public final class MainActivity extends Activity {
             if (cbSwapEyes != null) cbSwapEyes.setChecked(svc.cinemaSwapEyes);
         } finally {
             syncingUi = false;
+        }
+    }
+
+    private void updateUpscaleButtons(int mode, String aiStatus) {
+        for (int i = 0; i < upscaleButtons.length; i++) {
+            Button b = upscaleButtons[i];
+            if (b == null) continue;
+            boolean active = (i == mode);
+            b.setTextColor(active ? BG_DARK : TEXT_HI);
+            b.setBackground(pillBg(active ? ACCENT : BTN_BG, active ? ACCENT : BTN_STROKE, 10));
+        }
+        if (aiSrStatusView != null) {
+            if (mode == VrEngineNative.UPSCALE_AI_MNN) {
+                aiSrStatusView.setVisibility(View.VISIBLE);
+                aiSrStatusView.setText("MNN 视口中心 2× 超分：" + (aiStatus == null ? "加载中" : aiStatus)
+                    + "\n模型热加载路径：/sdcard/PULSAR/models/sr_quicksr_x2.mnn 或 sr_fsrcnn_x2.mnn");
+            } else {
+                aiSrStatusView.setVisibility(View.GONE);
+            }
         }
     }
 

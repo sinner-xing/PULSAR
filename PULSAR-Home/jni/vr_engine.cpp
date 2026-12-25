@@ -44,6 +44,7 @@ typedef EGLBoolean (EGLAPIENTRYP PFNEGLGETFRAMETIMESTAMPSANDROIDPROC)(EGLDisplay
 #include "cv10_optics.h"
 #include "fsr1.h"
 #include "local_sr.h"
+#include "sgsr1.h"
 #include "external_pose_state.h"
 #include "gesture_state.h"
 #include "imu_fusion.h"
@@ -51,6 +52,7 @@ typedef EGLBoolean (EGLAPIENTRYP PFNEGLGETFRAMETIMESTAMPSANDROIDPROC)(EGLDisplay
 #include "pulsar_6dof.h"
 #include "spatial_window.h"
 #include "screen_depth.h"
+#include "viewport_ai_sr.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  "PulsarHome", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "PulsarHome", __VA_ARGS__)
@@ -908,6 +910,7 @@ public:
     GLuint vaoRay = 0, vboRay = 0;
     GLuint vaoEmpty = 0;
     ScreenDepth depth;
+    ViewportAiSr aiSr;
     int presentedDepthSlot = -1;
     float presentedDepthInset = 0.f;
     GLuint probeProgram = 0, sizeProgram = 0, probeFbo = 0;
@@ -1027,8 +1030,12 @@ void main() {
     }
     uint64_t sourceFrames[kMaxWindows] = {};
     struct {
-        GLuint program = 0, texture = 0, fbo = 0;
+        GLuint program = 0, mipProgram = 0, texture = 0, fbo = 0;
         GLint matrix, size, crop, grid;
+        GLint mipMatrix, mipCrop;
+        float maxAniso = 1.0f;
+        int mode = 0; // 0=none, 1=EASU upscale, 2=Hardware Mipmap+AF
+        int maxLevel = 1000;
         EasuSize output{};
         int slot = -1;
         uint64_t frame = 0;
@@ -1103,7 +1110,8 @@ void main() {
     bool ctrlPreviewShowHand = false;
     struct {
         GLint uEyeTex = -1, uEye = -1, uDist = -1, uDisp = -1;
-        GLint uLocalSr = -1, uSubpixelShift = -1;
+        GLint uLocalSr = -1, uUpscaleMode = -1;
+        GLint uAiSrActive = -1, uAiSrTex = -1, uAiSrRoiL = -1, uAiSrRoiR = -1, uAiSrWrapX = -1;
         GLint uCenterShift = -1, uSharpness = -1, uDim = -1, uEnableDistort = -1, uCv10Rotate = -1;
         GLint uHasSecondaryWin = -1, uHasEyeFg = -1, uTimewarpMat = -1;
         GLint uScreenDepth = -1, uDepthParams = -1, uDepthInset = -1;
@@ -2322,10 +2330,11 @@ void main() {
         progModel = linkProgram(kModelVert, kModelFrag);
         const std::string warpShader = std::string(kFsrHeader) + kRcas
             + "uniform highp samplerExternalOES uDirectTex;\n#define SR_SOURCE uDirectTex\n"
-            + kLocalSr + kWarpFragShader;
+            + kDirectSphereEasu + kSgsr1 + kLocalSr + kWarpFragShader;
         progWarp  = linkProgram(kWarpVertShader, warpShader.c_str());
         easu.program = linkProgram(kWarpVertShader, (easuShader + kDirectEasu).c_str());
-        for (GLuint p : {progWin, progWarp, easu.program}) {
+        easu.mipProgram = linkProgram(kWarpVertShader, (std::string(kFsrHeader) + kDirectMipBlit).c_str());
+        for (GLuint p : {progWin, progWarp, easu.program, easu.mipProgram}) {
             GLint linked = 0;
             glGetProgramiv(p, GL_LINK_STATUS, &linked);
             if (!linked) return false;
@@ -2336,6 +2345,18 @@ void main() {
         easu.size = glGetUniformLocation(easu.program, "uTexSize");
         easu.crop = glGetUniformLocation(easu.program, "uCrop");
         easu.grid = glGetUniformLocation(easu.program, "uGrid");
+        glUseProgram(easu.mipProgram);
+        glUniform1i(glGetUniformLocation(easu.mipProgram, "uTex"), 2);
+        easu.mipMatrix = glGetUniformLocation(easu.mipProgram, "uTexMat");
+        easu.mipCrop = glGetUniformLocation(easu.mipProgram, "uCrop");
+        easu.maxAniso = 1.0f;
+        const char* glExts = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+        if (glExts && std::strstr(glExts, "GL_EXT_texture_filter_anisotropic")) {
+            float gpuMax = 1.0f;
+            glGetFloatv(0x84FF /* GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT */, &gpuMax);
+            easu.maxAniso = std::clamp(gpuMax, 1.0f, 4.0f);
+        }
+        LOGI("Direct layer hardware mipmap ready (anisotropy=%.1fx)", easu.maxAniso);
         glGenFramebuffers(1, &easu.fbo);
         glGenTextures(1, &easu.texture);
         glBindTexture(GL_TEXTURE_2D, easu.texture);
@@ -2343,10 +2364,17 @@ void main() {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        easu.mode = 0;
+        easu.output = {};
         locWin.uLocalSr = glGetUniformLocation(progWin, "uLocalSr");
         locWin.uSrCast = glGetUniformLocation(progWin, "uSrCast");
         locWarp.uLocalSr = glGetUniformLocation(progWarp, "uLocalSr");
-        locWarp.uSubpixelShift = glGetUniformLocation(progWarp, "uSubpixelShift");
+        locWarp.uUpscaleMode = glGetUniformLocation(progWarp, "uUpscaleMode");
+        locWarp.uAiSrActive = glGetUniformLocation(progWarp, "uAiSrActive");
+        locWarp.uAiSrTex = glGetUniformLocation(progWarp, "uAiSrTex");
+        locWarp.uAiSrRoiL = glGetUniformLocation(progWarp, "uAiSrRoiL");
+        locWarp.uAiSrRoiR = glGetUniformLocation(progWarp, "uAiSrRoiR");
+        locWarp.uAiSrWrapX = glGetUniformLocation(progWarp, "uAiSrWrapX");
         locWin.uSharpness = glGetUniformLocation(progWin, "uSharpness");
         locWarp.uEasuTex = glGetUniformLocation(progWarp, "uEasuTex");
         locWarp.uEasuActive = glGetUniformLocation(progWarp, "uEasuActive");
@@ -2623,43 +2651,72 @@ void main() {
         return true;
     }
 
-    bool prepareEasu(int slot, const SpatialWindow& w, const float* matrix,
-                     uint64_t frame, EasuSize out) {
+    bool prepareDirect2D(int slot, const SpatialWindow& w, const float* matrix,
+                         uint64_t frame, EasuSize out, int targetMode) {
         const auto& src = easu.source;
-        bool resize = out.w != easu.output.w || out.h != easu.output.h;
-        // Every SurfaceTexture matrix update increments sourceFrames.
-        if (!resize && easu.slot == slot && easu.frame == frame &&
+        const bool isSplit3d = isSbsStereoMode(w.stereoMode) || isOuStereoMode(w.stereoMode);
+        const int wantMaxLevel = (targetMode == 2 && isSplit3d) ? 4 : 1000;
+        const bool resize = out.w != easu.output.w || out.h != easu.output.h;
+        const bool modeChanged = (easu.mode != targetMode) || (easu.maxLevel != wantMaxLevel);
+        // Every SurfaceTexture matrix update increments sourceFrames; skip redundant blit/mipmap on 90Hz head-turn frames!
+        if (!resize && !modeChanged && easu.slot == slot && easu.frame == frame &&
             src.texW == w.texW && src.texH == w.texH && src.stereoMode == w.stereoMode &&
             src.cropOffX == w.cropOffX && src.cropOffY == w.cropOffY &&
             src.cropScaleX == w.cropScaleX && src.cropScaleY == w.cropScaleY) return true;
 
         glBindFramebuffer(GL_FRAMEBUFFER, easu.fbo);
+        glActiveTexture(GL_TEXTURE5);
+        glBindTexture(GL_TEXTURE_2D, easu.texture);
         if (resize) {
-            glActiveTexture(GL_TEXTURE5);
-            glBindTexture(GL_TEXTURE_2D, easu.texture);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, out.w, out.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, easu.texture, 0);
             GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
             if (status != GL_FRAMEBUFFER_COMPLETE) {
-                LOGE("FSR EASU framebuffer %dx%d incomplete: %#x", out.w, out.h, status);
+                LOGE("Direct 2D framebuffer %dx%d incomplete: %#x", out.w, out.h, status);
                 glBindFramebuffer(GL_FRAMEBUFFER, 0);
                 return false;
             }
             easu.output = out;
         }
+        if (resize || modeChanged) {
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                            targetMode == 2 ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, wantMaxLevel);
+            if (easu.maxAniso > 1.0f) {
+                glTexParameterf(GL_TEXTURE_2D, 0x84FE /* GL_TEXTURE_MAX_ANISOTROPY_EXT */,
+                                targetMode == 2 ? easu.maxAniso : 1.0f);
+            }
+            easu.maxLevel = wantMaxLevel;
+        }
+
         glDisable(GL_BLEND);
         glDisable(GL_DEPTH_TEST);
         glViewport(0, 0, out.w, out.h);
-        glUseProgram(easu.program);
         glActiveTexture(GL_TEXTURE2);
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, w.oesTexId);
-        glUniformMatrix4fv(easu.matrix, 1, GL_FALSE, matrix);
-        glUniform2f(easu.size, w.texW, w.texH);
-        glUniform4f(easu.crop, w.cropOffX, w.cropOffY, w.cropScaleX, w.cropScaleY);
-        glUniform2f(easu.grid, isSbsStereoMode(w.stereoMode) ? 2 : 1, isOuStereoMode(w.stereoMode) ? 2 : 1);
+        if (targetMode == 1) {
+            glUseProgram(easu.program);
+            glUniformMatrix4fv(easu.matrix, 1, GL_FALSE, matrix);
+            glUniform2f(easu.size, w.texW, w.texH);
+            glUniform4f(easu.crop, w.cropOffX, w.cropOffY, w.cropScaleX, w.cropScaleY);
+            glUniform2f(easu.grid, isSbsStereoMode(w.stereoMode) ? 2 : 1, isOuStereoMode(w.stereoMode) ? 2 : 1);
+        } else {
+            glUseProgram(easu.mipProgram);
+            glUniformMatrix4fv(easu.mipMatrix, 1, GL_FALSE, matrix);
+            glUniform4f(easu.mipCrop, w.cropOffX, w.cropOffY, w.cropScaleX, w.cropScaleY);
+        }
         glBindVertexArray(vaoEmpty);
         glDrawArrays(GL_TRIANGLES, 0, 3);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+        if (targetMode == 2) {
+            glActiveTexture(GL_TEXTURE5);
+            glBindTexture(GL_TEXTURE_2D, easu.texture);
+            glGenerateMipmap(GL_TEXTURE_2D);
+        }
+
+        easu.mode = targetMode;
         easu.slot = slot;
         easu.frame = frame;
         easu.source = w;
@@ -3470,9 +3527,10 @@ void main() {
             hoveredV = bestV;
 
             // Select primary active screen for Direct Single-Pass Compositor (zero FBO double-resampling!)
+            // Covers both Planar (2D/SBS/OU) and Spherical ("Spherical Pro-HD": VR180/VR360/Fisheye/EAC)!
             const int directOrder[3] = {1, 0, 2}; // Cinema 3D -> Phone Screen -> PC Desktop
             for (int cand : directOrder) {
-                if (windows[cand].visible && windows[cand].hasFrame && windows[cand].stereoMode < STEREO_VR180) {
+                if (windows[cand].visible && windows[cand].hasFrame) {
                     directSlot = cand;
                     directWin = windows[cand];
                     directFrame = sourceFrames[cand];
@@ -3692,10 +3750,26 @@ void main() {
 
         depth.update(depthMode, directSlot, directWin, directTexMat, directFrame, vaoEmpty);
 
-        EasuSize out{};
-        if (directSlot >= 0 && snapOptics.sharpness > 0.f) {
-            out = directEasuSize(directWin, std::min(surfaceW / 2, surfaceH), snapOptics.distortionEnabled);
-            if (out.w && !prepareEasu(directSlot, directWin, directTexMat, directFrame, out)) return;
+        const bool directIsSphere = (directSlot >= 0) && isSphereStereoMode(directWin.stereoMode);
+        const bool wantAiSr = (snapOptics.upscaleMode == UPSCALE_AI_MNN) && (directSlot >= 0);
+        aiSr.update(wantAiSr, directSlot, directWin, directTexMat, directFrame, headQ, vaoEmpty);
+
+        int direct2dMode = 0; // 0=raw OES (or single-pass spherical/SGSR/LocalSR), 1=FSR EASU upscale, 2=Hardware Mipmap+AF
+        // Never route Spherical Direct Layer through 4096-capped prepareDirect2D (preserves native 8K VR180 OES!).
+        if (directSlot >= 0 && !directIsSphere) {
+            const EasuSize easuOut = directEasuSize(directWin, std::min(surfaceW / 2, surfaceH), snapOptics.distortionEnabled);
+            const bool wantPlanarEasu = (snapOptics.upscaleMode == UPSCALE_FSR1 || snapOptics.upscaleMode == UPSCALE_AI_MNN)
+                                     && (snapOptics.sharpness > 0.f);
+            if (easuOut.w > 0) {
+                if (wantPlanarEasu && prepareDirect2D(directSlot, directWin, directTexMat, directFrame, easuOut, 1)) {
+                    direct2dMode = 1;
+                }
+            } else if (snapOptics.hardwareMipmap) {
+                EasuSize mipOut = directMipSize(directWin, 4096);
+                if (mipOut.w > 0 && prepareDirect2D(directSlot, directWin, directTexMat, directFrame, mipOut, 2)) {
+                    direct2dMode = 2;
+                }
+            }
         }
 
         // Upload any newly loaded FBX controller meshes / textures on GL thread
@@ -3734,7 +3808,9 @@ void main() {
         if (useFastBg) {
             float qDot = std::fabs(bgCacheHeadQ.x * headQ.x + bgCacheHeadQ.y * headQ.y
                                  + bgCacheHeadQ.z * headQ.z + bgCacheHeadQ.w * headQ.w);
-            bool cacheHit = (snapCinemaLockMode == kLockFixed0Dof)
+            const bool directOpaque360 = directIsSphere && isFull360StereoMode(directWin.stereoMode);
+            bool cacheHit = !directOpaque360
+                && (snapCinemaLockMode == kLockFixed0Dof)
                 && bgCacheValid && (bgCacheFramesAgo < 6)
                 && std::fabs(bgCacheDim - snapCinemaDim) < 1e-4f
                 && std::fabs(bgCacheFovY - snapOptics.fovYDeg) < 1e-4f
@@ -3743,7 +3819,7 @@ void main() {
             if (cacheHit) {
                 bgCacheFramesAgo++;
             } else {
-                const bool pureDark = isPureDarkBackdrop(snapCinemaDim);
+                const bool pureDark = isPureDarkBackdrop(snapCinemaDim) || directOpaque360;
                 glDisable(GL_DEPTH_TEST);
                 glDepthMask(GL_FALSE);
                 for (int eye = 0; eye < 2; ++eye) {
@@ -3783,7 +3859,7 @@ void main() {
                     glDrawArrays(GL_TRIANGLES, 0, 6);
                 }
                 glDepthMask(GL_TRUE);
-                if (snapCinemaLockMode == kLockFixed0Dof) {
+                if (snapCinemaLockMode == kLockFixed0Dof && !directOpaque360) {
                     bgCacheValid = true;
                     bgCacheFramesAgo = 0;
                     bgCacheDim = snapCinemaDim;
@@ -3804,7 +3880,8 @@ void main() {
                     break;
                 }
             }
-            const bool pureDark = isPureDarkBackdrop(snapCinemaDim);
+            const bool pureDark = isPureDarkBackdrop(snapCinemaDim)
+                || (directIsSphere && isFull360StereoMode(directWin.stereoMode));
             const bool skipBackdrop = shouldSkipHomeBackdrop(hasOpaqueFull360) || pureDark;
             if (useLightEye) glDisable(GL_DEPTH_TEST);
             else glEnable(GL_DEPTH_TEST);
@@ -4142,12 +4219,8 @@ void main() {
         glUniform4fv(locWarp.uDisp, 1, snapOptics.disp);
         glUniform1f(locWarp.uCenterShift, snapOptics.totalCenterShift());
         glUniform1f(locWarp.uSharpness, snapOptics.sharpness);
-        glUniform1i(locWarp.uLocalSr, snapOptics.localSr && directSlot >= 0);
-        const bool subpixelTarget = snapOptics.cv10PanelRotate && (directSlot == 0 || directSlot == 1);
-        const int direction = subpixelTarget ? snapOptics.subpixelDirection : 0;
-        const float shift = direction < 0 ? -1.f / 3.f : 1.f / 3.f;
-        glUniform2f(locWarp.uSubpixelShift, std::abs(direction) == 1 ? shift : 0.f,
-                    std::abs(direction) == 2 ? shift : 0.f);
+        glUniform1i(locWarp.uUpscaleMode, snapOptics.upscaleMode);
+        glUniform1i(locWarp.uLocalSr, (snapOptics.upscaleMode == UPSCALE_LOCAL_SR || snapOptics.localSr) && directSlot >= 0);
         glUniform1f(locWarp.uDim, snapCinemaDim);
         glUniform1i(locWarp.uEnableDistort, snapOptics.distortionEnabled ? 1 : 0);
         glUniform1i(locWarp.uCv10Rotate, snapOptics.cv10PanelRotate ? 1 : 0);
@@ -4163,7 +4236,7 @@ void main() {
         glActiveTexture(GL_TEXTURE5);
         glBindTexture(GL_TEXTURE_2D, easu.texture);
         glUniform1i(locWarp.uEasuTex, 5);
-        glUniform1i(locWarp.uEasuActive, out.w != 0);
+        glUniform1i(locWarp.uEasuActive, direct2dMode);
 
         glActiveTexture(GL_TEXTURE3);
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, snapWindows[kSlotHud].oesTexId);
@@ -4185,14 +4258,18 @@ void main() {
         Vec3 eyePosL = headP_warp + headQ_warp.rotate({-0.5f * snapOptics.ipdMeters, 0.0f, 0.0f});
         Vec3 eyePosR = headP_warp + headQ_warp.rotate({ 0.5f * snapOptics.ipdMeters, 0.0f, 0.0f});
 
-        // Bind Direct Single-Pass Compositor Layer 1 (Primary Content Screen)
+        // Bind Direct Single-Pass Compositor Layer 1 (Primary Content Screen: Planar or Spherical Pro-HD)
         glUniform1i(locWarp.uDirectSlot, directSlot);
         if (directSlot >= 0) {
-            Quat winQ = directWin.orientation();
+            Quat winQ = directIsSphere ? directWin.sphereOrientation() : directWin.orientation();
             Quat invWinQ = winQ.conj();
-            Vec3 winCtr = directWin.center(headP_warp);
-            Vec3 origL = invWinQ.rotate(eyePosL - winCtr);
-            Vec3 origR = invWinQ.rotate(eyePosR - winCtr);
+            Vec3 origL{0.0f, 0.0f, 0.0f};
+            Vec3 origR{0.0f, 0.0f, 0.0f};
+            if (!directIsSphere) {
+                Vec3 winCtr = directWin.center(headP_warp);
+                origL = invWinQ.rotate(eyePosL - winCtr);
+                origR = invWinQ.rotate(eyePosR - winCtr);
+            }
 
             Quat rayRotQ = (invWinQ * headQ_warp).normalized();
             Mat4 dm = Mat4::fromQuatTrans(rayRotQ, {0, 0, 0});
@@ -4201,7 +4278,6 @@ void main() {
                 dm.m[4], dm.m[5], dm.m[6],
                 dm.m[8], dm.m[9], dm.m[10]
             };
-            float R = directWin.effectiveRadius();
 
             glUniformMatrix4fv(locWarp.uDirectTexMat, 1, GL_FALSE, directTexMat);
             glUniform2f(locWarp.uDirectTexSize,
@@ -4210,14 +4286,38 @@ void main() {
             glUniform3f(locWarp.uDirectEyeOrigL, origL.x, origL.y, origL.z);
             glUniform3f(locWarp.uDirectEyeOrigR, origR.x, origR.y, origR.z);
             glUniformMatrix3fv(locWarp.uDirectRayRot, 1, GL_FALSE, directRot3);
-            glUniform4f(locWarp.uDirectGeom, directWin.effectiveWidth(), directWin.height(), directWin.curvature, R);
+            if (directIsSphere) {
+                glUniform4f(locWarp.uDirectGeom, 0.0f, 0.0f, 0.0f, directWin.sphereVerticalFov());
+                glUniform3f(locWarp.uDirectHover, 0.0f, 0.5f, 0.5f);
+                glUniform1f(locWarp.uDirectGrabbed, 0.0f);
+            } else {
+                float R = directWin.effectiveRadius();
+                glUniform4f(locWarp.uDirectGeom, directWin.effectiveWidth(), directWin.height(), directWin.curvature, R);
+                float directHoverA = directWin.hovered ? snapContentReticleAlpha : 0.0f;
+                glUniform3f(locWarp.uDirectHover, directHoverA, directWin.hitU, directWin.hitV);
+                glUniform1f(locWarp.uDirectGrabbed, directWin.resizing ? (2.0f + static_cast<float>(std::max(0, directWin.resizeCorner))) : (directWin.grabbed ? 1.0f : 0.0f));
+            }
             glUniform1i(locWarp.uDirectStereoMode, directWin.stereoMode);
             glUniform1i(locWarp.uDirectSwapEyes, directWin.swapEyes ? 1 : 0);
             glUniform4f(locWarp.uDirectUvCrop,
                         directWin.cropOffX, directWin.cropOffY, directWin.cropScaleX, directWin.cropScaleY);
-            float directHoverA = directWin.hovered ? snapContentReticleAlpha : 0.0f;
-            glUniform3f(locWarp.uDirectHover, directHoverA, directWin.hitU, directWin.hitV);
-            glUniform1f(locWarp.uDirectGrabbed, directWin.resizing ? (2.0f + static_cast<float>(std::max(0, directWin.resizeCorner))) : (directWin.grabbed ? 1.0f : 0.0f));
+        }
+
+        // Bind optional center-viewport MNN AI SR 2x overlay (strictly verified against slot/rev/frame/mode)
+        const bool aiSrValid = wantAiSr && aiSr.presented.ready
+            && aiSr.presented.slot == directSlot
+            && aiSr.presented.revision == directWin.sourceRevision
+            && aiSr.presented.frame == directFrame
+            && aiSr.presented.stereoMode == directWin.stereoMode
+            && aiSr.presented.roi[0].valid;
+        glUniform1i(locWarp.uAiSrActive, aiSrValid ? 1 : 0);
+        glUniform1i(locWarp.uAiSrTex, 6);
+        if (aiSrValid) {
+            const auto& rL = aiSr.presented.roi[0];
+            const auto& rR = aiSr.presented.roi[1].valid ? aiSr.presented.roi[1] : rL;
+            glUniform4f(locWarp.uAiSrRoiL, rL.uvMinX, rL.uvMinY, rL.uvMaxX, rL.uvMaxY);
+            glUniform4f(locWarp.uAiSrRoiR, rR.uvMinX, rR.uvMinY, rR.uvMaxX, rR.uvMaxY);
+            glUniform1i(locWarp.uAiSrWrapX, rL.wrapX ? 1 : 0);
         }
 
         // Bind Direct Single-Pass Compositor Layer 2 (Native Floating VR HUD at 2x Retina 3200x1440 -> CV10 LCD!)
@@ -4265,7 +4365,13 @@ void main() {
         // Keep a single copy of the optical shader per fragment on Adreno.
         // Both viewports use the same late pose and are presented together.
         const int split = surfaceW / 2;
+        const bool aiSrSplitStereo = aiSrValid && (isSbsStereoMode(directWin.stereoMode) || isOuStereoMode(directWin.stereoMode));
         for (int eye = 0; eye < 2; ++eye) {
+            if (aiSrValid) {
+                glActiveTexture(GL_TEXTURE6);
+                glBindTexture(GL_TEXTURE_2D, aiSr.texture[aiSrSplitStereo ? eye : 0]);
+                glActiveTexture(GL_TEXTURE0);
+            }
             glBindTexture(GL_TEXTURE_2D, sampleBgEye ? bgEyeColor[eye] : eyeColor[eye]);
             if (!sampleBgEye) glGenerateMipmap(GL_TEXTURE_2D);
             glUniform1i(locWarp.uEye, eye);
@@ -4370,6 +4476,7 @@ void main() {
 
     void releaseEgl() {
         depth.release();
+        aiSr.stop();
         panelProgram = probeProgram = sizeProgram = probeFbo = 0;
         easu = {};
         if (eglDisplay != EGL_NO_DISPLAY) {
@@ -4432,6 +4539,7 @@ JNIEXPORT jboolean JNICALL Java_dev_pulsar_home_VrEngineNative_initSurface(
     if (!ph::gEngine || !surface) return JNI_FALSE;
     ph::gEngine->depth.assets = AAssetManager_fromJava(env, assets);
     if (!ph::gEngine->depth.assets) return JNI_FALSE;
+    ph::gEngine->aiSr.start(ph::gEngine->depth.assets);
     ANativeWindow* win = ANativeWindow_fromSurface(env, surface);
     if (!win) return JNI_FALSE;
     return ph::gEngine->initEgl(win, w, h) ? JNI_TRUE : JNI_FALSE;
@@ -4546,14 +4654,33 @@ JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_setLocalSr(
     JNIEnv*, jclass, jboolean enabled) {
     if (!ph::gEngine) return;
     std::lock_guard<std::mutex> lk(ph::gEngine->stateMu);
-    ph::gEngine->optics.localSr = enabled == JNI_TRUE;
+    if (enabled == JNI_TRUE) {
+        ph::gEngine->optics.setUpscaleMode(ph::UPSCALE_LOCAL_SR);
+    } else if (ph::gEngine->optics.upscaleMode == ph::UPSCALE_LOCAL_SR) {
+        ph::gEngine->optics.setUpscaleMode(ph::UPSCALE_FSR1);
+    } else {
+        ph::gEngine->optics.localSr = false;
+    }
 }
 
-JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_setSubpixelDirection(
-    JNIEnv*, jclass, jint direction) {
+JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_setUpscaleMode(
+    JNIEnv*, jclass, jint mode) {
     if (!ph::gEngine) return;
     std::lock_guard<std::mutex> lk(ph::gEngine->stateMu);
-    ph::gEngine->optics.subpixelDirection = direction;
+    ph::gEngine->optics.setUpscaleMode(static_cast<int>(mode));
+}
+
+JNIEXPORT jstring JNICALL Java_dev_pulsar_home_VrEngineNative_getAiSrStatus(
+    JNIEnv* env, jclass) {
+    if (!ph::gEngine) return env->NewStringUTF("未初始化");
+    return env->NewStringUTF(ph::gEngine->aiSr.statusSummary().c_str());
+}
+
+JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_setHardwareMipmap(
+    JNIEnv*, jclass, jboolean enabled) {
+    if (!ph::gEngine) return;
+    std::lock_guard<std::mutex> lk(ph::gEngine->stateMu);
+    ph::gEngine->optics.hardwareMipmap = enabled == JNI_TRUE;
 }
 
 JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_setSharpness(

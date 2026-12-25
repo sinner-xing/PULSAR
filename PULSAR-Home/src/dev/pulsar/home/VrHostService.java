@@ -177,18 +177,8 @@ public final class VrHostService extends Service {
     }
 
     volatile boolean localSr = HomePrefs.DEF_LOCAL_SR;
-    enum Subpixel {
-        OFF("关闭", 0), X_POS("X 正向", 1), X_NEG("X 反向", -1),
-        Y_POS("Y 正向", 2), Y_NEG("Y 反向", -2);
-
-        final String label;
-        final int direction;
-        Subpixel(String label, int direction) {
-            this.label = label;
-            this.direction = direction;
-        }
-    }
-    volatile Subpixel subpixel = Subpixel.OFF;
+    volatile int upscaleMode = HomePrefs.DEF_UPSCALE_MODE;
+    volatile boolean hardwareMipmap = true;
     public volatile float sharpness = HomePrefs.DEF_SHARPNESS;
     public volatile boolean enableDistortion = true;
     public volatile boolean stabilizationEnabled = true;
@@ -254,17 +244,14 @@ public final class VrHostService extends Service {
     private long phoneScreenDimEnabledUptimeMs = 0L;
     public volatile boolean hudVisible = true;
     public volatile boolean hz90Preferred = true;
-    public volatile int audioOutputMode = HomePrefs.DEF_AUDIO_OUTPUT;
     public volatile boolean ctrlModelPreview = false;
     private AudioManager audioManager;
     private final AudioDeviceCallback audioDeviceCallback = new AudioDeviceCallback() {
         @Override public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
-            applyAudioOutputRoute(false);
             notifyStatus();
             markHudDirty();
         }
         @Override public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
-            applyAudioOutputRoute(false);
             notifyStatus();
             markHudDirty();
         }
@@ -342,7 +329,7 @@ public final class VrHostService extends Service {
     public void onCreate() {
         super.onCreate();
         instance = this;
-        DebugLogger.init(this);
+        DebugLogger.installCrashHandler(this);
         HomePrefs.applyToService(HomePrefs.load(this), this);
         VrEngineNative.create();
         displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
@@ -352,7 +339,6 @@ public final class VrHostService extends Service {
         lanStreamProxy = new LanStreamProxy();
         if (audioManager != null) {
             audioManager.registerAudioDeviceCallback(audioDeviceCallback, mainHandler);
-            applyAudioOutputRoute(false);
         }
         try {
             IntentFilter wakeFilter = new IntentFilter(Intent.ACTION_SCREEN_ON);
@@ -1138,7 +1124,6 @@ public final class VrHostService extends Service {
     }
 
     public HomePrefs resetSpatialAndOptics() {
-        subpixel = Subpixel.OFF;
         HomePrefs p = HomePrefs.resetSpatialAndOptics(this, this);
         VrEngineNative.resetWindowScales();
         VrEngineNative.resetWindowDistanceOffsets();
@@ -1289,14 +1274,27 @@ public final class VrHostService extends Service {
         saveSettings();
     }
 
-    void setSubpixel(Subpixel mode) {
-        subpixel = mode;
-        settingsVersion++;
-        markHudDirty();
+    void setLocalSr(boolean enabled) {
+        setUpscaleMode(enabled ? VrEngineNative.UPSCALE_LOCAL_SR : VrEngineNative.UPSCALE_FSR1);
     }
 
-    void setLocalSr(boolean enabled) {
-        localSr = enabled;
+    public void setUpscaleMode(int mode) {
+        upscaleMode = Math.max(0, Math.min(4, mode));
+        localSr = (upscaleMode == VrEngineNative.UPSCALE_LOCAL_SR);
+        saveSettings();
+    }
+
+    public String getAiSrSummaryText() {
+        if (upscaleMode != VrEngineNative.UPSCALE_AI_MNN) return "未启用";
+        try {
+            return VrEngineNative.getAiSrStatus();
+        } catch (Throwable t) {
+            return "未就绪";
+        }
+    }
+
+    void setHardwareMipmap(boolean enabled) {
+        hardwareMipmap = enabled;
         saveSettings();
     }
 
@@ -1351,7 +1349,6 @@ public final class VrHostService extends Service {
         else ctrlStr = "6DoF 双手柄";
         return "显示: " + displayInfo
             + "\n操控: " + ctrlStr
-            + "\n声音: " + getAudioOutputSummaryText()
             + "\n追踪: " + pulsarStr
             + imuLine
             + (extraInfo.isEmpty() ? "" : "\n状态: " + extraInfo)
@@ -1376,13 +1373,17 @@ public final class VrHostService extends Service {
             .setContentText("保持眼镜外屏渲染与 6DoF/投屏连接")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .build();
-        if (Build.VERSION.SDK_INT >= 29) {
-            // PULSAR owns the USB kit in bridge mode. Home starts as the VR display renderer.
-            int type = Build.VERSION.SDK_INT >= 34
-                ? ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                : ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE;
+        if (Build.VERSION.SDK_INT >= 34) {
+            int type = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
             if (withMediaProjection) type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
             startForeground(1001, n, type);
+        } else if (Build.VERSION.SDK_INT >= 29 && withMediaProjection) {
+            try {
+                startForeground(1001, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+            } catch (Throwable t) {
+                DebugLogger.log("SVC", "startForeground(MEDIA_PROJECTION) failed: " + t);
+                startForeground(1001, n);
+            }
         } else {
             startForeground(1001, n);
         }
@@ -1535,67 +1536,6 @@ public final class VrHostService extends Service {
         return sb.length() > 0 ? sb.toString() : "仅默认扬声器";
     }
 
-    public String getAudioOutputSummaryText() {
-        AudioDeviceInfo glass = findGlassesAudioDevice(audioManager);
-        AudioDeviceInfo actual = cinemaPlayer != null ? cinemaPlayer.getActualRoutedDevice() : null;
-        String actualTag = actual != null ? (" · 影院实出:" + audioDeviceTypeTag(actual.getType())) : "";
-        if (audioOutputMode == HomePrefs.AUDIO_OUT_PHONE) {
-            return "手机/平板扬声器" + actualTag + (glass != null ? "（投屏App需用系统切换或停用USB音频）" : "");
-        }
-        if (glass != null) {
-            String pn = glass.getProductName() != null ? glass.getProductName().toString() : audioDeviceTypeTag(glass.getType());
-            return "CV10 眼镜 (" + audioDeviceTypeTag(glass.getType()) + " · " + pn + ")" + actualTag;
-        }
-        return "眼镜优先（当前未检测到眼镜音频，暂由手机播放）";
-    }
-
-    public String setAudioOutputModeUser(int mode) {
-        int clamped = (mode == HomePrefs.AUDIO_OUT_PHONE) ? HomePrefs.AUDIO_OUT_PHONE : HomePrefs.AUDIO_OUT_GLASSES;
-        audioOutputMode = clamped;
-        String msg = applyAudioOutputRoute(true);
-        saveSettings();
-        notifyStatus();
-        markHudDirty();
-        return msg;
-    }
-
-    private String applyAudioOutputRoute(boolean logEvent) {
-        AudioDeviceInfo target = null;
-        boolean setOk = false;
-        String msg;
-        if (audioOutputMode == HomePrefs.AUDIO_OUT_PHONE) {
-            target = findBuiltInSpeakerDevice(audioManager);
-            setOk = cinemaPlayer.setPreferredAudioDevice(target);
-            AudioDeviceInfo actual = cinemaPlayer.getActualRoutedDevice();
-            boolean systemForcedGlasses = (actual != null
-                && actual.getType() != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                && (Build.VERSION.SDK_INT < 30 || actual.getType() != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE));
-            if (phoneWinVisible) {
-                msg = "已设为平板扬声器（仅本地3D影院可直切；投屏第三方App受Android限制，请点「系统输出」或开发者选项「停用USB音频路由」）";
-            } else if (systemForcedGlasses) {
-                msg = "系统音频策略仍锁定在 " + audioDeviceTypeTag(actual.getType()) + "，请点「USB音频设置」开启「停用USB音频路由」";
-            } else {
-                msg = "声音输出已切至：手机/平板扬声器";
-            }
-        } else {
-            target = findGlassesAudioDevice(audioManager);
-            setOk = cinemaPlayer.setPreferredAudioDevice(target); // null falls back to system default (USB/HDMI glasses)
-            msg = (target != null)
-                ? ("声音输出已切至：眼镜 (" + audioDeviceTypeTag(target.getType()) + ")")
-                : "已设为眼镜输出（接入眼镜音频后自动切换）";
-        }
-        if (logEvent) {
-            AudioDeviceInfo actual = cinemaPlayer.getActualRoutedDevice();
-            DebugLogger.logf("AUDIO", "route=%s setOk=%s target=%s actual=%s devices=[%s]",
-                audioOutputMode == HomePrefs.AUDIO_OUT_PHONE ? "PHONE" : "GLASSES",
-                setOk,
-                target != null ? (audioDeviceTypeTag(target.getType()) + "/" + target.getProductName()) : "DEFAULT",
-                actual != null ? audioDeviceTypeTag(actual.getType()) : "NONE",
-                getAudioDevicesDiagnosticText());
-        }
-        return msg;
-    }
-
     public boolean openSystemAudioOutputSwitcher(Context ctx) {
         if (ctx == null) return false;
         // Android 14+ (API 34+) official public MediaRouter2 System Output Switcher API (requires Activity context)
@@ -1688,8 +1628,14 @@ public final class VrHostService extends Service {
         displayInfo = String.format("%s (%dx%d @ %.1f Hz)", ext.getName(), mw, mh, targetRefreshHz);
         DebugLogger.logf("DISPLAY", "Attached external display id=%d %s modeId=%d",
             ext.getDisplayId(), displayInfo, best != null ? best.getModeId() : -1);
-        presentation = new VrPresentation(this, ext, best);
-        presentation.show();
+        try {
+            presentation = new VrPresentation(this, ext, best);
+            presentation.show();
+        } catch (Throwable t) {
+            presentation = null;
+            displayInfo = "外屏窗口启动失败（请授予“显示在其他应用上层”权限）";
+            DebugLogger.log("DISPLAY", "VrPresentation.show() failed: " + t);
+        }
         notifyStatus();
     }
 
@@ -2097,15 +2043,14 @@ public final class VrHostService extends Service {
         st.pcHost = savedPcHost;
         st.pcPort = savedPcPort;
         st.hz90 = hz90Preferred;
-        st.audioOutputMode = audioOutputMode;
-        st.glassesAudioDetected = isGlassesAudioDetected();
         st.ipdMm = ipdMm;
         st.screenDist = screenDistance;
         st.screenWidth = screenWidth;
         st.screenCurve = screenCurvature;
         st.sharpness = sharpness;
         st.localSr = localSr;
-        st.subpixel = subpixel;
+        st.upscaleMode = upscaleMode;
+        st.hardwareMipmap = hardwareMipmap;
         String summary = depthSummary();
         if (st.depthMode != depthMode || st.depthStrength != depthStrength
                 || st.depthPosition != depthPosition || !summary.equals(st.depthSummary)) {
@@ -2384,12 +2329,6 @@ public final class VrHostService extends Service {
             @Override public void onSetRefreshMode(boolean hz90) {
                 setRefreshMode(hz90);
             }
-            @Override public void onToggleAudioOutput() {
-                int next = (audioOutputMode == HomePrefs.AUDIO_OUT_PHONE)
-                    ? HomePrefs.AUDIO_OUT_GLASSES : HomePrefs.AUDIO_OUT_PHONE;
-                String msg = setAudioOutputModeUser(next);
-                hudOverlay.showToast(msg);
-            }
             @Override public void onAdjustIpd(float deltaMm) {
                 setIpdMm(ipdMm + deltaMm);
                 hudOverlay.showToast(String.format("瞳距 IPD: %.1f mm（已保存）", ipdMm));
@@ -2416,14 +2355,22 @@ public final class VrHostService extends Service {
             @Override public void onDepthMode(int mode) { setDepthMode(mode); }
             @Override public void onDepthStrength(int delta) { setDepthStrength(depthStrength + delta); }
             @Override public void onDepthPosition(int delta) { setDepthPosition(depthPosition + delta); }
-            @Override public void onCycleSubpixel() {
-                Subpixel[] modes = Subpixel.values();
-                setSubpixel(modes[(subpixel.ordinal() + 1) % modes.length]);
-                hudOverlay.showToast("静态子像素 · " + subpixel.label);
-            }
             @Override public void onToggleLocalSr() {
                 setLocalSr(!localSr);
                 hudOverlay.showToast(localSr ? "局部 AI 超分已开启" : "局部 AI 超分已关闭");
+            }
+            @Override public void onCycleUpscaleMode() {
+                int next = (upscaleMode + 1) % 5;
+                setUpscaleMode(next);
+                String toast = "超分引擎: " + VrEngineNative.upscaleShortName(upscaleMode);
+                if (upscaleMode == VrEngineNative.UPSCALE_AI_MNN) {
+                    toast += " · " + getAiSrSummaryText();
+                }
+                hudOverlay.showToast(toast);
+            }
+            @Override public void onToggleHardwareMipmap() {
+                setHardwareMipmap(!hardwareMipmap);
+                hudOverlay.showToast(hardwareMipmap ? "Mipmap 抗闪烁已开启（4xAF）" : "Mipmap 抗闪烁已关闭（原始采样）");
             }
             @Override public void onCycleSharpness() {
                 float next;
@@ -2478,9 +2425,8 @@ public final class VrHostService extends Service {
         h = 31 * h + Float.floatToIntBits(ipdMm);
         h = 31 * h + Float.floatToIntBits(sharpness);
         h = 31 * h + (localSr ? 1 : 0);
-        int direction = renderDisplay != null && renderDisplay.getDisplayId() != Display.DEFAULT_DISPLAY
-                ? subpixel.direction : 0;
-        h = 31 * h + direction;
+        h = 31 * h + upscaleMode;
+        h = 31 * h + (hardwareMipmap ? 1 : 0);
         h = 31 * h + (enableDistortion ? 1 : 0);
         h = 31 * h + Float.floatToIntBits(cinemaDim);
         h = 31 * h + Float.floatToIntBits(manualCenterShift);
@@ -2541,8 +2487,8 @@ public final class VrHostService extends Service {
         VrEngineNative.setTargetRefreshHz(targetRefreshHz);
         VrEngineNative.setOptics(ipdMm, enableDistortion, effDim, manualCenterShift, isCv10Output);
         VrEngineNative.setSharpness(sharpness);
-        VrEngineNative.setLocalSr(localSr);
-        VrEngineNative.setSubpixelDirection(direction);
+        VrEngineNative.setUpscaleMode(upscaleMode);
+        VrEngineNative.setHardwareMipmap(hardwareMipmap);
         VrEngineNative.setWindowTexSize(VrEngineNative.SLOT_PHONE_APP, projW, projH);
         VrEngineNative.setWindowTexSize(VrEngineNative.SLOT_CINEMA_3D, cinW, cinH);
         VrEngineNative.setWindowTexSize(VrEngineNative.SLOT_PC_DESKTOP, pcW, pcH);

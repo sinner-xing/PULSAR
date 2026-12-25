@@ -40,6 +40,7 @@ public final class DebugLogger {
     private static final int RING_CAPACITY = 240;
 
     private static volatile boolean enabled = false;
+    private static volatile boolean crashHandlerInstalled = false;
     private static File logDir;
     private static File currentFile;
     private static File latestFile;
@@ -78,6 +79,34 @@ public final class DebugLogger {
         if (!ext.exists()) ext.mkdirs();
         logDir = ext;
         latestFile = new File(logDir, "latest.log");
+    }
+
+    public static synchronized void installCrashHandler(Context ctx) {
+        init(ctx);
+        if (crashHandlerInstalled) return;
+        crashHandlerInstalled = true;
+        final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {
+            try {
+                File dir = logDir;
+                if (dir != null) {
+                    File crashFile = new File(dir, "last_crash.txt");
+                    java.io.StringWriter sw = new java.io.StringWriter();
+                    throwable.printStackTrace(new java.io.PrintWriter(sw));
+                    String body = "Time: " + new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.ROOT).format(new Date()) + "\n"
+                        + "Device: " + Build.MANUFACTURER + " " + Build.BRAND + " " + Build.MODEL
+                        + " (" + Build.DEVICE + ") / Android " + Build.VERSION.RELEASE + " (SDK " + Build.VERSION.SDK_INT + ")\n"
+                        + "Thread: " + thread.getName() + "\n\n"
+                        + sw.toString();
+                    try (FileOutputStream fos = new FileOutputStream(crashFile, false)) {
+                        fos.write(body.getBytes(StandardCharsets.UTF_8));
+                    }
+                }
+            } catch (Throwable ignored) {}
+            if (prev != null) {
+                prev.uncaughtException(thread, throwable);
+            }
+        });
     }
 
     public static boolean isEnabled() {

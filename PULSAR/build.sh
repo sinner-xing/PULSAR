@@ -35,7 +35,8 @@ bash build-weight.sh "$tmp" "$lib/libVR6Dof.so"
 "$cc" -std=c11 -Wall -Werror -O2 -fPIC -shared -Wl,-z,max-page-size=16384,-z,defs,-soname,libpulsar.so src/Probe.c "$tmp/fit.o" -Wl,--exclude-libs,libc++_static.a:libc++abi.a -lc++_static -lc++abi -lm -ldl -llog -o "$lib/libpulsar.so"
 javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$jar:$bt/core-lambda-stubs.jar" -d "$tmp/classes" src/*.java
 "$bt/d8" --lib "$jar" --min-api 28 --output "$tmp" "$tmp"/classes/dev/pulsar/vr/*.class
-"$bt/aapt2" link -I "$jar" --manifest AndroidManifest.xml -o "$tmp/app.apk"
+"$bt/aapt2" compile --dir res -o "$tmp/res.zip"
+"$bt/aapt2" link -I "$jar" --manifest AndroidManifest.xml -R "$tmp/res.zip" -o "$tmp/app.apk"
 (cd "$tmp" && zip -q app.apk classes.dex assets/*.om assets/sample-mode2.bin lib/arm64-v8a/*.so)
 "$bt/zipalign" 4 "$tmp/app.apk" "$tmp/aligned.apk"
 key=build/debug.p12

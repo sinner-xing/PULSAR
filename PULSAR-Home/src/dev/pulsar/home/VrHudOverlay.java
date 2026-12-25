@@ -91,7 +91,6 @@ public final class VrHudOverlay {
         void onReconnectCf20();
 
         void onSetRefreshMode(boolean hz90);
-        void onToggleAudioOutput();
         void onAdjustIpd(float deltaMm);
         void onAdjustDist(float deltaM);
         void onAdjustWidth(float deltaM);
@@ -99,7 +98,8 @@ public final class VrHudOverlay {
         void onToggleDistortion();
         void onCycleSharpness();
         void onToggleLocalSr();
-        void onCycleSubpixel();
+        void onCycleUpscaleMode();
+        void onToggleHardwareMipmap();
         void onDepthMode(int mode);
         void onDepthStrength(int delta);
         void onDepthPosition(int delta);
@@ -143,8 +143,6 @@ public final class VrHudOverlay {
         public String pcHost = "192.168.1.100";
         public int pcPort = HomePrefs.DEF_PC_PORT;
         public boolean hz90 = true;
-        public int audioOutputMode = HomePrefs.DEF_AUDIO_OUTPUT;
-        public boolean glassesAudioDetected = false;
         public float ipdMm = HomePrefs.DEF_IPD_MM;
         public float screenDist = 2.4f;
         public float screenWidth = 2.4f;
@@ -152,7 +150,8 @@ public final class VrHudOverlay {
         public int depthMode, depthStrength, depthPosition;
         public String depthSummary = "已关闭";
         public boolean localSr;
-        public VrHostService.Subpixel subpixel = VrHostService.Subpixel.OFF;
+        public int upscaleMode = VrEngineNative.UPSCALE_FSR1;
+        public boolean hardwareMipmap = true;
         public float sharpness = HomePrefs.DEF_SHARPNESS;
         public boolean distortion = true;
         public boolean requirePulsar = false;
@@ -710,17 +709,15 @@ public final class VrHudOverlay {
                 {"ph_cap", capTitle, capSub},
                 {"ph_theater", status.phoneTheaterMode ? "影院巨幕: 开" : "影院巨幕: 关", status.phoneTheaterMode ? "7.5m 极暗巨幕" : "推远放大·纯黑背景"},
                 {"ph_dim", status.phoneScreenDim ? "极暗省电: 开" : "极暗省电: 关", status.phoneScreenDim ? "平板极暗·眼镜原亮" : "压低背光不挡投屏"},
-                {"ph_lock", "稳定: " + LOCK_NAMES[lm], LOCK_SUBS[lm]},
-                {"ph_cursor", status.screenInteract ? "光标: 自动隐" : "光标: 仅菜单", status.screenInteract ? "2.5s淡出" : "纯净观影"}
+                {"ph_lock", "稳定: " + LOCK_NAMES[lm], LOCK_SUBS[lm]}
             }, new boolean[]{
                 status.phoneCapturing, status.phoneTheaterMode, status.phoneScreenDim,
-                lm != VrEngineNative.LOCK_SPACE, status.screenInteract
+                lm != VrEngineNative.LOCK_SPACE
             }, new Runnable[]{
                 capAct,
                 actions::onTogglePhoneTheaterMode,
                 actions::onTogglePhoneScreenDim,
-                actions::onCycleCinemaLockMode,
-                actions::onToggleScreenInteract
+                actions::onCycleCinemaLockMode
             });
             addStereoRows(true, 268);
             // Row 3: Fixed 4 spacious slots (Collapse lives directly on the Dock!)
@@ -916,36 +913,32 @@ public final class VrHudOverlay {
                 actions::onCycleSharpness,
                 actions::onToggleDistortion
             });
-            boolean audioPhone = (status.audioOutputMode == HomePrefs.AUDIO_OUT_PHONE);
-            String audioSub = audioPhone ? "手机/平板扬声器" : (status.glassesAudioDetected ? "CV10 眼镜(已连)" : "眼镜优先");
             addRowButtons(276, 92, new String[][]{
                 {"cfg_dm", "屏幕拉近", String.format(Locale.ROOT, "%.1f m", status.screenDist)},
                 {"cfg_dp", "屏幕推远", "1.2~10.0 m"},
                 {"cfg_wm", "屏幕缩小", String.format(Locale.ROOT, "宽 %.1f m", status.screenWidth)},
                 {"cfg_wp", "屏幕放大", "1.2~10.0 m"},
-                {"cfg_cv", String.format(Locale.ROOT, "弧度 %.0f%%", status.screenCurve * 100), "循环切换"},
-                {"cfg_aud", audioPhone ? "声音: 手机" : "声音: 眼镜", audioSub}
-            }, new boolean[]{false, false, false, false, false, !audioPhone && status.glassesAudioDetected},
+                {"cfg_cv", String.format(Locale.ROOT, "弧度 %.0f%%", status.screenCurve * 100), "循环切换"}
+            }, new boolean[]{false, false, false, false, false},
             new Runnable[]{
                 () -> actions.onAdjustDist(-0.4f),
                 () -> actions.onAdjustDist(0.4f),
                 () -> actions.onAdjustWidth(-0.4f),
                 () -> actions.onAdjustWidth(0.4f),
-                () -> actions.onAdjustCurve(0.2f),
-                actions::onToggleAudioOutput
+                () -> actions.onAdjustCurve(0.2f)
             });
             addRowButtons(384, 92, new String[][]{
-                {"cfg_sr", "局部 AI 超分", status.localSr ? "已开启" : "已关闭"},
-                {"cfg_subpixel", "静态子像素", status.subpixel.label + " · 实验"},
+                {"cfg_mip", "抗闪烁 Mipmap", status.hardwareMipmap ? "已开启 · 4xAF" : "已关闭 · 原始"},
+                {"cfg_upscale", "超分引擎", VrEngineNative.upscaleShortName(status.upscaleMode) + " · 点切"},
                 {"cfg_reset", "↺ 恢复默认参数", "双击确认 · 保留视角"},
                 {"dbg_toggle", status.debugLogging ? "● 调试日志: 开" : "调试日志: 关", "默认关闭 · 写日志"},
                 {"dbg_mark", "⚑ 标记异常时刻", "在日志中打点"},
                 {"dbg_snap", "📋 导出诊断快照", "含 USB/显示/logcat"}
-            }, new boolean[]{status.localSr, status.subpixel != VrHostService.Subpixel.OFF,
+            }, new boolean[]{status.hardwareMipmap, status.upscaleMode != VrEngineNative.UPSCALE_OFF,
                     false, status.debugLogging, false, false},
             new Runnable[]{
-                actions::onToggleLocalSr,
-                actions::onCycleSubpixel,
+                actions::onToggleHardwareMipmap,
+                actions::onCycleUpscaleMode,
                 () -> {
                     long now = System.currentTimeMillis();
                     if (now < resetConfirmUntilMs) {

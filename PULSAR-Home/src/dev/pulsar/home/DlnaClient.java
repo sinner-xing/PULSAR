@@ -126,6 +126,8 @@ public final class DlnaClient {
         Document doc = dbf.newDocumentBuilder().parse(in);
 
         String friendlyName = firstTagText(doc, "friendlyName");
+        String urlBase = firstTagText(doc, "URLBase");
+        String baseForResolve = (urlBase != null && !urlBase.trim().isEmpty()) ? urlBase.trim() : locationUrl;
         String resolvedControl = null;
         NodeList services = doc.getElementsByTagNameNS("*", "service");
         for (int i = 0; i < services.getLength(); i++) {
@@ -135,7 +137,7 @@ public final class DlnaClient {
             String st = firstTagText(svc, "serviceType");
             String cu = firstTagText(svc, "controlURL");
             if (st != null && st.contains("ContentDirectory") && cu != null && !cu.trim().isEmpty()) {
-                resolvedControl = URI.create(locationUrl).resolve(cu.trim()).toString();
+                resolvedControl = URI.create(baseForResolve).resolve(cu.trim()).toString();
                 break;
             }
         }
@@ -273,6 +275,7 @@ public final class DlnaClient {
                 String bestMime = "";
                 long bestSize = -1L;
 
+                boolean bestIsVideo = false;
                 NodeList resList = it.getElementsByTagNameNS("*", "res");
                 for (int j = 0; j < resList.getLength(); j++) {
                     Node rn = resList.item(j);
@@ -281,13 +284,20 @@ public final class DlnaClient {
                     String url = resEl.getTextContent() == null ? "" : resEl.getTextContent().trim();
                     String protoInfo = resEl.getAttribute("protocolInfo");
                     String sizeStr = resEl.getAttribute("size");
-                    if (!url.isEmpty() && (bestUrl.isEmpty()
-                            || (protoInfo != null && protoInfo.toLowerCase(Locale.ROOT).contains("video")))) {
+                    if (url.isEmpty()) continue;
+                    boolean isVideo = protoInfo != null && protoInfo.toLowerCase(Locale.ROOT).contains("video");
+                    long parsedSize = -1L;
+                    if (sizeStr != null && !sizeStr.isEmpty()) {
+                        try { parsedSize = Long.parseLong(sizeStr.trim()); } catch (Throwable ignored) {}
+                    }
+                    boolean better = bestUrl.isEmpty()
+                        || (isVideo && !bestIsVideo)
+                        || (isVideo && bestIsVideo && parsedSize > bestSize);
+                    if (better) {
                         bestUrl = url;
+                        bestIsVideo = isVideo;
                         bestMime = extractMimeFromProtocolInfo(protoInfo);
-                        if (sizeStr != null && !sizeStr.isEmpty()) {
-                            try { bestSize = Long.parseLong(sizeStr.trim()); } catch (Throwable ignored) {}
-                        }
+                        bestSize = parsedSize;
                     }
                 }
                 if (!bestUrl.isEmpty()) {

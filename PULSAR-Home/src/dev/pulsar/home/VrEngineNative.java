@@ -140,9 +140,27 @@ public final class VrEngineNative {
         int stereoMode, boolean swapEyes, boolean followHead);
     public static native void setWindowUvCrop(int slot, float offX, float offY, float scaleX, float scaleY);
     public static native void setWindowTexSize(int slot, int texW, int texH);
+    public static final int UPSCALE_FSR1     = 0; // FSR 1.0 (EASU + minification-attenuated RCAS)
+    public static final int UPSCALE_SGSR1    = 1; // Snapdragon Game Super Resolution 1.0 (1-pass)
+    public static final int UPSCALE_LOCAL_SR = 2; // LocalSR 24-ReLU subpixel MLP
+    public static final int UPSCALE_AI_MNN   = 3; // Center-viewport MNN 2x AI SR (FSRCNN/QuickSRNet)
+    public static final int UPSCALE_OFF      = 4; // Raw direct layer (bilinear/RGSS + Mipmap)
+
+    public static String upscaleShortName(int mode) {
+        switch (mode) {
+            case UPSCALE_SGSR1:    return "SGSR 1.0";
+            case UPSCALE_LOCAL_SR: return "局部轻AI";
+            case UPSCALE_AI_MNN:   return "MNN超分";
+            case UPSCALE_OFF:      return "关闭直采";
+            default:               return "FSR 1.0";
+        }
+    }
+
     public static native void setSharpness(float sharpness);
     public static native void setLocalSr(boolean enabled);
-    public static native void setSubpixelDirection(int direction); // 0 off, ±1 X, ±2 Y
+    public static native void setUpscaleMode(int mode);
+    public static native String getAiSrStatus();
+    public static native void setHardwareMipmap(boolean enabled);
     public static native void setOptics(float ipdMm, boolean enableDistort, float cinemaDim,
                                         float centerShift, boolean cv10Rotate);
     public static final int LOCK_SPACE      = 0; // 3DoF Space Hover (nailed to wall)

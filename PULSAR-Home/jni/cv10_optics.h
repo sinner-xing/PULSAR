@@ -2,6 +2,14 @@
 
 namespace ph {
 
+enum UpscaleMode : int {
+    UPSCALE_FSR1     = 0, // AMD FSR 1.0 (EASU + Minification-attenuated Luma RCAS)
+    UPSCALE_SGSR1    = 1, // Qualcomm Snapdragon GSR 1.0 (Single-pass edge-adaptive upscale + integrated sharpen)
+    UPSCALE_LOCAL_SR = 2, // Built-in 24-ReLU subpixel MLP (local_sr.h, magnification-only, no EASU stacking)
+    UPSCALE_AI_MNN   = 3, // Center-viewport MNN AI SR 2x (FSRCNN-small / QuickSRNet-Small) + outer FSR fallback
+    UPSCALE_OFF      = 4, // Pure Direct Layer + Mipmap/AF/RGSS baseline (A/B reference)
+};
+
 // Exact Huawei VR Glass (CV10) Pancake optical distortion & chromatic aberration model.
 // Physical active area per eye: 38.4mm x 38.4mm (1600x1600 @ 24um pitch), symmetric 95.0 deg FOV.
 // 6-term radial polynomial k0..k5 and per-channel (R/G/B) r2 normalization & focal lengths
@@ -14,9 +22,10 @@ struct Cv10Optics {
     float fovYDeg = 95.0f;        // Exact CV10 symmetric FOV (1.658063 rad = 95.0 deg, tan(47.5)=1.091308)
     float centerShiftX = 0.0f;    // Optical center shift derived from IPD delta
     float manualShiftX = 0.0f;    // User fine-tune horizontal fusion shift (-0.20..+0.20)
-    float sharpness = 0.65f;      // FSR RCAS sharpness (0.0=off, 0.35=soft, 0.65=standard, 1.0=crisp)
+    float sharpness = 0.65f;      // FSR/SGSR sharpness (0.0=off, 0.35=soft, 0.65=standard, 1.0=crisp)
+    int upscaleMode = UPSCALE_FSR1;
     bool localSr = false;
-    int subpixelDirection = 0;  // 0 off, ±1 output X, ±2 output Y
+    bool hardwareMipmap = true;   // OES->2D GL_LINEAR_MIPMAP_LINEAR + 4x AF for minification anti-shimmer
     bool distortionEnabled = true;
     bool cv10PanelRotate = true;  // Official CV10 dual-panel hardware rotation: L +90 deg, R -90 deg
 
@@ -32,6 +41,12 @@ struct Cv10Optics {
         if (s < 0.0f) s = 0.0f;
         if (s > 1.0f) s = 1.0f;
         sharpness = s;
+    }
+
+    void setUpscaleMode(int mode) {
+        if (mode < UPSCALE_FSR1 || mode > UPSCALE_OFF) mode = UPSCALE_FSR1;
+        upscaleMode = mode;
+        localSr = (mode == UPSCALE_LOCAL_SR);
     }
 
     float totalCenterShift() const {
@@ -78,8 +93,13 @@ uniform int uEye;
 uniform vec4 uDist;            // reserved
 uniform vec4 uDisp;            // reserved
 uniform float uCenterShift;    // IPD + manual optical center shift
-uniform float uSharpness;      // 0.0..1.0 FSR RCAS sharpness
-uniform vec2 uSubpixelShift;
+uniform float uSharpness;      // 0.0..1.0 FSR/SGSR sharpness
+uniform int uUpscaleMode;      // 0=FSR1, 1=SGSR1, 2=LocalSR, 3=MNN AI SR, 4=Off
+uniform int uAiSrActive;       // 1 when same-frame center-viewport MNN AI SR texture is ready
+uniform highp sampler2D uAiSrTex;
+uniform vec4 uAiSrRoiL;        // (uvMinX, uvMinY, uvMaxX, uvMaxY) in logical top-down source UV
+uniform vec4 uAiSrRoiR;
+uniform int uAiSrWrapX;
 uniform float uDim;            // 1.0 = starry home (lights on), 0.14 = dark cinema (lights off)
 uniform int uEnableDistort;
 uniform int uCv10Rotate;       // 1 = CV10 dual-panel hardware rotation (driver_huaweiVR.dll 0x6164/0x617e)
@@ -260,6 +280,161 @@ void directSubEyeBounds(int eyeIdx, out vec2 uvMin, out vec2 uvMax) {
 vec3 toLin(vec3 c) { return c * c; }
 vec3 toSrgb(vec3 c) { return sqrt(max(c, vec3(0.0))); }
 
+// Direct-layer logical source UV -> OES sampler fetch (with optional 360-deg longitude wrap)
+vec3 directOesLogical(vec2 uv, vec2 lower, vec2 upper, bool wrapX) {
+    if (wrapX) {
+        float span = max(1e-4, upper.x - lower.x);
+        uv.x = lower.x + mod(uv.x - lower.x, span);
+    }
+    vec2 halfPx = 0.5 / max(uDirectTexSize, vec2(1.0));
+    vec2 c = clamp(uv, lower + halfPx, upper - halfPx);
+    vec2 st = (uDirectTexMat * vec4(c.x, 1.0 - c.y, 0.0, 1.0)).xy;
+    return texture(uDirectTex, st).rgb;
+}
+
+// Analytical ray -> spherical UV for Single-Pass Spherical Direct Layer ("Spherical Pro-HD"):
+// Covers all 12 spherical modes (VR180, VR360, Fisheye180, EAC360 + Mono/SBS/OU) with zero Eye FBO resampling!
+vec2 sphereRayToUv(vec3 viewRay, int stereoMode, float vFov,
+                   out vec2 cellMin, out vec2 cellMax, out float rimAA, out bool hit) {
+    const float kPi = 3.14159265359;
+    vec3 dir = normalize(uDirectRayRot * viewRay);
+    cellMin = vec2(0.0);
+    cellMax = vec2(1.0);
+    rimAA = 1.0;
+    hit = true;
+
+    if (stereoMode >= 11 && stereoMode <= 13) {
+        // 180-deg Equidistant Fisheye
+        float rho = length(dir.xy);
+        float theta = atan(rho, -dir.z);
+        float r = theta / (0.5 * kPi);
+        if (r > 1.004) {
+            hit = false;
+            rimAA = 0.0;
+            return vec2(0.5);
+        }
+        rimAA = smoothstep(1.004, 0.996, r);
+        vec2 d2 = (rho > 1e-5) ? (vec2(dir.x, -dir.y) / rho) : vec2(0.0);
+        return clamp(vec2(0.5) + d2 * (min(r, 1.0) * 0.5), 0.0, 1.0);
+    } else if (stereoMode >= 14 && stereoMode <= 16) {
+        // YouTube 3x2 Equi-Angular Cubemap (EAC 360)
+        vec3 ad = abs(dir);
+        float col = 1.0, row = 0.0, fu = 0.0, fv = 0.0;
+        if (ad.z >= ad.x && ad.z >= ad.y) {
+            if (dir.z <= 0.0) {
+                col = 1.0; row = 0.0; fu = dir.x / (-dir.z); fv = -dir.y / (-dir.z);
+            } else {
+                col = 1.0; row = 1.0; fu = dir.y / dir.z; fv = -dir.x / dir.z;
+            }
+        } else if (ad.x >= ad.y) {
+            if (dir.x <= 0.0) {
+                col = 0.0; row = 0.0; fu = -dir.z / (-dir.x); fv = -dir.y / (-dir.x);
+            } else {
+                col = 2.0; row = 0.0; fu = dir.z / dir.x; fv = -dir.y / dir.x;
+            }
+        } else {
+            if (dir.y >= 0.0) {
+                col = 2.0; row = 1.0; fu = -dir.z / dir.y; fv = -dir.x / dir.y;
+            } else {
+                col = 0.0; row = 1.0; fu = dir.z / (-dir.y); fv = -dir.x / (-dir.y);
+            }
+        }
+        vec2 face = vec2(atan(fu), atan(fv)) * (2.0 / kPi) + 0.5;
+        cellMin = vec2(col, row) / vec2(3.0, 2.0);
+        cellMax = cellMin + vec2(1.0 / 3.0, 0.5);
+        vec2 uv = mix(cellMin, cellMax, face);
+        if (stereoMode == 15) {
+            uv = vec2(uv.y, 1.0 - uv.x);
+            vec2 oldMin = cellMin;
+            cellMin = vec2(cellMin.y, 1.0 - cellMax.x);
+            cellMax = vec2(cellMax.y, 1.0 - oldMin.x);
+        }
+        return uv;
+    }
+
+    float lon = atan(dir.x, -dir.z);
+    float lat = asin(clamp(dir.y, -1.0, 1.0));
+    if (stereoMode == 5 || stereoMode == 8 || stereoMode == 9) {
+        // 180-deg Equirectangular (supports custom rectangular verticalFov via uDirectGeom.w)
+        float safeVFov = max(vFov, 0.1);
+        float margin = min(0.5 * kPi - abs(lon), 0.5 * safeVFov - abs(lat));
+        if (margin < -0.004) {
+            hit = false;
+            rimAA = 0.0;
+            return vec2(0.5);
+        }
+        rimAA = smoothstep(-0.004, 0.004, margin);
+        return clamp(vec2(lon / kPi + 0.5, 0.5 - lat / safeVFov), 0.0, 1.0);
+    }
+
+    // 360-deg Equirectangular (stereoMode == 6, 7, 10)
+    return vec2(fract(lon / (2.0 * kPi) + 0.5), clamp(0.5 - lat / kPi, 0.0, 1.0));
+}
+
+// Map spherical UV in [0..1] into sub-eye cropped source UV + safe lower/upper bounds
+vec2 sphereApplyStereo(vec2 uv, vec2 cellMin, vec2 cellMax, int stereoMode, int eyeIdx,
+                       out vec2 lower, out vec2 upper) {
+    int effEye = (uDirectSwapEyes != 0) ? (1 - eyeIdx) : eyeIdx;
+    vec2 region = vec2(1.0);
+    if (stereoMode == 5 || stereoMode == 10 || stereoMode == 12 || stereoMode == 15) {
+        region.x = 0.5;
+    } else if (stereoMode == 7 || stereoMode == 9 || stereoMode == 13 || stereoMode == 16) {
+        region.y = 0.5;
+    }
+    vec2 origin = uDirectUvCrop.xy + float(effEye) * (1.0 - region) * uDirectUvCrop.zw;
+    vec2 extent = region * uDirectUvCrop.zw;
+    vec2 inset = (stereoMode >= 14 ? vec2(2.0) : 4.0 * (1.0 - region)) / max(uDirectTexSize, vec2(1.0));
+    lower = origin + cellMin * extent + inset;
+    upper = origin + cellMax * extent - inset;
+    if (stereoMode >= 14) return clamp(origin + uv * extent, lower, upper);
+    return mix(lower, upper, uv);
+}
+
+// Blend center-viewport MNN AI SR texture cleanly in source UV coordinates (smooth 6% border feather)
+bool sampleAiSrOverlay(vec2 logicalUv, vec2 eyeLower, vec2 eyeUpper, int eyeIdx,
+                       out vec3 aiRgb, out float aiMask) {
+    aiRgb = vec3(0.0);
+    aiMask = 0.0;
+    if (uAiSrActive == 0) return false;
+    vec4 roi = (eyeIdx == 0) ? uAiSrRoiL : uAiSrRoiR;
+    vec2 span = roi.zw - roi.xy;
+    if (span.x <= 1e-4 || span.y <= 1e-4) return false;
+    vec2 rel = logicalUv - roi.xy;
+    if (uAiSrWrapX != 0) {
+        float eyeSpan = max(1e-4, eyeUpper.x - eyeLower.x);
+        if (rel.x < -0.5 * eyeSpan) rel.x += eyeSpan;
+        else if (rel.x > 0.5 * eyeSpan) rel.x -= eyeSpan;
+    }
+    vec2 t = rel / span;
+    if (t.x <= 0.0 || t.x >= 1.0 || t.y <= 0.0 || t.y >= 1.0) return false;
+    float edge = min(min(t.x, 1.0 - t.x), min(t.y, 1.0 - t.y));
+    aiMask = smoothstep(0.0, 0.06, edge);
+    aiRgb = texture(uAiSrTex, t).rgb;
+    return true;
+}
+
+// Shared luma-only soft-clamped RCAS detail helper with minification attenuation & moire guard
+vec3 applyLumaRcas(vec3 rgb, vec3 base, vec3 n, vec3 w, vec3 e, vec3 s,
+                   float strength, float texelsPerPx) {
+    float effStrength = strength * rcasMinificationGain(texelsPerPx);
+    if (effStrength <= 0.005) return rgb;
+    const vec3 kLuma = vec3(0.299, 0.587, 0.114);
+    float lC = dot(base, kLuma);
+    float lN = dot(n, kLuma), lW = dot(w, kLuma), lE = dot(e, kLuma), lS = dot(s, kLuma);
+    effStrength *= rcasOscillationDamp(lC, lN, lW, lE, lS, texelsPerPx);
+    if (effStrength <= 0.005) return rgb;
+    vec3 sharp = rcas(base, n, w, e, s, effStrength);
+    float detail = dot(sharp - base, kLuma);
+    vec3 lo = min(base, min(min(n, s), min(w, e)));
+    vec3 hi = max(base, max(max(n, s), max(w, e)));
+    float span = dot(hi - lo, kLuma);
+    detail *= smoothstep(1.0 / 255.0, 2.5 / 255.0, span);
+    float limit = mix(14.0, 6.0, smoothstep(0.08, 0.40, span)) / 255.0;
+    float ratio = detail / limit;
+    float damped = detail * inversesqrt(1.0 + ratio * ratio);
+    return clamp(rgb + vec3(damped), 0.0, 1.0);
+}
+
 vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
     // Huawei CV10 physical LCD mounting (verified from driver_huaweiVR.dll ComputeDistortion @0x6130):
     // Left eye panel:  texUv = (eyeUv.y, 1.0 - eyeUv.x)
@@ -333,7 +508,118 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
     bool isMoveGrab = false;
     float roomLight = smoothstep(0.18, 0.75, uDim);
 
-    if (uDirectSlot >= 0) {
+    bool isDirectSphere = (uDirectSlot >= 0) && (uDirectStereoMode >= 5);
+    if (uDirectSlot >= 0 && isDirectSphere) {
+        // Single-Pass Spherical Direct Layer ("Spherical Pro-HD"):
+        // Directly intersects CV10 optical R/G/B rays with the VR180/VR360/Fisheye/EAC sphere
+        // at late-latched headQ_warp — eliminating Eye FBO 2x resampling and mesh tessellation!
+        vec2 cMinG, cMaxG;
+        float rimG = 1.0;
+        vec2 rawUvG = sphereRayToUv(rayG, uDirectStereoMode, uDirectGeom.w, cMinG, cMaxG, rimG, hitG);
+        vec2 sLower, sUpper;
+        vec2 sUvG = sphereApplyStereo(rawUvG, cMinG, cMaxG, uDirectStereoMode, eyeIdx, sLower, sUpper);
+        bool wrapX = (uDirectStereoMode == 6 || uDirectStereoMode == 7 || uDirectStereoMode == 10);
+
+        // Compute seam-free screen-space derivatives in uniform control flow
+        vec2 rawDx = dFdx(rawUvG);
+        vec2 rawDy = dFdy(rawUvG);
+        if (wrapX) {
+            rawDx.x = fract(rawDx.x + 0.5) - 0.5;
+            rawDy.x = fract(rawDy.x + 0.5) - 0.5;
+        }
+        rawDx = clamp(rawDx, vec2(-0.04), vec2(0.04));
+        rawDy = clamp(rawDy, vec2(-0.04), vec2(0.04));
+        vec2 uvScale = (uDirectStereoMode == 15)
+            ? (sUpper - sLower) * vec2(2.0, 3.0)
+            : ((uDirectStereoMode >= 14) ? (sUpper - sLower) * vec2(3.0, 2.0) : (sUpper - sLower));
+        vec2 sdx = rawDx * uvScale;
+        vec2 sdy = rawDy * uvScale;
+        vec2 srcFootprint = max(abs(sdx), abs(sdy)) * uDirectTexSize;
+        float texelsPerPx = max(srcFootprint.x, srcFootprint.y);
+
+        if (hitG) {
+            directEdgeAA = rimG;
+            vec2 cMinR, cMaxR, cMinB, cMaxB;
+            float rimR = 1.0, rimB = 1.0;
+            bool hitR = false, hitB = false;
+            vec2 rawUvR = sphereRayToUv(rayR, uDirectStereoMode, uDirectGeom.w, cMinR, cMaxR, rimR, hitR);
+            vec2 rawUvB = sphereRayToUv(rayB, uDirectStereoMode, uDirectGeom.w, cMinB, cMaxB, rimB, hitB);
+            vec2 loR, hiR, loB, hiB;
+            vec2 sUvR = hitR ? sphereApplyStereo(rawUvR, cMinR, cMaxR, uDirectStereoMode, eyeIdx, loR, hiR) : sUvG;
+            vec2 sUvB = hitB ? sphereApplyStereo(rawUvB, cMinB, cMaxB, uDirectStereoMode, eyeIdx, loB, hiB) : sUvG;
+
+            bool magnifying = (texelsPerPx < 1.0);
+            vec3 base;
+            float rCh, bCh;
+            bool usedAi = false;
+            bool usedSgsr = false;
+
+            // Optional center-viewport MNN AI SR 2x (mutually exclusive with EASU/SGSR inside ROI!)
+            vec3 aiRgb;
+            float aiMask = 0.0;
+            if (uUpscaleMode == 3 && magnifying && sampleAiSrOverlay(sUvG, sLower, sUpper, eyeIdx, aiRgb, aiMask) && aiMask > 0.99) {
+                base = aiRgb;
+                usedAi = true;
+            } else if (magnifying && uUpscaleMode == 1) {
+                // Single-pass SGSR 1.0 (integrated edge-adaptive upscale + sharpening)
+                base = sgsr1Direct(sUvG, sLower, sUpper, uDirectTexSize, uDirectTexMat, wrapX, uSharpness);
+                usedSgsr = true;
+            } else if (magnifying && (uUpscaleMode == 0 || uUpscaleMode == 3) && uSharpness > 0.0) {
+                // Single-pass FSR 1.0 EASU directly on native full-res OES texture
+                base = easuDirect(sUvG, sLower, sUpper, uDirectTexSize, uDirectTexMat, wrapX);
+            } else if (!magnifying) {
+                // Minification (e.g. 8K VR180 or polar compression): 4-tap linear-space RGSS on native OES
+                vec2 o1 =  0.375 * sdx + 0.125 * sdy;
+                vec2 o2 = -0.125 * sdx + 0.375 * sdy;
+                float rgssBlend = smoothstep(0.95, 1.75, texelsPerPx);
+                vec3 c0 = directOesLogical(sUvG, sLower, sUpper, wrapX);
+                if (rgssBlend > 0.02) {
+                    vec3 c1 = directOesLogical(sUvG + o1, sLower, sUpper, wrapX);
+                    vec3 c2 = directOesLogical(sUvG - o1, sLower, sUpper, wrapX);
+                    vec3 c3 = directOesLogical(sUvG + o2, sLower, sUpper, wrapX);
+                    vec3 c4 = directOesLogical(sUvG - o2, sLower, sUpper, wrapX);
+                    base = mix(c0, toSrgb((toLin(c1) + toLin(c2) + toLin(c3) + toLin(c4)) * 0.25), rgssBlend);
+                } else {
+                    base = c0;
+                }
+            } else {
+                base = directOesLogical(sUvG, sLower, sUpper, wrapX);
+            }
+
+            // Smooth border feather if pixel lies in the 6% transition band of MNN AI SR ROI
+            if (!usedAi && aiMask > 0.005) {
+                base = mix(base, aiRgb, aiMask);
+                usedAi = (aiMask > 0.5);
+            }
+
+            // Per-channel Pancake RGB chromatic dispersion correction (2 extra taps instead of 3x upscaling!)
+            vec3 rawG = directOesLogical(sUvG, sLower, sUpper, wrapX);
+            float rRaw = directOesLogical(sUvR, hitR ? loR : sLower, hitR ? hiR : sUpper, wrapX).r;
+            float bRaw = directOesLogical(sUvB, hitB ? loB : sLower, hitB ? hiB : sUpper, wrapX).b;
+            rCh = clamp(base.r + (rRaw - rawG.r), 0.0, 1.0);
+            bCh = clamp(base.b + (bRaw - rawG.b), 0.0, 1.0);
+            directRgb = vec3(rCh, base.g, bCh);
+
+            // Luma-only soft-clamped RCAS (mutually exclusive with SGSR's integrated sharpen;
+            // attenuated under minification and gently capped when paired with AI SR / LocalSR)
+            if (uSharpness > 0.0 && !usedSgsr && uUpscaleMode != 4) {
+                float rcasCap = usedAi ? 0.20 : (uUpscaleMode == 2 ? 0.25 : 1.0);
+                vec3 n = directOesLogical(sUvG - sdy, sLower, sUpper, wrapX);
+                vec3 w = directOesLogical(sUvG - sdx, sLower, sUpper, wrapX);
+                vec3 e = directOesLogical(sUvG + sdx, sLower, sUpper, wrapX);
+                vec3 s = directOesLogical(sUvG + sdy, sLower, sUpper, wrapX);
+                directRgb = applyLumaRcas(directRgb, base, n, w, e, s, uSharpness * rcasCap, texelsPerPx);
+                base = directRgb;
+            }
+
+            // LocalSR (24-ReLU subpixel MLP): only when UPSCALE_LOCAL_SR selected and magnifying
+            if ((uUpscaleMode == 2 || uLocalSr) && magnifying) {
+                float detail = srDetail(uDirectTexMat, uDirectTexSize, sUvG, sLower, sUpper,
+                    wrapX, false, false, srcFootprint, rayG.xy, base);
+                directRgb = clamp(directRgb + detail, 0.0, 1.0);
+            }
+        }
+    } else if (uDirectSlot >= 0) {
         vec3 eyeOrig = (eyeIdx == 0) ? uDirectEyeOrigL : uDirectEyeOrigR;
         float directAspect = uDirectGeom.x / max(0.001, uDirectGeom.y);
         vec2 kDirectPad = vec2(0.125 / max(0.45, directAspect), 0.125);
@@ -343,15 +629,12 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
         // Inset only the source image. Geometry, handles and HUD keep their UVs.
         vec2 framedG = depthFrameUv(dUvG);
         vec2 tG = directStereoTransform(clamp(framedG, 0.0, 1.0), eyeIdx);
-        vec2 dx = clamp(dFdx(tG), vec2(-0.004), vec2(0.004));
-        vec2 dy = clamp(dFdy(tG), vec2(-0.004), vec2(0.004));
+        vec2 dx = clamp(dFdx(tG), vec2(-0.02), vec2(0.02));
+        vec2 dy = clamp(dFdy(tG), vec2(-0.02), vec2(0.02));
 
-        vec2 srFootprint = vec2(0.0);
-        if (uLocalSr) {
-            vec2 logical = directStereoUv(clamp(framedG, 0.0, 1.0), eyeIdx)
-                         * uDirectUvCrop.zw * uDirectTexSize;
-            srFootprint = max(abs(dFdx(logical)), abs(dFdy(logical)));
-        }
+        vec2 logicalG = directStereoUv(clamp(framedG, 0.0, 1.0), eyeIdx);
+        vec2 srFootprint = max(abs(dFdx(logicalG * uDirectUvCrop.zw * uDirectTexSize)),
+                               abs(dFdy(logicalG * uDirectUvCrop.zw * uDirectTexSize)));
 
         if (hitG) {
             bool hitR = false, hitB = false;
@@ -365,31 +648,71 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
                 offset.x = screenShift(framedG, eyeIdx);
                 tG = directStereoTransform(clamp(framedG + offset, 0.0, 1.0), eyeIdx);
             }
-            vec2 tGc = clamp(tG, uvMin, uvMax);
-            vec2 tR = clamp(directStereoTransform(clamp(depthFrameUv(hitR ? dUvR : dUvG) + offset, 0.0, 1.0), eyeIdx), uvMin, uvMax);
-            vec2 tB = clamp(directStereoTransform(clamp(depthFrameUv(hitB ? dUvB : dUvG) + offset, 0.0, 1.0), eyeIdx), uvMin, uvMax);
-
-            // dx and dy already include eye rotation, layout, crop and texture transform.
-            // Move each channel's whole filter footprint within its own eye.
-            if (any(notEqual(uSubpixelShift, vec2(0.0)))) {
-                vec2 shift = dx * uSubpixelShift.x + dy * uSubpixelShift.y;
-                tR = clamp(tR + shift, uvMin, uvMax);
-                tB = clamp(tB - shift, uvMin, uvMax);
-            }
 
             // Exact source texel footprint per physical CV10 LCD pixel
             vec2 srcFootprint = max(abs(dx), abs(dy)) * directSize();
             float texelsPerPx = max(srcFootprint.x, srcFootprint.y);
-            // Fade in the downsampling filter near 1:1. Keep the center tap for magnification.
-            float rgssBlend = smoothstep(0.95, 1.75, texelsPerPx);
-            bool needRgss = (rgssBlend > 0.02);
+            float origTexelsPerPx = max(srFootprint.x, srFootprint.y);
 
-            bool phone = uDirectSlot == 0 && uEasuActive == 0;
+            // Prevent 3D SBS/OU mipmap seam bleed across Left/Right or Top/Bottom boundary
+            if (uEasuActive == 2 && uDirectStereoMode >= 1 && uDirectStereoMode <= 4) {
+                vec2 mipPad = vec2(clamp(texelsPerPx, 0.5, 16.0)) / directSize();
+                if (uDirectStereoMode == 1 || uDirectStereoMode == 2) {
+                    uvMin.x = min(uvMax.x, uvMin.x + mipPad.x);
+                    uvMax.x = max(uvMin.x, uvMax.x - mipPad.x);
+                } else {
+                    uvMin.y = min(uvMax.y, uvMin.y + mipPad.y);
+                    uvMax.y = max(uvMin.y, uvMax.y - mipPad.y);
+                }
+            }
+
+            vec2 tGc = clamp(tG, uvMin, uvMax);
+            vec2 tR = clamp(directStereoTransform(clamp(depthFrameUv(hitR ? dUvR : dUvG) + offset, 0.0, 1.0), eyeIdx), uvMin, uvMax);
+            vec2 tB = clamp(directStereoTransform(clamp(depthFrameUv(hitB ? dUvB : dUvG) + offset, 0.0, 1.0), eyeIdx), uvMin, uvMax);
+
+            bool useHardwareMip = (uEasuActive == 2);
+            // Subtle -0.23 LOD bias (0.85x gradient) keeps text crisp while trilinear + 4x AF eliminates shimmer
+            vec2 mipDx = dx * 0.85;
+            vec2 mipDy = dy * 0.85;
+
+            // Fade in the fallback RGSS filter near 1:1 when not using hardware mipmaps
+            float rgssBlend = smoothstep(0.95, 1.75, texelsPerPx);
+            bool needRgss = (!useHardwareMip) && (rgssBlend > 0.02);
+
+            bool phone = uDirectSlot == 0 && uEasuActive != 1;
+            bool usedSgsr = false;
+            bool usedAi = false;
             vec3 base;
             float r, b;
-            if (phone && needRgss) {
-                // Four symmetric taps per ray. Each axis covers four equally
-                // spaced strata. Contract the footprint near 1:1 per source axis.
+
+            vec2 logicalSample = uDirectUvCrop.xy + directStereoUv(clamp(framedG + offset, 0.0, 1.0), eyeIdx) * uDirectUvCrop.zw;
+            vec2 eyeLo = uDirectUvCrop.xy + directStereoUv(vec2(0.0), eyeIdx) * uDirectUvCrop.zw;
+            vec2 eyeHi = uDirectUvCrop.xy + directStereoUv(vec2(1.0), eyeIdx) * uDirectUvCrop.zw;
+
+            // Single-pass SGSR 1.0 when magnifying on planar screen (no intermediate EASU FBO needed!)
+            vec3 aiRgb;
+            float aiMask = 0.0;
+            bool hasAi = (uUpscaleMode == 3 && origTexelsPerPx < 1.0
+                          && sampleAiSrOverlay(logicalSample, eyeLo, eyeHi, eyeIdx, aiRgb, aiMask));
+
+            if (hasAi && aiMask > 0.99) {
+                base = aiRgb;
+                vec3 rawG = directLoad(tGc);
+                r = clamp(base.r + (directLoad(tR).r - rawG.r), 0.0, 1.0);
+                b = clamp(base.b + (directLoad(tB).b - rawG.b), 0.0, 1.0);
+                usedAi = true;
+            } else if (uUpscaleMode == 1 && origTexelsPerPx < 1.0 && uEasuActive == 0) {
+                base = sgsr1Direct(logicalSample, eyeLo, eyeHi, uDirectTexSize, uDirectTexMat, false, uSharpness);
+                vec3 rawG = directLoad(tGc);
+                r = clamp(base.r + (directLoad(tR).r - rawG.r), 0.0, 1.0);
+                b = clamp(base.b + (directLoad(tB).b - rawG.b), 0.0, 1.0);
+                usedSgsr = true;
+            } else if (useHardwareMip) {
+                base = textureGrad(uEasuTex, tGc, mipDx, mipDy).rgb;
+                r = textureGrad(uEasuTex, tR, mipDx, mipDy).r;
+                b = textureGrad(uEasuTex, tB, mipDx, mipDy).b;
+            } else if (phone && needRgss) {
+                // Fallback 4-tap RGSS if hardware mipmap FBO is unavailable
                 vec2 span = smoothstep(vec2(0.95), vec2(1.75), srcFootprint)
                           * mix(vec2(0.96), vec2(1.04), smoothstep(vec2(1.75), vec2(2.75), srcFootprint));
                 vec2 a = (0.375 * dx + 0.125 * dy) * span;
@@ -429,20 +752,32 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
                     b = mix(b, sqrt(0.5 * (b1*b1 + b2*b2)), rgssBlend);
                 }
             }
+            if (hasAi && !usedAi && aiMask > 0.005) {
+                base = mix(base, aiRgb, aiMask);
+                r = mix(r, aiRgb.r, aiMask);
+                b = mix(b, aiRgb.b, aiMask);
+                usedAi = (aiMask > 0.5);
+            }
             bool filterPhone = phone && needRgss;
             directRgb = vec3(r, base.g, b);
-            if (uSharpness > 0.0) {
-                // For phone downscaling, rotate the RCAS cross into four
-                // corners shared between adjacent neighbors (still four reads).
+            if (uSharpness > 0.0 && !usedSgsr && uUpscaleMode != 4) {
                 vec2 x = dx, y = dy;
                 if (filterPhone) {
                     x = mix(dx, 0.65 * (dx - dy), rgssBlend);
                     y = mix(dy, 0.65 * (dy + dx), rgssBlend);
                 }
-                vec3 n = directLoad(clamp(tGc-y, uvMin, uvMax));
-                vec3 w = directLoad(clamp(tGc-x, uvMin, uvMax));
-                vec3 e = directLoad(clamp(tGc+x, uvMin, uvMax));
-                vec3 s = directLoad(clamp(tGc+y, uvMin, uvMax));
+                vec3 n, w, e, s;
+                if (useHardwareMip) {
+                    n = textureGrad(uEasuTex, clamp(tGc-y, uvMin, uvMax), mipDx, mipDy).rgb;
+                    w = textureGrad(uEasuTex, clamp(tGc-x, uvMin, uvMax), mipDx, mipDy).rgb;
+                    e = textureGrad(uEasuTex, clamp(tGc+x, uvMin, uvMax), mipDx, mipDy).rgb;
+                    s = textureGrad(uEasuTex, clamp(tGc+y, uvMin, uvMax), mipDx, mipDy).rgb;
+                } else {
+                    n = directLoad(clamp(tGc-y, uvMin, uvMax));
+                    w = directLoad(clamp(tGc-x, uvMin, uvMax));
+                    e = directLoad(clamp(tGc+x, uvMin, uvMax));
+                    s = directLoad(clamp(tGc+y, uvMin, uvMax));
+                }
                 if (filterPhone) {
                     float k = 0.5 * rgssBlend;
                     vec3 nw = toLin(n), sw = toLin(w), ne = toLin(e), se = toLin(s);
@@ -451,32 +786,14 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
                     e = toSrgb(mix(ne, se, k));
                     s = toSrgb(mix(se, sw, k));
                 }
-                vec3 sharp = rcas(base, n, w, e, s, uSharpness);
-                if (uDirectSlot == 0) {
-                    // Keep the lens-corrected RGB rays. Add the same luma detail
-                    // to each channel so RCAS does not sharpen chroma transitions.
-                    const vec3 luma = vec3(0.299, 0.587, 0.114);
-                    float detail = dot(sharp - base, luma);
-                    vec3 lo = min(base, min(min(n, s), min(w, e)));
-                    vec3 hi = max(base, max(max(n, s), max(w, e)));
-                    float span = dot(hi - lo, luma);
-                    // Fade out near-flat noise and softly limit halos on hard edges.
-                    detail *= smoothstep(1.0/255.0, 2.5/255.0, span);
-                    float limit = mix(14.0, 6.0, smoothstep(0.08, 0.4, span)) / 255.0;
-                    float ratio = detail / limit;
-                    sharp = base + detail * inversesqrt(1.0 + ratio * ratio);
-                }
-                directRgb = clamp(directRgb + (sharp-base), 0.0, 1.0);
-                base = sharp;
+                float rcasCap = usedAi ? 0.20 : (uUpscaleMode == 2 ? 0.25 : 1.0);
+                directRgb = applyLumaRcas(directRgb, base, n, w, e, s, uSharpness * rcasCap, origTexelsPerPx);
+                base = directRgb;
             }
 
-            if (uLocalSr) {
-                vec2 origin = uDirectUvCrop.xy, extent = uDirectUvCrop.zw;
-                vec2 logical = directStereoUv(clamp(framedG + offset, 0.0, 1.0), eyeIdx);
+            if ((uUpscaleMode == 2 || uLocalSr) && origTexelsPerPx < 1.0) {
                 float detail = srDetail(uDirectTexMat, uDirectTexSize,
-                    origin + logical * extent,
-                    origin + directStereoUv(vec2(0.0), eyeIdx) * extent,
-                    origin + directStereoUv(vec2(1.0), eyeIdx) * extent,
+                    logicalSample, eyeLo, eyeHi,
                     false, uDirectSlot != 1, phone, srFootprint, rayG.xy, base);
                 directRgb = clamp(directRgb + detail, 0.0, 1.0);
             }
@@ -571,6 +888,8 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
             outRgb = mix(outRgb, homeRgb, clamp(fgTag * 2.0, 0.0, 1.0));
         }
 
+        // Planar screen frame shadow, external resize/drag handles, and reticle (skipped for spherical VR180/360)
+        if (!isDirectSphere) {
         // Subtle outer ambient frame shadow (lights-on home only; disappears completely in dark cinema)
         if (roomLight > 0.02 && sd > 0.0) {
             float sh = exp(-sd * 32.0) * 0.22 * roomLight;
@@ -668,6 +987,7 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
             outRgb = mix(outRgb, vec3(0.0), shadow * a);
             outRgb = mix(outRgb, retCol, ring * 0.84 * a);
         }
+        } // end if (!isDirectSphere)
     }
 
     // 3. Direct Single-Pass Compositor Layer 2: Native Floating VR HUD (3200x1440 2x Retina -> CV10 LCD directly!)

@@ -86,7 +86,9 @@ public final class PcDesktopClient {
                 }
 
                 MediaFormat fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
-                fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+                }
                 codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
                 codec.configure(fmt, surface, null, 0);
                 codec.start();

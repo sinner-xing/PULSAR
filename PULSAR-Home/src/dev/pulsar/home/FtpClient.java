@@ -32,9 +32,9 @@ public final class FtpClient {
     private static final Pattern PASV_RE = Pattern.compile("\\((\\d+),(\\d+),(\\d+),(\\d+),(\\d+),(\\d+)\\)");
     private static final Pattern EPSV_RE = Pattern.compile("\\(\\|\\|\\|(\\d+)\\|\\)");
     private static final Pattern UNIX_LIST_RE = Pattern.compile(
-        "^([bcdlps-])([rwxstST-]{9})\\s+\\d+\\s+\\S+\\s+\\S+\\s+(\\d+)\\s+\\S+\\s+\\S+\\s+\\S+\\s+(.+)$");
+        "^([bcdlps-])([rwxstST-]{9}[.+@]?)\\s+\\d+\\s+\\S+\\s+\\S+\\s+(\\d+)\\s+\\S+\\s+\\S+\\s+\\S+\\s+(.+)$");
     private static final Pattern DOS_LIST_RE = Pattern.compile(
-        "^\\d{2}-\\d{2}-\\d{2,4}\\s+\\d{2}:\\d{2}[AP]M\\s+(<DIR>|\\d+)\\s+(.+)$");
+        "^\\d{2}-\\d{2}-\\d{2,4}\\s+\\d{2}:\\d{2}(?:[APap][Mm])?\\s+(<DIR>|\\d+)\\s+(.+)$");
 
     private static final class Session implements Closeable {
         Socket ctrl;
@@ -124,6 +124,9 @@ public final class FtpClient {
             return new Reply(code, sb.toString());
         }
 
+        int lastDataPort = -1;
+
+        /** Open TCP passive data socket without starting TLS yet (FTPS servers expect MLSD/LIST/RETR before TLS handshake). */
         Socket openPassiveDataSocket() throws IOException {
             int dataPort = -1;
             String dataHost = this.host;
@@ -140,14 +143,17 @@ public final class FtpClient {
                 if (!m.find()) throw new IOException("无法解析 PASV 端口: " + pasv.text);
                 dataPort = Integer.parseInt(m.group(5)) * 256 + Integer.parseInt(m.group(6));
             }
+            this.lastDataPort = dataPort;
 
             Socket ds = new Socket();
             ds.connect(new InetSocketAddress(dataHost, dataPort), 8000);
             ds.setSoTimeout(20000);
-            if (ftps) {
-                ds = wrapTls(ds, dataHost, dataPort, allowSelfSigned);
-            }
             return ds;
+        }
+
+        Socket upgradeDataSocketIfFtps(Socket rawDataSock) throws IOException {
+            if (!ftps) return rawDataSock;
+            return wrapTls(rawDataSock, this.host, this.lastDataPort, allowSelfSigned);
         }
 
         @Override public void close() {
@@ -205,9 +211,12 @@ public final class FtpClient {
     }
 
     private static List<LanServerConfig.MediaItem> tryMlsd(Session s, String dir) throws IOException {
-        try (Socket ds = s.openPassiveDataSocket()) {
+        Socket rawDs = s.openPassiveDataSocket();
+        Socket ds = rawDs;
+        try {
             Reply r = s.cmd("MLSD");
             if (r.code != 150 && r.code != 125) return null;
+            ds = s.upgradeDataSocketIfFtps(rawDs);
             List<LanServerConfig.MediaItem> out = new ArrayList<>();
             try (BufferedReader br = new BufferedReader(new InputStreamReader(ds.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
@@ -232,15 +241,20 @@ public final class FtpClient {
             }
             s.readReply(); // 226 transfer complete
             return out;
+        } finally {
+            try { ds.close(); } catch (Throwable ignored) {}
         }
     }
 
     private static List<LanServerConfig.MediaItem> tryList(Session s, String dir) throws IOException {
-        try (Socket ds = s.openPassiveDataSocket()) {
+        Socket rawDs = s.openPassiveDataSocket();
+        Socket ds = rawDs;
+        try {
             Reply r = s.cmd("LIST");
             if (r.code != 150 && r.code != 125) {
                 throw new IOException("FTP LIST 失败: " + r.text);
             }
+            ds = s.upgradeDataSocketIfFtps(rawDs);
             List<LanServerConfig.MediaItem> out = new ArrayList<>();
             try (BufferedReader br = new BufferedReader(new InputStreamReader(ds.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
@@ -251,6 +265,8 @@ public final class FtpClient {
             }
             s.readReply();
             return out;
+        } finally {
+            try { ds.close(); } catch (Throwable ignored) {}
         }
     }
 
@@ -325,6 +341,7 @@ public final class FtpClient {
                     if (retr.code != 150 && retr.code != 125) {
                         throw new IOException("FTP RETR 失败: " + retr.text);
                     }
+                    ds = s.upgradeDataSocketIfFtps(ds);
                     final Socket dataSock = ds;
                     final InputStream in = new BufferedInputStream(dataSock.getInputStream(), 65536);
                     return new LanStreamProxy.RemoteStream() {

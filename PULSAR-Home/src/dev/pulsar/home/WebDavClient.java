@@ -78,7 +78,51 @@ public final class WebDavClient {
         String r = rel.trim();
         if (!r.startsWith("/")) r = "/" + r;
         if (!r.endsWith("/")) r = r + "/";
-        return b + r;
+        return b + encodePathPreserveSlashes(r);
+    }
+
+    /** Percent-encode unencoded UTF-8 / space / bracket chars in a URL path without double-encoding %XX. */
+    static String encodePathPreserveSlashes(String path) {
+        if (path == null || path.isEmpty()) return "/";
+        byte[] bytes = path.getBytes(StandardCharsets.UTF_8);
+        StringBuilder sb = new StringBuilder(bytes.length + 16);
+        for (int i = 0; i < bytes.length; i++) {
+            int c = bytes[i] & 0xff;
+            if (c == '%' && i + 2 < bytes.length
+                    && isHexDigit(bytes[i + 1]) && isHexDigit(bytes[i + 2])) {
+                sb.append('%').append((char) bytes[i + 1]).append((char) bytes[i + 2]);
+                i += 2;
+            } else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                    || c == '/' || c == '-' || c == '_' || c == '.' || c == '~'
+                    || c == '!' || c == '$' || c == '&' || c == '\'' || c == '(' || c == ')'
+                    || c == '*' || c == '+' || c == ',' || c == ';' || c == '=' || c == ':' || c == '@') {
+                sb.append((char) c);
+            } else {
+                sb.append(String.format(Locale.ROOT, "%%%02X", c));
+            }
+        }
+        return sb.toString();
+    }
+
+    private static boolean isHexDigit(byte b) {
+        return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
+    }
+
+    private static URI parseUriSafe(String urlStr) throws IOException {
+        try {
+            return URI.create(urlStr);
+        } catch (IllegalArgumentException e) {
+            try {
+                URL u = new URL(urlStr);
+                String encPath = encodePathPreserveSlashes(u.getPath());
+                String q = u.getQuery();
+                String rebuilt = u.getProtocol() + "://" + u.getAuthority() + encPath
+                    + (q != null ? ("?" + q) : "");
+                return URI.create(rebuilt);
+            } catch (Exception ex) {
+                throw new IOException("无效 WebDAV 地址: " + urlStr, ex);
+            }
+        }
     }
 
     public static List<LanServerConfig.MediaItem> listDirectory(LanServerConfig cfg, String dirUrl) throws IOException {
@@ -121,7 +165,7 @@ public final class WebDavClient {
     private static RawHttpResp sendPropfind(LanServerConfig cfg, String urlStr, String authHeader, int depth)
             throws IOException {
         if (depth > 5) throw new IOException("WebDAV 重定向次数过多");
-        URI u = URI.create(urlStr);
+        URI u = parseUriSafe(urlStr);
         boolean tls = "https".equalsIgnoreCase(u.getScheme());
         String host = u.getHost();
         if (host == null || host.isEmpty()) throw new IOException("无效 WebDAV 地址: " + urlStr);
@@ -176,8 +220,16 @@ public final class WebDavClient {
             while ((line = readAsciiLine(in)) != null && !line.isEmpty()) {
                 int colon = line.indexOf(':');
                 if (colon > 0) {
-                    headers.put(line.substring(0, colon).trim().toLowerCase(Locale.ROOT),
-                        line.substring(colon + 1).trim());
+                    String k = line.substring(0, colon).trim().toLowerCase(Locale.ROOT);
+                    String v = line.substring(colon + 1).trim();
+                    if ("www-authenticate".equals(k)) {
+                        String prev = headers.get(k);
+                        if (prev == null || v.toLowerCase(Locale.ROOT).startsWith("digest ")) {
+                            headers.put(k, v);
+                        }
+                    } else {
+                        headers.put(k, v);
+                    }
                 }
             }
 
@@ -331,28 +383,71 @@ public final class WebDavClient {
 
     private static HttpURLConnection openWithAuth(LanServerConfig cfg, String urlStr,
                                                   String method, long rangeStart, boolean isPropfind) throws IOException {
-        String authHeader = null;
-        if (!cfg.anonymous && cfg.username != null && !cfg.username.isEmpty()) {
-            String raw = cfg.username + ":" + (cfg.password == null ? "" : cfg.password);
-            authHeader = "Basic " + Base64.getEncoder().encodeToString(raw.getBytes(StandardCharsets.UTF_8));
-        }
+        String basicAuth = buildBasicAuthHeader(cfg);
+        String curUrl = urlStr;
+        String curAuth = basicAuth;
+        URI originUri = parseUriSafe(urlStr);
 
-        HttpURLConnection conn = openSingle(cfg, urlStr, method, rangeStart, isPropfind, authHeader);
-        int code = conn.getResponseCode();
-        if (code == 401 && !cfg.anonymous && cfg.username != null && !cfg.username.isEmpty()) {
-            String wwwAuth = conn.getHeaderField("WWW-Authenticate");
-            conn.disconnect();
-            if (wwwAuth != null && wwwAuth.toLowerCase(Locale.ROOT).startsWith("digest ")) {
-                String digestHdr = buildDigestAuthHeader(wwwAuth, method, urlStr, cfg.username,
-                    cfg.password == null ? "" : cfg.password);
-                if (digestHdr != null) {
-                    return openSingle(cfg, urlStr, method, rangeStart, isPropfind, digestHdr);
+        for (int hop = 0; hop <= 5; hop++) {
+            HttpURLConnection conn = openSingle(cfg, curUrl, method, rangeStart, isPropfind, curAuth);
+            int code = conn.getResponseCode();
+            if (code == 401 && !cfg.anonymous && cfg.username != null && !cfg.username.isEmpty()
+                    && sameOrigin(originUri, parseUriSafe(curUrl))) {
+                String wwwAuth = findDigestChallenge(conn);
+                conn.disconnect();
+                if (wwwAuth != null) {
+                    String digestHdr = buildDigestAuthHeader(wwwAuth, method, curUrl, cfg.username,
+                        cfg.password == null ? "" : cfg.password);
+                    if (digestHdr != null) {
+                        curAuth = digestHdr;
+                        conn = openSingle(cfg, curUrl, method, rangeStart, isPropfind, curAuth);
+                        code = conn.getResponseCode();
+                    }
+                } else {
+                    return openSingle(cfg, curUrl, method, rangeStart, isPropfind, curAuth);
                 }
             }
-            // Retry once with fresh connection so caller sees 401 cleanly
-            return openSingle(cfg, urlStr, method, rangeStart, isPropfind, authHeader);
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null || loc.isEmpty()) {
+                    throw new IOException("WebDAV 重定向缺少 Location");
+                }
+                URI nextUri = parseUriSafe(curUrl).resolve(loc.trim());
+                curUrl = nextUri.toString();
+                // Do not leak NAS credentials when redirected to a different host (e.g. AList -> cloud CDN)
+                if (!sameOrigin(originUri, nextUri)) {
+                    curAuth = null;
+                }
+                continue;
+            }
+            return conn;
         }
-        return conn;
+        throw new IOException("WebDAV 重定向次数过多");
+    }
+
+    private static boolean sameOrigin(URI a, URI b) {
+        if (a == null || b == null) return false;
+        int pa = a.getPort() > 0 ? a.getPort() : ("https".equalsIgnoreCase(a.getScheme()) ? 443 : 80);
+        int pb = b.getPort() > 0 ? b.getPort() : ("https".equalsIgnoreCase(b.getScheme()) ? 443 : 80);
+        return pa == pb
+            && a.getScheme() != null && a.getScheme().equalsIgnoreCase(b.getScheme())
+            && a.getHost() != null && a.getHost().equalsIgnoreCase(b.getHost());
+    }
+
+    private static String findDigestChallenge(HttpURLConnection conn) {
+        Map<String, List<String>> fields = conn.getHeaderFields();
+        if (fields != null) {
+            for (Map.Entry<String, List<String>> e : fields.entrySet()) {
+                if (e.getKey() != null && e.getKey().equalsIgnoreCase("WWW-Authenticate") && e.getValue() != null) {
+                    for (String v : e.getValue()) {
+                        if (v != null && v.toLowerCase(Locale.ROOT).startsWith("digest ")) return v;
+                    }
+                }
+            }
+        }
+        String single = conn.getHeaderField("WWW-Authenticate");
+        return (single != null && single.toLowerCase(Locale.ROOT).startsWith("digest ")) ? single : null;
     }
 
     private static HttpURLConnection openSingle(LanServerConfig cfg, String urlStr, String method,
@@ -366,7 +461,7 @@ public final class WebDavClient {
         }
         conn.setConnectTimeout(8_000);
         conn.setReadTimeout(20_000);
-        conn.setInstanceFollowRedirects(true);
+        conn.setInstanceFollowRedirects(false);
         conn.setRequestMethod(method);
         conn.setRequestProperty("User-Agent", "PULSAR-Home/1.0");
         if (authHeader != null) {
@@ -389,7 +484,7 @@ public final class WebDavClient {
     static List<LanServerConfig.MediaItem> parseMultiStatus(InputStream in, String baseUrl) throws IOException {
         List<LanServerConfig.MediaItem> items = new ArrayList<>();
         try {
-            URI baseUri = URI.create(baseUrl);
+            URI baseUri = parseUriSafe(baseUrl);
             String basePathNorm = normalizePath(baseUri.getPath());
 
             DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
@@ -415,7 +510,7 @@ public final class WebDavClient {
                     || href.trim().endsWith("/");
 
                 String resolvedUrl = resolveHref(baseUri, href.trim());
-                String itemPathNorm = normalizePath(URI.create(resolvedUrl).getPath());
+                String itemPathNorm = normalizePath(parseUriSafe(resolvedUrl).getPath());
                 if (itemPathNorm.equals(basePathNorm)) continue;
 
                 String name = (displayName != null && !displayName.trim().isEmpty())
@@ -446,12 +541,14 @@ public final class WebDavClient {
     }
 
     private static String resolveHref(URI baseUri, String href) {
-        if (href.startsWith("http://") || href.startsWith("https://")) return href;
+        if (href.startsWith("http://") || href.startsWith("https://")) {
+            try { return parseUriSafe(href).toString(); } catch (IOException ignored) { return href; }
+        }
         try {
             return baseUri.resolve(href).toString();
         } catch (Exception e) {
-            // Fallback for unencoded spaces/Unicode in href
-            String encoded = href.replace(" ", "%20");
+            // Fallback for unencoded spaces/Unicode/brackets in href
+            String encoded = encodePathPreserveSlashes(href);
             try {
                 return baseUri.resolve(encoded).toString();
             } catch (Exception ignored) {
@@ -487,7 +584,7 @@ public final class WebDavClient {
             String algo = params.getOrDefault("algorithm", "MD5");
             String digestName = algo.toUpperCase(Locale.ROOT).startsWith("SHA-256") ? "SHA-256" : "MD5";
 
-            URI u = URI.create(urlStr);
+            URI u = parseUriSafe(urlStr);
             String uri = u.getRawPath();
             if (uri == null || uri.isEmpty()) uri = "/";
             if (u.getRawQuery() != null) uri += "?" + u.getRawQuery();

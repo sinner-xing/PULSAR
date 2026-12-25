@@ -16,6 +16,7 @@ public final class HomePrefs {
     public static final float   DEF_CENTER_SHIFT      = 0.0f;
     public static final float   DEF_SHARPNESS         = 0.65f;
     public static final boolean DEF_LOCAL_SR          = false;
+    public static final int     DEF_UPSCALE_MODE      = VrEngineNative.UPSCALE_FSR1;
     public static final boolean DEF_DISTORTION        = true;
     public static final boolean DEF_STABILIZATION     = true;
     public static final float   DEF_CINEMA_DIM        = 1.0f;
@@ -38,9 +39,6 @@ public final class HomePrefs {
     public static final String  DEF_CF20_ADDRESS      = "";
     public static final boolean DEF_SCREEN_INTERACT   = false;
     public static final boolean DEF_HZ90              = true;
-    public static final int     AUDIO_OUT_GLASSES     = 0;
-    public static final int     AUDIO_OUT_PHONE       = 1;
-    public static final int     DEF_AUDIO_OUTPUT      = AUDIO_OUT_GLASSES;
     public static final String  DEF_PC_HOST           = "192.168.1.100";
     public static final int     DEF_PC_PORT           = 19090;
     public static final String  DEF_CINEMA_URL        = "";
@@ -49,6 +47,8 @@ public final class HomePrefs {
     public float   manualCenterShift= DEF_CENTER_SHIFT;
     public float   sharpness        = DEF_SHARPNESS;
     public boolean localSr          = DEF_LOCAL_SR;
+    public int     upscaleMode      = DEF_UPSCALE_MODE;
+    public boolean hardwareMipmap   = true;
     public boolean enableDistortion = DEF_DISTORTION;
     public boolean stabilization    = DEF_STABILIZATION;
     public float   cinemaDim        = DEF_CINEMA_DIM;
@@ -71,7 +71,6 @@ public final class HomePrefs {
     public String  cf20Address      = DEF_CF20_ADDRESS;
     public boolean screenInteract   = DEF_SCREEN_INTERACT;
     public boolean hz90Preferred    = DEF_HZ90;
-    public int     audioOutputMode  = DEF_AUDIO_OUTPUT;
     public String  savedPcHost      = DEF_PC_HOST;
     public int     savedPcPort      = DEF_PC_PORT;
     public String  savedCinemaUrl   = DEF_CINEMA_URL;
@@ -84,6 +83,10 @@ public final class HomePrefs {
         p.manualCenterShift = clamp(sp.getFloat("manualCenterShift", DEF_CENTER_SHIFT), -0.15f, 0.15f);
         p.sharpness         = clamp(sp.getFloat("sharpness", DEF_SHARPNESS), 0.0f, 1.0f);
         p.localSr           = sp.getBoolean("localSr", DEF_LOCAL_SR);
+        int legacyUpscale   = p.localSr ? VrEngineNative.UPSCALE_LOCAL_SR : DEF_UPSCALE_MODE;
+        p.upscaleMode       = Math.max(0, Math.min(4, sp.getInt("upscaleMode", legacyUpscale)));
+        p.localSr           = (p.upscaleMode == VrEngineNative.UPSCALE_LOCAL_SR);
+        p.hardwareMipmap    = sp.getBoolean("hardwareMipmap", true);
         p.enableDistortion  = sp.getBoolean("enableDistortion", DEF_DISTORTION);
         p.stabilization     = sp.getBoolean("stabilization", DEF_STABILIZATION);
         p.cinemaDim         = clamp(sp.getFloat("cinemaDim", DEF_CINEMA_DIM), 0.08f, 1.0f);
@@ -113,7 +116,6 @@ public final class HomePrefs {
         if (p.cf20Address == null) p.cf20Address = DEF_CF20_ADDRESS;
         p.screenInteract    = sp.getBoolean("screenInteract", DEF_SCREEN_INTERACT);
         p.hz90Preferred     = sp.getBoolean("hz90Preferred", DEF_HZ90);
-        p.audioOutputMode   = Math.max(0, Math.min(1, sp.getInt("audioOutputMode", DEF_AUDIO_OUTPUT)));
         p.savedPcHost       = sp.getString("savedPcHost", DEF_PC_HOST);
         p.savedPcPort       = sp.getInt("savedPcPort", DEF_PC_PORT);
         p.savedCinemaUrl    = sp.getString("savedCinemaUrl", DEF_CINEMA_URL);
@@ -121,7 +123,39 @@ public final class HomePrefs {
     }
 
     static void saveLocalSr(Context ctx, boolean enabled) {
-        ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean("localSr", enabled).apply();
+        int mode = enabled ? VrEngineNative.UPSCALE_LOCAL_SR : VrEngineNative.UPSCALE_FSR1;
+        ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean("localSr", enabled)
+            .putInt("upscaleMode", mode)
+            .apply();
+    }
+
+    static void saveUpscaleMode(Context ctx, int mode) {
+        int clamped = Math.max(0, Math.min(4, mode));
+        ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit()
+            .putInt("upscaleMode", clamped)
+            .putBoolean("localSr", clamped == VrEngineNative.UPSCALE_LOCAL_SR)
+            .apply();
+    }
+
+    static void saveHardwareMipmap(Context ctx, boolean enabled) {
+        ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().putBoolean("hardwareMipmap", enabled).apply();
+    }
+
+    public static boolean isHuaweiGuideDismissed(Context ctx) {
+        if (ctx == null) return false;
+        return ctx.getApplicationContext()
+            .getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean("huaweiGuideDismissed", false);
+    }
+
+    public static void setHuaweiGuideDismissed(Context ctx, boolean dismissed) {
+        if (ctx == null) return;
+        ctx.getApplicationContext()
+            .getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("huaweiGuideDismissed", dismissed)
+            .apply();
     }
 
     public static void saveFromService(Context ctx, VrHostService s) {
@@ -132,6 +166,8 @@ public final class HomePrefs {
             .putFloat("manualCenterShift", s.manualCenterShift)
             .putFloat("sharpness", s.sharpness)
             .putBoolean("localSr", s.localSr)
+            .putInt("upscaleMode", s.upscaleMode)
+            .putBoolean("hardwareMipmap", s.hardwareMipmap)
             .putBoolean("enableDistortion", s.enableDistortion)
             .putBoolean("stabilization", s.stabilizationEnabled)
             .putFloat("cinemaDim", s.cinemaDim)
@@ -154,7 +190,6 @@ public final class HomePrefs {
             .putString("cf20Address", s.cf20Address == null ? "" : s.cf20Address)
             .putBoolean("screenInteract", s.screenInteract)
             .putBoolean("hz90Preferred", s.hz90Preferred)
-            .putInt("audioOutputMode", s.audioOutputMode)
             .putString("savedPcHost", s.savedPcHost)
             .putInt("savedPcPort", s.savedPcPort)
             .putString("savedCinemaUrl", s.savedCinemaUrl)
@@ -167,6 +202,8 @@ public final class HomePrefs {
         s.manualCenterShift    = p.manualCenterShift;
         s.sharpness            = p.sharpness;
         s.localSr              = p.localSr;
+        s.upscaleMode          = p.upscaleMode;
+        s.hardwareMipmap       = p.hardwareMipmap;
         s.enableDistortion     = p.enableDistortion;
         s.stabilizationEnabled = p.stabilization;
         s.cinemaDim            = p.cinemaDim;
@@ -189,7 +226,6 @@ public final class HomePrefs {
         s.cf20Address          = p.cf20Address == null ? "" : p.cf20Address;
         s.screenInteract       = p.screenInteract;
         s.hz90Preferred        = p.hz90Preferred;
-        s.audioOutputMode      = p.audioOutputMode;
         s.savedPcHost          = p.savedPcHost;
         s.savedPcPort          = p.savedPcPort;
         s.savedCinemaUrl       = p.savedCinemaUrl;
@@ -203,6 +239,8 @@ public final class HomePrefs {
             s.manualCenterShift    = DEF_CENTER_SHIFT;
             s.sharpness            = DEF_SHARPNESS;
             s.localSr              = DEF_LOCAL_SR;
+            s.upscaleMode          = DEF_UPSCALE_MODE;
+            s.hardwareMipmap       = true;
             s.enableDistortion     = DEF_DISTORTION;
             s.stabilizationEnabled = DEF_STABILIZATION;
             s.cinemaDim            = DEF_CINEMA_DIM;
@@ -225,6 +263,7 @@ public final class HomePrefs {
                 .putFloat("manualCenterShift", DEF_CENTER_SHIFT)
                 .putFloat("sharpness", DEF_SHARPNESS)
                 .putBoolean("localSr", DEF_LOCAL_SR)
+                .putInt("upscaleMode", DEF_UPSCALE_MODE)
                 .putBoolean("enableDistortion", DEF_DISTORTION)
                 .putBoolean("stabilization", DEF_STABILIZATION)
                 .putFloat("cinemaDim", DEF_CINEMA_DIM)

@@ -44,8 +44,9 @@ public final class CinemaPlayer {
     public static final int BACKEND_MPV         = 0;
     public static final int BACKEND_MEDIAPLAYER = 1;
 
-    public static final int HWDEC_AUTO = 0; // mediacodec-copy (auto-fallback to FFmpeg SW)
+    public static final int HWDEC_AUTO = 0; // zero-copy mediacodec -> mediacodec-copy -> FFmpeg SW
     public static final int HWDEC_SW   = 1; // pure FFmpeg software decode
+    private static final String MPV_HWDEC_AUTO = "mediacodec,mediacodec-copy";
 
     public static final int EQ_STANDARD      = 0;
     public static final int EQ_CINEMA_BASS   = 1;
@@ -237,7 +238,7 @@ public final class CinemaPlayer {
     public synchronized int toggleHwdecMode() {
         hwdecMode = (hwdecMode == HWDEC_AUTO) ? HWDEC_SW : HWDEC_AUTO;
         if (isUsingMpv()) {
-            MpvNative.setString(mpvHandle, "hwdec", hwdecMode == HWDEC_SW ? "no" : "mediacodec-copy");
+            MpvNative.setString(mpvHandle, "hwdec", hwdecMode == HWDEC_SW ? "no" : MPV_HWDEC_AUTO);
         }
         return hwdecMode;
     }
@@ -335,6 +336,7 @@ public final class CinemaPlayer {
             String vcodec = safeMpvStr("video-codec");
             String hwCur = safeMpvStr("hwdec-current");
             double fps = MpvNative.getDouble(mpvHandle, "container-fps", 0.0);
+            double estFps = MpvNative.getDouble(mpvHandle, "estimated-vf-fps", 0.0);
             String acodec = safeMpvStr("audio-codec-name");
             long ch = MpvNative.getLong(mpvHandle, "audio-params/channel-count", 0);
             long sr = MpvNative.getLong(mpvHandle, "audio-params/samplerate", 0);
@@ -344,7 +346,9 @@ public final class CinemaPlayer {
             sb.append("封装格式：").append(fmt.isEmpty() ? "未知" : fmt).append('\n');
             sb.append("视频编码：").append(vcodec.isEmpty() ? "未知" : vcodec).append('\n');
             sb.append("当前解码：").append(hwCur.isEmpty() || "no".equals(hwCur) ? "FFmpeg 软解" : ("硬解 (" + hwCur + ")")).append('\n');
-            if (fps > 0.1) sb.append(String.format(Locale.ROOT, "帧率：%.2f fps\n", fps));
+            if (fps > 0.1 || estFps > 0.1) {
+                sb.append(String.format(Locale.ROOT, "帧率：源 %.2f fps / 实测 %.1f fps\n", fps, estFps));
+            }
             if (!prim.isEmpty() || !gamma.isEmpty()) {
                 sb.append("色彩/HDR：").append(prim).append(" / ").append(gamma)
                   .append(" → 映射 ").append(getHdrToneMapName()).append('\n');
@@ -517,7 +521,7 @@ public final class CinemaPlayer {
         usingMpv = true;
 
         // Apply active Tier 1 + Tier 2 settings before loading
-        MpvNative.setString(handle, "hwdec", hwdecMode == HWDEC_SW ? "no" : "mediacodec-copy");
+        MpvNative.setString(handle, "hwdec", hwdecMode == HWDEC_SW ? "no" : MPV_HWDEC_AUTO);
         MpvNative.setString(handle, "tone-mapping", HDR_MPV_VALUES[hdrToneMapMode]);
         MpvNative.setString(handle, "loop-file", loopSingle ? "inf" : "no");
         MpvNative.setDouble(handle, "speed", playbackSpeed);
@@ -560,11 +564,16 @@ public final class CinemaPlayer {
                 if (cb != null) {
                     String trackNote = audioTracks.size() > 1 ? (" · " + audioTracks.size() + "音轨") : "";
                     String hw = safeMpvStr("hwdec-current");
-                    String decTag = (hw.isEmpty() || "no".equals(hw)) ? "软解" : "硬解";
+                    String decTag = (hw.isEmpty() || "no".equals(hw)) ? "软解" : ("硬解:" + hw);
                     cb.onState("libmpv " + decTag + " (" + videoW + "x" + videoH + trackNote + resumeTag + ")");
                 }
             } else if (eventId == MpvNative.EVENT_VIDEO_RECONFIG) {
                 refreshMpvVideoDimsLocked(cb);
+                if (cb != null && prepared) {
+                    String hw = safeMpvStr("hwdec-current");
+                    String decTag = (hw.isEmpty() || "no".equals(hw)) ? "软解" : ("硬解:" + hw);
+                    cb.onState("libmpv " + decTag + " (" + videoW + "x" + videoH + ")");
+                }
             } else if (eventId == MpvNative.EVENT_END_FILE) {
                 if (arg1 == MpvNative.END_REASON_EOF) {
                     prepared = false;
