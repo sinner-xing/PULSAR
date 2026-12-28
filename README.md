@@ -1,30 +1,33 @@
 # PULSAR
 
-PULSAR 让华为 VR Glass CV10 在非华为 Android 手机和平板上也能用于空间桌面、立体观影和 6DoF 交互。项目面向 Android ARM64 设备，包含追踪服务、空间桌面和一个开发中的 OpenXR 运行时。
+PULSAR 让华为 VR Glass CV10 在非华为 Android ARM64 手机和平板上也能用于空间桌面、立体观影和 6DoF 交互。
 
-## 从哪里开始
+**PULSAR 追踪服务和 OpenXR 运行时已合并到 `PULSAR.apk`，日常使用无需单独安装 `PULSAR-OpenXR.apk`。** 空间桌面 Home 仍独立打包。
 
-| 你想做什么 | 查看项目 |
+## 该装哪个 APK？
+
+| 使用场景 | 安装包 |
 | --- | --- |
-| 用眼镜看 3D 电影、投放手机画面或连接电脑桌面 | [PULSAR Home](./PULSAR-Home/README.md) |
-| 连接 Par-CG012 6DoF 套件，追踪头显和左右手柄的位置与朝向 | [PULSAR](./PULSAR/README.md) |
-| 在 CV10 上测试 OpenXR 应用的双眼渲染和手柄输入 | [PULSAR OpenXR](./PULSAR-OpenXR/README.md) |
+| 用 CV10 看 3D 电影、投放手机画面或连接电脑桌面，支持头部转动追踪（3DoF） | `PULSAR-Home.apk` |
+| 连接 Par-CG012 套件，在空间桌面中移动并使用双手柄（6DoF） | `PULSAR.apk` 和 `PULSAR-Home.apk` |
+| 运行第三方 OpenXR 应用 | `PULSAR.apk` 和目标应用 |
 
-## 三个项目如何配合
+使用 OpenXR 时，在 Android OpenXR Runtime Broker 中选择「PULSAR」，启动 PULSAR 追踪，再打开目标应用。
 
-仅连接 CV10 时，Home 可以利用眼镜的惯性传感器跟踪头部转动（3DoF）。没有连接眼镜时，也可以在手机或平板上预览空间桌面。
+## 源码与构建
 
-接入 Par-CG012 套件后，PULSAR 结合双目相机和惯性传感器的数据，跟踪头显与两只手柄的转动和位移（6DoF），再通过本机 PLSR 协议发送给 Home 或 OpenXR 运行时。
+仓库保留三个源码目录。构建 `PULSAR.apk` 时，[PULSAR 构建脚本](./PULSAR/build.sh) 会调用 [OpenXR 运行时构建脚本](./PULSAR-OpenXR/build-runtime.sh)，将运行时和外屏显示代码一并打包。
 
-- **Home** 根据头部姿态更新视角，并将手柄指向映射为空间窗口中的交互射线。
-- **OpenXR** 将追踪数据转换为应用可查询的双眼视图、空间姿态和输入状态。它也支持固定姿态测试，方便单独检查渲染。
+| 源码目录 | 主要功能 | 构建产物 |
+| --- | --- | --- |
+| [PULSAR](./PULSAR/) | 融合双目图像和惯性数据，追踪头显与双手柄，为 Home 和 OpenXR 应用提供姿态及输入 | `PULSAR.apk`，包含 OpenXR 运行时 |
+| [PULSAR-Home](./PULSAR-Home/) | 空间桌面、手机投屏、电脑桌面和立体影院 | `PULSAR-Home.apk` |
+| [PULSAR-OpenXR](./PULSAR-OpenXR/) | 向 OpenXR 应用提供双眼视图和手柄输入，将画面合成到 CV10 外屏 | 随 PULSAR 发布，也可单独构建 `PULSAR-OpenXR.apk` 供开发调试 |
 
-## 当前进展与规划
+构建前需按模块准备外部依赖。仓库未附带原厂 SDK 安装包、动态库、标定模板、模型、纹理或 OpenXR 头文件。构建合并包也需要准备 OpenXR 头文件。
 
-追踪服务和空间桌面已在联想 Y700 与 CV10 上进行真机联调。接下来将重点改善快速转头时的手柄抖动、遮挡后重新定位时的位置跳变，以及空间窗口的稳定性。
+## 真机验证与后续计划
 
-OpenXR 仍处于原型阶段。下一步将验证真机上的完整交互、第三方应用兼容性，以及从 Home 启动应用再返回桌面时的外屏交接。
+在联想 Y700 和 CV10 上，已验证合并包中的 OpenXR 运行时能正常加载，双眼画面能随头部姿态更新。客户端退到后台后可以返回 Home，再切回客户端时可以恢复原会话。
 
-## 构建说明
-
-仓库不包含原厂 SDK 安装包、动态库、标定模板、模型、纹理或 OpenXR 头文件。仅克隆仓库无法直接构建全部应用。各项目所需的外部资源见上表链接中的构建说明。
+后续将继续核实手柄模型与实物的对齐、射线指向和点击准确性，并改善快速转头时的手柄抖动及遮挡后重新定位时的位置跳变。
