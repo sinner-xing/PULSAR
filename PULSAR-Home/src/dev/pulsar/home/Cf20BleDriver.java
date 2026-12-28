@@ -46,9 +46,11 @@ public final class Cf20BleDriver {
     private static final long BACK_LONG_PRESS_MS = 650L;
     private static final long VOLUME_REPEAT_INITIAL_MS = 380L;
     private static final long VOLUME_REPEAT_MS = 160L;
-    private static final int TOUCH_DRAG_START_SLOP = 10;
-    private static final int TOUCH_FAST_SWIPE_MIN = 16;
-    private static final int TOUCH_MAX_SINGLE_STEP = 64;
+    private static final int TOUCH_SWIPE_TRIGGER_DIST = 42;
+    private static final int TOUCH_FAST_SWIPE_MIN = 20;
+    private static final int TOUCH_MAX_SINGLE_STEP = 96;
+    private static final long TOUCH_LIFT_DEBOUNCE_MS = 25L;
+    private static final float TOUCH_SMOOTH_ALPHA = 0.65f;
     private static final int MAX_RECONNECT_BACKOFF_MS = 8000;
     private static final long CONNECT_DISCOVER_TIMEOUT_MS = 20000L; // Matches official Huawei VrDeviceService
     private static final long DISCOVER_SERVICES_DELAY_MS = 1000L;   // Official Huawei waits 1s after STATE_CONNECTED
@@ -94,6 +96,9 @@ public final class Cf20BleDriver {
         void onTouchTap();
         default void onTouchScrollStart(int tx, int ty) {}
         default void onTouchScrollMove(int dx, int dy, int totalDx, int totalDy) {}
+        default void onTouchScrollMoveFloat(float dx, float dy, float totalDx, float totalDy) {
+            onTouchScrollMove(Math.round(dx), Math.round(dy), Math.round(totalDx), Math.round(totalDy));
+        }
         default void onTouchScrollEnd(int totalDx, int totalDy, long durationMs, boolean cancelled) {}
     }
 
@@ -133,10 +138,21 @@ public final class Cf20BleDriver {
     private int curTouchX = 0, curTouchY = 0;
     private int touchDownX = 0, touchDownY = 0;
     private int touchLastX = 0, touchLastY = 0;
+    private float touchSmoothX = 0f, touchSmoothY = 0f;
+    private int touchJumpSkipCount = 0;
     private long touchDownMs = 0L;
+    private long touchLiftAtMs = 0L;
+    private boolean touchActive = false;
+    private boolean touchPendingLift = false;
     private boolean touchSwiped = false;
     private boolean touchScrolling = false;
     private boolean touchSuppressedByButton = false;
+
+    private final Runnable touchLiftConfirmRunnable = () -> {
+        if (!touchPendingLift) return;
+        touchPendingLift = false;
+        finalizeTouchUp(touchLiftAtMs);
+    };
 
     // Packet rate tracking
     private int hzCounter = 0;
@@ -346,6 +362,12 @@ public final class Cf20BleDriver {
         }
     }
 
+    void releaseForXr(){
+        BluetoothGatt old=gatt;
+        gatt=null;
+        stop();
+        if(old!=null)try{old.disconnect();}finally{old.close();}
+    }
     public void stop() {
         wantConnected = false;
         stopScan();
@@ -366,9 +388,13 @@ public final class Cf20BleDriver {
         curTouched = false;
         curTouchX = 0;
         curTouchY = 0;
+        touchJumpSkipCount = 0;
+        touchActive = false;
+        touchPendingLift = false;
         touchSwiped = false;
         touchScrolling = false;
         touchSuppressedByButton = false;
+        mainHandler.removeCallbacks(touchLiftConfirmRunnable);
         mainHandler.removeCallbacks(homeLongRunnable);
         mainHandler.removeCallbacks(backLongRunnable);
         mainHandler.removeCallbacks(volumeRepeatRunnable);
@@ -762,64 +788,110 @@ public final class Cf20BleDriver {
         }
     }
 
-    private void processTouchpad(boolean touched, int tx, int ty, long nowMs) {
-        if (touched && !prevTouched) {
-            touchDownX = tx;
-            touchDownY = ty;
-            touchLastX = tx;
-            touchLastY = ty;
-            touchDownMs = nowMs;
-            touchSwiped = false;
+    private void finalizeTouchUp(long liftMs) {
+        if (!touchActive) return;
+        touchActive = false;
+        touchPendingLift = false;
+        mainHandler.removeCallbacks(touchLiftConfirmRunnable);
+        int totalDx = Math.round(touchSmoothX) - touchDownX;
+        int totalDy = Math.round(touchSmoothY) - touchDownY;
+        long durMs = Math.max(1L, liftMs - touchDownMs);
+        if (touchScrolling) {
             touchScrolling = false;
-            touchSuppressedByButton = (prevButtons & (Cf20Report.BTN_TRIGGER | Cf20Report.BTN_CONFIRM)) != 0;
-        } else if (touched) {
-            if ((prevButtons & (Cf20Report.BTN_TRIGGER | Cf20Report.BTN_CONFIRM)) != 0) {
-                if (touchScrolling) {
-                    touchScrolling = false;
-                    if (listener != null) listener.onTouchScrollEnd(0, 0, Math.max(1L, nowMs - touchDownMs), true);
-                }
-                touchSuppressedByButton = true;
+            if (listener != null) listener.onTouchScrollEnd(totalDx, totalDy, durMs, false);
+        } else if (!touchSuppressedByButton && !touchSwiped) {
+            if (Math.hypot(totalDx, totalDy) >= TOUCH_FAST_SWIPE_MIN) {
+                touchSwiped = true;
+                if (listener != null) listener.onTouchSwipe(totalDx, totalDy);
+            } else if (durMs < 240L && Math.abs(totalDx) < 18 && Math.abs(totalDy) < 18) {
+                if (listener != null) listener.onTouchTap();
+            }
+        }
+        touchSuppressedByButton = false;
+        touchJumpSkipCount = 0;
+    }
+
+    private void processTouchpad(boolean touched, int tx, int ty, long nowMs) {
+        boolean btnHeld = (prevButtons & (Cf20Report.BTN_TRIGGER | Cf20Report.BTN_CONFIRM)) != 0;
+        if (touched) {
+            if (!touchActive) {
+                touchActive = true;
+                touchPendingLift = false;
+                mainHandler.removeCallbacks(touchLiftConfirmRunnable);
+                touchDownX = tx;
+                touchDownY = ty;
                 touchLastX = tx;
                 touchLastY = ty;
-            } else if (!touchSuppressedByButton) {
-                int stepX = tx - touchLastX;
-                int stepY = ty - touchLastY;
-                // Ignore isolated single-packet capacitive edge jumps on touch entry/release
-                if (Math.abs(stepX) <= TOUCH_MAX_SINGLE_STEP && Math.abs(stepY) <= TOUCH_MAX_SINGLE_STEP) {
+                touchSmoothX = tx;
+                touchSmoothY = ty;
+                touchJumpSkipCount = 0;
+                touchDownMs = nowMs;
+                touchSwiped = false;
+                touchScrolling = false;
+                touchSuppressedByButton = btnHeld;
+            } else {
+                // Recovered from a transient 1-2 packet capacitive dropout: seamlessly keep scrolling!
+                if (touchPendingLift) {
+                    touchPendingLift = false;
+                    mainHandler.removeCallbacks(touchLiftConfirmRunnable);
+                }
+                if (btnHeld) {
+                    if (touchScrolling) {
+                        touchScrolling = false;
+                        if (listener != null) listener.onTouchScrollEnd(0, 0, Math.max(1L, nowMs - touchDownMs), true);
+                    }
+                    touchSuppressedByButton = true;
                     touchLastX = tx;
                     touchLastY = ty;
-                    int totalDx = tx - touchDownX;
-                    int totalDy = ty - touchDownY;
-                    if (!touchScrolling && Math.hypot(totalDx, totalDy) >= TOUCH_DRAG_START_SLOP) {
-                        touchScrolling = true;
-                        touchSwiped = true;
-                        if (listener != null) {
-                            listener.onTouchScrollStart(touchDownX, touchDownY);
-                            listener.onTouchScrollMove(totalDx, totalDy, totalDx, totalDy);
+                    touchSmoothX = tx;
+                    touchSmoothY = ty;
+                    touchJumpSkipCount = 0;
+                } else if (!touchSuppressedByButton) {
+                    int rawStepX = tx - touchLastX;
+                    int rawStepY = ty - touchLastY;
+                    if (Math.abs(rawStepX) > TOUCH_MAX_SINGLE_STEP || Math.abs(rawStepY) > TOUCH_MAX_SINGLE_STEP) {
+                        // Filter isolated single-packet edge spikes, but re-anchor on 2nd consecutive jump so fast swipes never stall
+                        touchJumpSkipCount++;
+                        if (touchJumpSkipCount >= 2) {
+                            touchLastX = tx;
+                            touchLastY = ty;
+                            touchSmoothX = tx;
+                            touchSmoothY = ty;
+                            touchJumpSkipCount = 0;
                         }
-                    } else if (touchScrolling && (stepX != 0 || stepY != 0)) {
-                        if (listener != null) {
-                            listener.onTouchScrollMove(stepX, stepY, totalDx, totalDy);
+                    } else {
+                        touchJumpSkipCount = 0;
+                        touchLastX = tx;
+                        touchLastY = ty;
+                        touchSmoothX += (tx - touchSmoothX) * TOUCH_SMOOTH_ALPHA;
+                        touchSmoothY += (ty - touchSmoothY) * TOUCH_SMOOTH_ALPHA;
+                        float totalDx = touchSmoothX - touchDownX;
+                        float totalDy = touchSmoothY - touchDownY;
+                        if (!touchSwiped && Math.hypot(totalDx, totalDy) >= TOUCH_SWIPE_TRIGGER_DIST) {
+                            touchSwiped = true;
+                            if (listener != null) {
+                                listener.onTouchSwipe(Math.round(totalDx), Math.round(totalDy));
+                            }
                         }
                     }
                 }
             }
-        } else if (prevTouched) {
-            int totalDx = touchLastX - touchDownX;
-            int totalDy = touchLastY - touchDownY;
-            long durMs = Math.max(1L, nowMs - touchDownMs);
-            if (touchScrolling) {
-                touchScrolling = false;
-                if (listener != null) listener.onTouchScrollEnd(totalDx, totalDy, durMs, false);
-            } else if (!touchSuppressedByButton && !touchSwiped) {
-                if (Math.hypot(totalDx, totalDy) >= TOUCH_FAST_SWIPE_MIN) {
-                    touchSwiped = true;
-                    if (listener != null) listener.onTouchSwipe(totalDx, totalDy);
-                } else if (durMs < 240L && Math.abs(totalDx) < 18 && Math.abs(totalDy) < 18) {
-                    if (listener != null) listener.onTouchTap();
+        } else if (touchActive) {
+            if (btnHeld) {
+                if (touchScrolling) {
+                    touchScrolling = false;
+                    if (listener != null) listener.onTouchScrollEnd(0, 0, Math.max(1L, nowMs - touchDownMs), true);
                 }
+                touchActive = false;
+                touchPendingLift = false;
+                touchSuppressedByButton = false;
+                mainHandler.removeCallbacks(touchLiftConfirmRunnable);
+            } else if (!touchPendingLift) {
+                touchPendingLift = true;
+                touchLiftAtMs = nowMs;
+                mainHandler.removeCallbacks(touchLiftConfirmRunnable);
+                mainHandler.postDelayed(touchLiftConfirmRunnable, TOUCH_LIFT_DEBOUNCE_MS);
             }
-            touchSuppressedByButton = false;
         }
         prevTouched = touched;
     }

@@ -259,7 +259,7 @@ static int singleModel(const char *status,const Result r[2]){
     }
     return -1;
 }
-#ifndef REPLAY
+#if !defined(REPLAY) && (!defined(__ANDROID__) || defined(POINT_REPLAY))
 #include "HandTrack.h"
 #endif
 #ifdef REPLAY
@@ -300,74 +300,5 @@ int main(){
 #ifndef REPLAY
 #include <jni.h>
 #include "HandJni.h"
-extern "C" JNIEXPORT jint JNICALL Java_dev_pulsar_vr_HandRun_stateSize(JNIEnv*,jclass){
-    return 2*sizeof(OpticalHistory);
-}
-extern "C" JNIEXPORT jstring JNICALL Java_dev_pulsar_vr_HandRun_fit(
-    JNIEnv *env,jclass,jbyteArray geometry,jfloatArray left,int nl,jfloatArray right,int nr,jlong stamp,jbyteArray state,jbyteArray observations){
-    hc::Observation obs[2]={};
-    float xy[2][128];
-    static const OpticalHistory OpticalHistoryZero[2]={};
-    OpticalHistory past[2];
-    if(env->GetArrayLength(state)!=sizeof past)return env->NewStringUTF("state size");
-    env->GetByteArrayRegion(state,0,sizeof past,(jbyte*)past);
-    if(env->ExceptionCheck())return nullptr;
-    env->SetByteArrayRegion(state,0,sizeof past,(jbyte*)OpticalHistoryZero);
-    if(env->ExceptionCheck())return nullptr;
-    Geometry g;
-    if(env->GetArrayLength(geometry)!=sizeof g)return env->NewStringUTF("geometry size");
-    env->GetByteArrayRegion(geometry,0,sizeof g,(jbyte*)&g);
-    if(env->ExceptionCheck())return nullptr;
-    Fit fit{g,{},{},{nl,nr}};
-    for(int e=0;e<2;e++){
-        int n=fit.size[e];
-        if(n<0||n>64)return env->NewStringUTF("blob capacity");
-        env->GetFloatArrayRegion(e?right:left,0,2*n,xy[e]);
-        if(env->ExceptionCheck())return nullptr;
-        for(int i=0;i<n;i++){
-            V d=g.cam[e].ray(xy[e][2*i],xy[e][2*i+1]);
-            if(!isfinite(d.len()))return env->NewStringUTF("bad ray");
-            fit.rays[e][i]=d;fit.dirs[e][i]=d.unit();
-        }
-    }
-    Result result[2]={};
-    const char *status=fit.run(result);
-    int only=trackedSingle(status,result,past);
-    if(only<0&&strcmp(status,"candidate"))return env->NewStringUTF(status);
-    char buf[2048]="candidate";
-    if(only>=0)snprintf(buf,sizeof buf,"%s single%d",status,only+1);
-    for(int h=0;h<2;h++){
-        if(only>=0&&h!=only)continue;
-        Result &r=result[h];
-        int mask=0;
-        for(int i=0;i<r.n;i++)mask|=1<<r.hits[i].id;
-        size_t pos=strlen(buf);
-        snprintf(buf+pos,sizeof buf-pos," %d %.5f",mask,r.rms);
-        for(V v:(V[4]){r.pose.t,r.pose.r.x,r.pose.r.y,r.pose.r.z}){
-            pos=strlen(buf);
-            snprintf(buf+pos,sizeof buf-pos," %.7g %.7g %.7g",v.x,v.y,v.z);
-        }
-    }
-    for(int h=0;h<2;h++){
-        if(only>=0&&h!=only){past[h]={};continue;}
-        const char *mode=trackHand(past[h],fit,result[h],h,stamp);
-        size_t pos=strlen(buf);
-        snprintf(buf+pos,sizeof buf-pos," T%d %s",h+1,mode);
-        // A seed has no temporal evidence. Retain raw diagnostics but do not
-        // publish a tracked pose until a second frame confirms common LEDs.
-        if(!past[h].stamp||!strcmp(mode,"seed"))continue;
-        Pose p=past[h].output;
-        hc::pack(obs[h],p,result[h],xy[0],xy[1]);
-        for(V v:(V[4]){p.t,p.r.x,p.r.y,p.r.z}){
-            pos=strlen(buf);
-            snprintf(buf+pos,sizeof buf-pos," %.12g %.12g %.12g",v.x,v.y,v.z);
-        }
-    }
-    env->SetByteArrayRegion(observations,0,sizeof obs,(jbyte*)obs);
-    if(env->ExceptionCheck())return nullptr;
-    env->SetByteArrayRegion(state,0,sizeof past,(jbyte*)past);
-    if(env->ExceptionCheck())return nullptr;
-    return env->NewStringUTF(buf);
-}
 #endif
 #endif

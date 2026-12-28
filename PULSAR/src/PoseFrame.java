@@ -11,11 +11,12 @@ public final class PoseFrame {
     /** Null if the closing A frame did not yield a valid SLAM prediction. */
     public final Prediction prediction;
 
-    /** Same requested device time for all three world poses. Not a measured VSync. */
+    /** SLAM keeps its A target. Each controller observation has its own hand target. */
     public static final class Prediction {
-        public final long deviceNs;
+        public final long deviceNs,handNs;
         public final Pose head,model1,model2;
-        private Prediction(long ns,float[] h,ByteBuffer b){
+        private Prediction(long ns,long handNs,float[] h,ByteBuffer b){
+            this.handNs=handNs;
             deviceNs=ns;
             head=new Pose(h[0],h[1],h[2],h[3],h[4],h[5],h[6]);
             model1=target(b,192);
@@ -97,14 +98,17 @@ public final class PoseFrame {
     }
 
     PoseFrame(long ns,float[] h,ByteBuffer output,long targetNs,float[] future){
+        this(ns,h,output,targetNs,future,targetNs);
+    }
+    PoseFrame(long ns,float[] h,ByteBuffer output,long targetNs,float[] future,long handNs){
         if(ns<=0||h.length!=7||output.capacity()!=256)throw new IllegalArgumentException("位姿帧输入错误");
         deviceNs=ns;
         head=new Pose(h[0],h[1],h[2],h[3],h[4],h[5],h[6]);
         ByteBuffer b=output.duplicate().order(ByteOrder.LITTLE_ENDIAN);
         model1=new Hand(head,b,0);
         model2=new Hand(head,b,96);
-        if(future!=null&&(targetNs<=ns||future.length!=7))throw new IllegalArgumentException("共同预测时刻或头姿无效");
-        prediction=future==null?null:new Prediction(targetNs,future,b);
+        if(future!=null&&(handNs<=ns||handNs>targetNs||future.length!=7))throw new IllegalArgumentException("共同预测时刻或头姿无效");
+        prediction=future==null?null:new Prediction(targetNs,handNs,future,b);
     }
     void appendFusion(StringBuilder rows){
         model1.append(rows,deviceNs,1);

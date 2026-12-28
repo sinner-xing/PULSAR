@@ -182,6 +182,15 @@ public final class Cv10UsbDriver implements SensorEventListener {
         status = "手机陀螺仪预览模式（接上眼镜自动切换）";
     }
 
+    private volatile RuntimeException releaseError;
+    synchronized void releaseForXr() throws InterruptedException {
+        externalDisplayAttached=false;
+        running=false;
+        stopPhoneFallbackImu();
+        for(Thread t:new Thread[]{cv10Thread,kitHidThread,kitUvcThread})if(t!=null)t.join();
+        cv10Thread=kitHidThread=kitUvcThread=null;
+        if(releaseError!=null)throw releaseError;
+    }
     public synchronized void stopTracking() {
         running = false;
         stopPhoneFallbackImu();
@@ -237,9 +246,25 @@ public final class Cv10UsbDriver implements SensorEventListener {
                     try { Thread.sleep(450); } catch (InterruptedException ie) { break; }
                     continue;
                 }
-                UsbRequest req = new UsbRequest();
+                // This claim starts a new USB connection. A previous disconnect is
+                // already logged and cannot describe this connection's release.
+                releaseError = null;
+                final int RING = 4;
+                UsbRequest[] reqs = new UsbRequest[RING];
+                ByteBuffer[] bufs = new ByteBuffer[RING];
+                int pktCap = Math.max(64, epIn.getMaxPacketSize());
                 try {
-                    if (!req.initialize(conn, epIn)) {
+                    boolean initOk = true;
+                    for (int i = 0; i < RING; i++) {
+                        reqs[i] = new UsbRequest();
+                        if (!reqs[i].initialize(conn, epIn)) {
+                            initOk = false;
+                            break;
+                        }
+                        reqs[i].setClientData(i);
+                        bufs[i] = ByteBuffer.allocateDirect(pktCap).order(ByteOrder.LITTLE_ENDIAN);
+                    }
+                    if (!initOk) {
                         status = "CV10 UsbRequest 初始化失败";
                         dev = null;
                         continue;
@@ -248,29 +273,29 @@ public final class Cv10UsbDriver implements SensorEventListener {
                     // SET_REPORT Feature Report ID 5 (wValue=0x0305), 5 bytes: [0x05, 0x02, 0x00, 0x00, 0x00]
                     byte[] enableCmd = new byte[]{0x05, 0x02, 0x00, 0x00, 0x00};
                     int startRc = conn.controlTransfer(0x21, 0x09, 0x0305, hidIf.getId(), enableCmd, 5, 500);
-                    Log.i(TAG, "CV10 enableImu 0x0305 [05 02 00 00 00] if=" + hidIf.getId() + " rc=" + startRc);
-                    DebugLogger.logf("USB", "CV10 enableImu 0x0305 if=%d ep=0x%02x rc=%d",
-                        hidIf.getId(), epIn.getAddress(), startRc);
+                    Log.i(TAG, "CV10 enableImu 0x0305 [05 02 00 00 00] if=" + hidIf.getId() + " rc=" + startRc + " ring=" + RING);
+                    DebugLogger.logf("USB", "CV10 enableImu 0x0305 if=%d ep=0x%02x rc=%d ring=%d",
+                        hidIf.getId(), epIn.getAddress(), startRc, RING);
                     status = "CV10 3DoF HID 追踪中 (if=" + hidIf.getId() + " rc=" + startRc + ")";
 
-                    int pktCap = Math.max(64, epIn.getMaxPacketSize());
-                    ByteBuffer directBuf = ByteBuffer.allocateDirect(pktCap).order(ByteOrder.LITTLE_ENDIAN);
                     byte[] raw = new byte[pktCap];
                     int logged = 0;
-                    boolean queued = false;
                     int timeoutStreak = 0;
-                    while (running) {
-                        if (!queued) {
-                            directBuf.clear();
-                            if (!req.queue(directBuf)) break;
-                            queued = true;
+
+                    for (int i = 0; i < RING; i++) {
+                        bufs[i].clear();
+                        if (!reqs[i].queue(bufs[i])) {
+                            initOk = false;
+                            break;
                         }
+                    }
+                    if (!initOk) break;
+
+                    while (running) {
                         UsbRequest done;
                         try {
                             done = conn.requestWait(250);
                         } catch (java.util.concurrent.TimeoutException te) {
-                            // CRITICAL: req is STILL queued on epIn! Never call req.cancel() + req.queue() here
-                            // or Android throws "this request is currently queued" and kills 3DoF permanently!
                             timeoutStreak++;
                             if (timeoutStreak >= 8) {
                                 DebugLogger.log("USB", "CV10 HID 2s idle timeout, re-enabling IMU...");
@@ -278,17 +303,36 @@ public final class Cv10UsbDriver implements SensorEventListener {
                             }
                             continue;
                         }
-                        if (done != req) continue;
-                        queued = false;
+                        if (done == null) continue;
+                        Object tag = done.getClientData();
+                        if (!(tag instanceof Integer)) continue;
+                        int idx = (Integer) tag;
+                        if (idx < 0 || idx >= RING) continue;
                         timeoutStreak = 0;
-                        int n = directBuf.position();
+
+                        ByteBuffer b = bufs[idx];
+                        int n = b.position();
+                        if (n > 0) {
+                            b.flip();
+                            b.get(raw, 0, n);
+                        }
+                        // Re-queue URB IMMEDIATELY before JNI processing so the USB ring never starves
+                        b.clear();
+                        if (!reqs[idx].queue(b)) break;
+
                         if (n >= 60) {
-                            directBuf.flip();
-                            directBuf.get(raw, 0, n);
-                            if (logged < 3) {
+                            if (logged < 1) {
                                 logged++;
-                                DebugLogger.logf("USB", "CV10 HID rx #%d len=%d b0=0x%02x b12=%d b28=%d",
-                                    logged, n, raw[0] & 0xff, directBuf.getInt(12), directBuf.getInt(28));
+                                ByteBuffer le = ByteBuffer.wrap(raw, 0, n).order(ByteOrder.LITTLE_ENDIAN);
+                                int tag0 = le.getInt(12);
+                                int tag1 = le.getInt(28);
+                                int tag2 = raw[44] & 0xff;
+                                int magAcc = raw[45] & 0xff;
+                                Log.i(TAG, String.format(java.util.Locale.ROOT,
+                                    "CV10 HID 9-axis active: len=%d t0=%d t1=%d t2=%d(acc=%d)",
+                                    n, tag0, tag1, tag2, magAcc));
+                                DebugLogger.logf("USB", "CV10 HID rx len=%d b0=0x%02x t0=%d t1=%d t2=%d(acc=%d)",
+                                    n, raw[0] & 0xff, tag0, tag1, tag2, magAcc);
                             }
                             cv10ImuEverReceived = true;
                             VrEngineNative.feedCv10Hid(raw, n);
@@ -298,10 +342,19 @@ public final class Cv10UsbDriver implements SensorEventListener {
                     Log.w(TAG, "CV10 HID loop ended: " + e.getMessage());
                     DebugLogger.log("USB", "CV10 HID loop ended: " + e.getMessage());
                 } finally {
-                    try { req.cancel(); } catch (Exception ignored) {}
-                    try { req.close(); } catch (Exception ignored) {}
-                    try { conn.releaseInterface(hidIf); } catch (Exception ignored) {}
-                    try { conn.close(); } catch (Exception ignored) {}
+                    try {
+                        for (int i = 0; i < RING; i++) {
+                            if (reqs[i] != null) {
+                                try { reqs[i].cancel(); } catch (Throwable ignored) {}
+                                try { reqs[i].close(); } catch (Throwable ignored) {}
+                            }
+                        }
+                        if(!conn.releaseInterface(hidIf))throw new IllegalStateException("CV10 USB 释放失败");
+                    }catch(RuntimeException e){releaseError=e;Log.e(TAG,"CV10 release",e);}
+                    finally{
+                        try{conn.close();}
+                        catch(RuntimeException e){releaseError=e;Log.e(TAG,"CV10 close",e);}
+                    }
                 }
                 dev = null;
                 if (running) {

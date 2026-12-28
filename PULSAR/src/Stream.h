@@ -12,11 +12,12 @@ typedef struct {
     double slamSeconds;
     unsigned char *trace;
     int (*await)(void *,int);
+    int (*awaitQuery)(void *,uint64_t);
     void *source;
     int (*pose)(void *,uint64_t,const float *,uint64_t,const float *);
     int (*observe)(void *,int,uint64_t,const float *);
     int start, push, firstError, query, stop;
-    int imagePush, waitError, manualEnd;
+    int imagePush, waitError, manualEnd, continuous;
     size_t predicted, predictErrors, predictInvalid;
     double predictSeconds;
     int predictRc;

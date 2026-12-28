@@ -56,6 +56,9 @@ class IDisplayBridge {
 public:
     virtual ~IDisplayBridge() = default;
     virtual bool attach() = 0;
+#ifdef __ANDROID__
+    virtual bool startTracking() = 0;
+#endif
     virtual void detach() = 0;
     virtual DisplayState pollState(int knownGeneration) = 0;
     virtual void releaseWindow(ANativeWindow* win) = 0;
@@ -64,6 +67,8 @@ public:
 };
 
 #if defined(__ANDROID__) && !defined(PULSAR_HOST_TEST)
+class ITrackingProvider;
+ITrackingProvider* AndroidTrackingProvider();
 std::unique_ptr<IDisplayBridge> CreateAndroidDisplayBridge(JavaVM* vm, jobject activity);
 #endif
 

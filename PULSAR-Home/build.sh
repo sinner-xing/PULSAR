@@ -35,7 +35,8 @@ mnn=mnn_3.6.2_android_armv7_armv8_cpu_opencl_vulkan
 echo "0b4cc255964de1e3ac8dce75dce316699a0a28b914ecacb7bea8465666858ece  $depth/$mnn.zip" | shasum -a 256 -c -
 echo "fe012ae0a47e471922194b6eb03d86660d84d1f3ac3f030543d2ec7333274fb2  $depth/depth_compat.mnn" | shasum -a 256 -c -
 unzip -qj "$depth/$mnn.zip" "$mnn/arm64-v8a/"{libMNN.so,libMNN_CL.so} -d "$lib"
-cp "$depth/depth_compat.mnn" "$tmp/assets/"
+echo "cd6398da5147fbddf411c357fd681c93562809c8633d5646ea0bba1a0c410445  $depth/depth_cpu.mnn" | shasum -a 256 -c -
+cp "$depth"/{depth_compat.mnn,depth_cpu.mnn,zipdepth.txt,model-adaptations.txt} "$tmp/assets/"
 
 # The optional mpv bundle supplies the C++ runtime for both mpv and MNN.
 mpv_dir=build/mpv/arm64-v8a
@@ -60,8 +61,18 @@ else
     native_libs+=("$lib_dir/libc++_shared.so")
 fi
 
+# Local FSRCNNX 8-0-4-1 (LGPL-3.0, igv) FP16 2-VSync 1080p 3D/2D Cinema AI SR shader (optional local asset)
+sr3d_glsl=build/sr3d/FSRCNNX_x2_8-0-4-1.glsl
+sr3d_inc="$tmp/sr3d_inc"
+mkdir -p "$sr3d_inc"
+if [[ -f "$sr3d_glsl" ]]; then
+    echo "e800dbc5c1c95185cc82216c597724533ff5f2880179f256eef600f03e8dc2ae  $sr3d_glsl" | shasum -a 256 -c -
+    python3 tools/pack_fsrcnnx.py "$sr3d_glsl" "$sr3d_inc/fsrcnnx_passes.h"
+    head -n 14 "$sr3d_glsl" > "$tmp/assets/FSRCNNX-LICENSE.txt"
+fi
+
 # 1. Link the OpenCL registration library even though the session API lives in libMNN.
-"$cxx" -std=c++17 -Wall -Werror -O2 -fPIC -shared -I"$depth/include" \
+"$cxx" -std=c++17 -Wall -Werror -O2 -fPIC -shared -I"$depth/include" -I"$sr3d_inc" \
     -Wl,-z,max-page-size=16384,-z,defs,-soname,libpulsar_home.so \
     jni/vr_engine.cpp \
     -L"$lib" -Wl,--no-as-needed -lMNN_CL -lMNN -Wl,--as-needed \
@@ -87,11 +98,11 @@ fi
 javac -encoding UTF-8 -source 8 -target 8 \
     -bootclasspath "$jar:$bt/core-lambda-stubs.jar" \
     -d "$tmp/classes" \
-    src/dev/pulsar/home/*.java \
+    src/dev/pulsar/home/*.java ../PULSAR/src/Control.java \
     "$tmp"/gen/dev/pulsar/home/*.java
 
 "$bt/d8" --lib "$jar" --min-api 28 --output "$tmp" \
-    "$tmp"/classes/dev/pulsar/home/*.class
+    "$tmp"/classes/dev/pulsar/home/*.class "$tmp"/classes/dev/pulsar/link/*.class
 
 # 4. Compress ARM64 libraries for extraction at install time (extractNativeLibs=true).
 (cd "$tmp" && zip -q -r base.apk classes.dex assets && zip -9 -q base.apk "${native_libs[@]}")

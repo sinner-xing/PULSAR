@@ -7,8 +7,7 @@
 
 namespace pulsar_xr {
 
-// Host-only rotational reprojection (ATW) math validation helper.
-// NOT wired into production shaders or CompositorViewSubmit in this round.
+// Rotational reprojection shared by the compositor and reference vector tests.
 // Reference math matches official Monado render_util.c (3bb5acd1) rotational timewarp direction
 // and Khronos OpenXR right-handed -Z view ray convention.
 
@@ -55,6 +54,11 @@ inline XrQuaternionf QuatNegate(const XrQuaternionf& q) {
     return XrQuaternionf{-q.x, -q.y, -q.z, -q.w};
 }
 
+inline XrQuaternionf WarpRotation(bool isViewSpace, XrQuaternionf source, XrQuaternionf target) {
+    return isViewSpace ? QuatIdentity() :
+        NormalizeQuat(QuatMultiply(QuatConjugate(NormalizeQuat(source)), NormalizeQuat(target)));
+}
+
 inline AtwWarpResult EvaluateRotationalReprojection(
     bool isViewSpace,
     const XrQuaternionf& sourceOrientation,
@@ -66,11 +70,7 @@ inline AtwWarpResult EvaluateRotationalReprojection(
     float tanDown = -1.0f,
     float tanUp = 1.0f) {
     AtwWarpResult res{};
-    const XrQuaternionf rel = isViewSpace
-        ? QuatIdentity()
-        : NormalizeQuat(QuatMultiply(
-              QuatConjugate(NormalizeQuat(sourceOrientation)),
-              NormalizeQuat(targetOrientation)));
+    const XrQuaternionf rel = WarpRotation(isViewSpace, sourceOrientation, targetOrientation);
 
     const XrVector3f dir = QuatRotateVec(rel, XrVector3f{tanX, tanY, -1.0f});
     res.rotatedRay = dir;

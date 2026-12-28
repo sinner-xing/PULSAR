@@ -31,8 +31,8 @@ public final class Main extends Activity {
     private volatile Live activeLive;
     private volatile boolean enabled;
     private interface Task { String run(Trace t) throws Exception; }
-    private String measured(Task task)throws Exception{
-        Trace t=enabled?new Trace():null;
+    private String measured(boolean bridge,Task task)throws Exception{
+        Trace t=enabled?new Trace(bridge):null;
         active=t;
         long start=System.nanoTime(),cpu=android.os.Process.getElapsedCpuTime();
         String result;
@@ -50,12 +50,37 @@ public final class Main extends Activity {
         }
         return result;
     }
-    private static final ExecutorService worker = Executors.newSingleThreadExecutor();
+    static final ExecutorService worker = Executors.newSingleThreadExecutor();
     private LinearLayout panel,screen,tabs;
     private ScrollView home,scroll;
     private BareView preview;
     private boolean bareMode;
-    private TextView output, captureStatus;
+    private TextView output, captureStatus, batteryState, runtimeState;
+    private String level(int hand){
+        int value=Tracking.battery(hand);
+        return value<0?"—":value+"%";
+    }
+    private final Runnable refreshBattery=new Runnable(){
+        public void run(){
+            batteryState.setText("6DoF   左手 "+level(0)+"     右手 "+level(1));
+            batteryState.postDelayed(this,1000);
+        }
+    };
+    private void refreshRuntime(){
+        android.net.Uri uri=android.net.Uri.parse("content://org.khronos.openxr.runtime_broker/openxr/1/abi/arm64-v8a/runtimes/active");
+        String state;
+        try(android.database.Cursor row=getContentResolver().query(uri,
+                new String[]{"package_name","native_lib_dir","so_filename"},null,null,null)){
+            if(row==null)state="无法查询";
+            else if(!row.moveToFirst())state="未启用";
+            else state=getPackageName().equals(row.getString(0)) && "libopenxr_pulsar.so".equals(row.getString(2))
+                    ?"已启用":"未启用";
+        }catch(RuntimeException e){
+            Log.e("Pulsar","无法查询 OpenXR 运行时",e);
+            state="查询失败";
+        }
+        runtimeState.setText("PULSAR OpenXR 服务   "+state);
+    }
     private final int mint = 0xff67ead2, white = 0xffecf0ff, muted = 0xffa6b6ce;
 
     private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
@@ -103,7 +128,7 @@ public final class Main extends Activity {
     private Capture pending;
     private AlertDialog preparation;
     private Runnable showHandResult;
-    private boolean video,fusion,calibrating,optical,handTest,bridgeMode;
+    private boolean video,fusion,calibrating,optical,handTest,bridgeMode,bridgeTrace;
     private int frameCount;
     private void calibrated(int count,boolean hands){
         bridgeMode=false;
@@ -111,7 +136,8 @@ public final class Main extends Activity {
         calibrating=false;video=true;fusion=true;frameCount=count;
         selectEndpoint();
     }
-    private void startBridgeMode(){
+    private void startBridgeMode(boolean trace){
+        bridgeTrace=trace;
         bridgeMode=true;
         handTest=new File(getExternalFilesDir(null),"optical.bin").exists();
         calibrating=false;video=true;fusion=true;frameCount=18000; // ~20 min continuous 6DoF session
@@ -122,7 +148,13 @@ public final class Main extends Activity {
         video=true;fusion=true;frameCount=225;
         selectEndpoint(true);
     }
+    private void startGesture(){
+        bridgeMode=true;handTest=false;calibrating=false;
+        video=true;fusion=true;
+        selectEndpoint(true);
+    }
     private void stopTracking(){
+        if(Tracking.occupied()){Tracking.stop();return;}
         Live l=activeLive;
         if(l!=null && l.streamOnly){
             l.requestStop=true;
@@ -137,8 +169,8 @@ public final class Main extends Activity {
     private void busy(boolean value) {
         tracking.setEnabled(!value);
         if(!value){
-            tracking.setText("启动 6DoF 追踪");
-            tracking.setOnClickListener(v->startBridgeMode());
+            tracking.setText("启动 6DoF 手柄");
+            tracking.setOnClickListener(v->startBridgeMode(false));
         }
         if(handPreview!=null)handPreview.setEnabled(!value);
         for (int i=0;i<panel.getChildCount();i++) {
@@ -246,8 +278,10 @@ public final class Main extends Activity {
             });
             return;
         }
-        if (bridgeMode && !enabled) {
-            startCapture(manager,session);
+        if (bridgeMode && (!bridgeTrace || bareMode)) {
+            int mode=bareMode?dev.pulsar.link.Control.HAND:dev.pulsar.link.Control.CONTROLLER;
+            bridgeMode=bareMode=false;
+            Tracking.start(this,session,mode);
             return;
         }
         TextView seconds=new TextView(this);
@@ -325,16 +359,45 @@ public final class Main extends Activity {
             timer.start();
         });
     }
+    void trackingState(){
+        boolean running=Tracking.occupied();
+        busy(running);
+        if(running){
+            tracking.setText("停止追踪");
+            tracking.setOnClickListener(v->stopTracking());
+            tracking.setEnabled(!Tracking.stopping());
+            int next=Tracking.localSwitch();
+            handPreview.setVisibility(next>=0?View.VISIBLE:View.GONE);
+            handPreview.setEnabled(next>=0);
+            handPreview.setText(next==dev.pulsar.link.Control.CONTROLLER?"切换到 6DoF 手柄":"切换到手势");
+            handPreview.setOnClickListener(v->Tracking.switchLocal());
+        }
+        else{
+            handPreview.setVisibility(View.VISIBLE);
+            handPreview.setText("启动手势");
+            handPreview.setOnClickListener(v->startGesture());
+        }
+        if(Tracking.status!=null)showCaptureStatus(Tracking.status,muted);
+    }
+    @Override protected void onStart(){
+        super.onStart();
+        Tracking.ui=this;
+        refreshRuntime();
+        refreshBattery.run();
+        if(Tracking.occupied() || Tracking.status!=null)trackingState();
+    }
     @Override protected void onStop(){
+        batteryState.removeCallbacks(refreshBattery);
+        if(Tracking.ui==this)Tracking.ui=null;
         if(preparation!=null)preparation.cancel();
         super.onStop();
     }
     private void startCapture(UsbManager manager,Capture session){
-        showCaptureStatus(bridgeMode&&!enabled?"正在启动 6DoF 追踪":"采集中",0xffffd27a);
+        showCaptureStatus("采集中",0xffffd27a);
         captureStatus.setKeepScreenOn(!bridgeMode);
         if(video){
+            if(!Tracking.reserveDebug()){trackingState();report("追踪或调试已占用");return;}
             final boolean isBridge=bridgeMode;
-            final boolean ordinaryTracking=isBridge&&!enabled;
             bridgeMode=false;
             final BareView display=bareMode?new BareView(this):null;
             bareMode=false;
@@ -346,10 +409,10 @@ public final class Main extends Activity {
                 screen.addView(display,new LinearLayout.LayoutParams(-1,0,1));
             }
             if(isBridge)try{BridgeKeepAliveService.start(this);}
-            catch(RuntimeException e){captureFailed(e);return;}
+            catch(RuntimeException e){Tracking.endDebug();captureFailed(e);return;}
             worker.execute(()->{
                 try {
-                    String result=measured(t->{
+                    String result=measured(isBridge,t->{
                         byte[] cfg=null;
                         if(fusion)try(DataInputStream in=new DataInputStream(frameCount==48?
                                 getAssets().open("sample-mode2.bin"):new FileInputStream(new File(getExternalFilesDir(null),"helmet.bin")))){
@@ -365,13 +428,12 @@ public final class Main extends Activity {
                             boolean useHands=fusion&&handTest&&(frameCount==225||isBridge);
                             try(HandRun hands=useHands?new HandRun(getExternalFilesDir(null),t,live.config,isBridge):null){
                                 if(live!=null)live.hands=hands;
+                                if(hands!=null)PoseBridge.setOrigin(hands.origin);
                                 activeHands=hands;
                                 if(isBridge)runOnUiThread(()->{
                                     tracking.setText("停止追踪");
                                     tracking.setOnClickListener(v->stopTracking());
                                     tracking.setEnabled(true);
-                                    if(ordinaryTracking)showCaptureStatus(hands==null?
-                                            "仅追踪头显 · 缺少手柄标定":"头显与手柄追踪已启动",mint);
                                 });
                                 String summary=KitStream.run(manager,session,t,live,!fusion && optical,hands,fusion&&isBridge);
                                 if(bare!=null)return summary+"\n"+bare.finish();
@@ -388,7 +450,7 @@ public final class Main extends Activity {
                         captureStatus.setKeepScreenOn(false);
                         if(fusion && !result.contains("SLAM OK"))
                             showCaptureStatus("采集失败 · SLAM 未成功，详见调试页",0xffff9797);
-                        else showCaptureStatus(ordinaryTracking?"6DoF 追踪已停止":"采集完成",mint);
+                        else showCaptureStatus("采集完成",mint);
                         busy(false);
                         report(result);
                         finishHandDialog();
@@ -396,7 +458,7 @@ public final class Main extends Activity {
                 } catch(Exception e){
                     if(isBridge)BridgeKeepAliveService.stop(Main.this);
                     captureFailed(e);
-                }
+                }finally{runOnUiThread(Tracking::endDebug);}
             });
             return;
         }
@@ -447,7 +509,7 @@ public final class Main extends Activity {
                 .setPositiveButton("选择文件",(d,w) -> open((replay ? REPLAY : CONFIG)+i)).setNegativeButton("取消",null).show())
             .show();
     }
-    private byte[] readConfig(DataInputStream in) throws IOException {
+    static byte[] readConfig(DataInputStream in) throws IOException {
         byte[] cfg=new byte[0x27e0];
         in.readFully(cfg);
         if (in.read()!=-1) throw new IOException("配置超过 0x27e0 字节");
@@ -495,7 +557,7 @@ public final class Main extends Activity {
                     try (DataInputStream in=new DataInputStream(new BufferedInputStream(source))) {
                         if (code==STEREO) {
                             StereoReplay replay=new StereoReplay(in);
-                            message=measured(t->probe(0,true,replay.config,null,replay.imu,replay.frames,t==null?null:t.poses,null));
+                            message=measured(false,t->probe(0,true,replay.config,null,replay.imu,replay.frames,t==null?null:t.poses,null));
                         } else if (code==HID) message=Replay.hid(in);
                         else if (code==FRAMES) message=Replay.frames(in);
                         else if (code>=CONFIG && code<CONFIG+3) message=initialize(code-CONFIG,readConfig(in),null);
@@ -578,7 +640,7 @@ public final class Main extends Activity {
         actions.addView(b,row);
         return b;
     }
-    private void buildHome(boolean hasPreview){
+    private void buildHome(){
         home=new ScrollView(this);
         home.setFillViewport(true);
         screen.addView(home,new LinearLayout.LayoutParams(-1,0,1));
@@ -596,12 +658,19 @@ public final class Main extends Activity {
         title.setTextColor(white);
         title.setPadding(0,0,0,dp(28));
         actions.addView(title);
-        tracking=homeButton(actions,"启动 6DoF 追踪",mint,0xff0b1220);
-        tracking.setOnClickListener(v->startBridgeMode());
-        if(hasPreview){
-            handPreview=homeButton(actions,"启动手势",0xff21344e,white);
-            handPreview.setOnClickListener(v->startHandPreview());
+        batteryState=new TextView(this);
+        runtimeState=new TextView(this);
+        for(TextView status:new TextView[]{batteryState,runtimeState}){
+            status.setTextSize(16);
+            status.setTextColor(status==batteryState?white:muted);
+            status.setGravity(Gravity.CENTER);
+            status.setPadding(0,0,0,dp(status==batteryState?8:18));
+            actions.addView(status);
         }
+        tracking=homeButton(actions,"启动 6DoF 手柄",mint,0xff0b1220);
+        tracking.setOnClickListener(v->startBridgeMode(false));
+        handPreview=homeButton(actions,"启动手势",0xff21344e,white);
+        handPreview.setOnClickListener(v->startGesture());
     }
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -621,8 +690,7 @@ public final class Main extends Activity {
         captureStatus.setPadding(dp(16),dp(16),dp(16),dp(16));
         captureStatus.setVisibility(View.GONE);
         screen.addView(captureStatus);
-        boolean hasPreview=new File(getApplicationInfo().nativeLibraryDir,"libbare.so").isFile();
-        buildHome(hasPreview);
+        buildHome();
         scroll = new ScrollView(this);
         screen.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
         panel = new LinearLayout(this);
@@ -648,9 +716,9 @@ public final class Main extends Activity {
             if(t!=null)t.marker=System.nanoTime();
             Toast.makeText(this,t==null?"没有运行中的追踪":"已标记",Toast.LENGTH_SHORT).show();
         });
-        button("启动 6DoF 联动服务",v->startBridgeMode());
+        button("启动 6DoF 联动服务",v->startBridgeMode(enabled));
         stopBridge=button("停止 6DoF 联动",v->stopTracking());
-        if(hasPreview)button("裸手双目追踪 · 21 点 · 约 15 秒",v->startHandPreview());
+        button("裸手双目追踪 · 21 点 · 约 15 秒",v->startHandPreview());
         button("本机标定 · 运动验证 15 秒",v->calibrated(225,false));
         button("本机标定 · 连续融合 120 秒",v->calibrated(1800,false));
         button("双手光学与惯性融合 · 15 秒",v->calibrated(225,true));

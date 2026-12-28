@@ -271,6 +271,10 @@ public final class CloudBrowserUi {
             String nm = nameEdit.getText().toString().trim();
             acc.displayName = nm.isEmpty() ? CloudAccountConfig.providerLabel(provider) : nm;
             acc.cookie = cookieEdit.getText().toString().trim();
+            if (CloudAccountConfig.PROVIDER_GUANGYA.equals(provider)) {
+                acc.guangyaSubject = "";
+                acc.renewGuangya = null;
+            }
             acc.accessToken = tokenEdit.getText().toString().trim();
             acc.refreshToken = refreshEdit.getText().toString().trim();
             if (CloudAccountConfig.PROVIDER_ALIYUN.equals(provider)) {
@@ -485,11 +489,25 @@ public final class CloudBrowserUi {
                 + "if(kl.indexOf('token')>=0||kl.indexOf('cred')>=0||kl.indexOf('auth')>=0||kl.indexOf('user')>=0){"
                 + "out[k]=val;}}}scan(localStorage);scan(sessionStorage);return JSON.stringify(out);}catch(e){return '{}';}})();";
 
-            wv.evaluateJavascript(js, rawJson -> {
+            boolean guangya = CloudAccountConfig.PROVIDER_GUANGYA.equals(provider);
+            wv.evaluateJavascript(guangya ? GuangyaSession.READ : js, rawJson -> {
                 CloudAccountConfig acc = existing != null ? existing
                     : new CloudAccountConfig(provider, CloudAccountConfig.providerLabel(provider));
-                if (!cookie.isEmpty()) acc.cookie = cookie;
-                parseWebTokensIntoAccount(rawJson, acc);
+                if (guangya) {
+                    if (rawJson == null || "null".equals(rawJson)) {
+                        toast("请先进入光鸭网盘文件列表"); return;
+                    }
+                    try {
+                        GuangyaSession.applyWebLogin(acc, rawJson, false);
+                    } catch (org.json.JSONException | java.io.IOException e) {
+                        android.util.Log.e("PulsarHome", "光鸭登录解析失败 " + e.getClass().getSimpleName());
+                        toast("无法核对光鸭登录，请确认已进入文件列表"); return;
+                    }
+                    acc.cookie = cookie;
+                } else {
+                    if (!cookie.isEmpty()) acc.cookie = cookie;
+                    parseWebTokensIntoAccount(rawJson, acc);
+                }
 
                 if (acc.cookie.isEmpty() && acc.accessToken.isEmpty() && acc.refreshToken.isEmpty()) {
                     toast("尚未检测到登录凭证，请先完成网页登录再点击提取");
@@ -582,6 +600,7 @@ public final class CloudBrowserUi {
     }
 
     private void openCloudBrowser(CloudAccountConfig acc) {
+        GuangyaSession.bind(activity, acc);
         LinearLayout root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(12), dp(8), dp(12), dp(8));
@@ -643,7 +662,8 @@ public final class CloudBrowserUi {
             Thread t = new Thread(() -> {
                 try {
                     List<LanServerConfig.MediaItem> items = CloudDriveClient.listDirectory(acc, cur.folderId);
-                    CloudAccountConfig.upsert(activity, acc);
+                    if (!CloudAccountConfig.PROVIDER_GUANGYA.equals(acc.provider))
+                        CloudAccountConfig.upsert(activity, acc);
                     currentItems.set(items);
                     ui.post(() -> {
                         statusTv.setText("共 " + items.size() + " 项（点击视频直连 VR 3D 影院，点击字幕外挂）");

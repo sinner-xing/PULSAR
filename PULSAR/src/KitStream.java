@@ -7,7 +7,7 @@ import java.util.concurrent.*;
 
 // Par-CG012 UVC 1.10. Never persist camera pixels.
 final class KitStream {
-    static native int blobs(byte[] pixels,long stamp,int eye,float[] xy);
+    static native int blobs(byte[] pixels,long stamp,int eye,float[] xy,float[] quality);
     private static int bright(byte[] pixels){
         int n=0;
         for(byte value:pixels)if((value&255)>180)n++;
@@ -54,7 +54,8 @@ final class KitStream {
                 Inputs.Stereo pair=new Inputs.Stereo();
                 byte[] bFrame=null;
                 boolean manualEnd=false;
-                if(live!=null)new Thread(live.result,"KitSLAM").start();
+                Thread slam=live==null?null:new Thread(live.result,"KitSLAM");
+                if(slam!=null)slam.start();
                 try {
                     for(int i=0;i<requests.length;i++){
                         UsbRequest req=requests[i]=new UsbRequest();
@@ -83,45 +84,89 @@ final class KitStream {
                         if(trace!=null)trace.usb.next(System.nanoTime()).putInt(n).putInt(uvc.used).putInt(n>=2?buf[1]&255:-1);
                         if(!synced){
                             startPackets++;
-                            if(n>=12 && buf[0]==12 && ((buf[1]&255)==14 || (buf[1]&255)==15)){
+                            if(UvcFrame.frameBoundary(buf,n)){
                                 synced=true;
-                                android.util.Log.i("Pulsar","UVC 首个帧尾，启动包数 "+startPackets);
+                                android.util.Log.i("Pulsar","UVC 帧尾同步 packets="+startPackets+" dropped="+uvc.dropped);
                             }
                             continue;
                         }
                         int offset=0;
                         if(n==0 && part==0){zeroPackets++;continue;}
-                        if(part==0){
-                            if(n<2)throw new IOException("UVC 头过短 "+n);
-                            offset=buf[0]&255;flags=buf[1]&255;
-                            if(offset<2||offset>n||(flags&64)!=0)throw new IOException("UVC 头异常 "+offset+" flags="+flags);
-                        }
                         int previous=uvc.used;
-                        if(uvc.append(buf,offset,n,flags))
-                            android.util.Log.w("Pulsar","UVC 残帧 bytes="+previous+" nextFID="+(flags&1)+" dropped="+uvc.dropped);
+                        boolean continuous=live!=null && live.continuous;
+                        try{
+                            if(part==0){
+                                offset=UvcFrame.header(buf,n,continuous);
+                                flags=buf[1]&255;
+                            }
+                            if(uvc.append(buf,offset,n,flags))
+                                android.util.Log.w("Pulsar","UVC 残帧 bytes="+previous+" nextFID="+(flags&1)+" dropped="+uvc.dropped);
+                        }catch(IOException badPacket){
+                            if(!continuous)throw badPacket;
+                            uvc.discard();
+                            android.util.Log.w("Pulsar","UVC 丢弃损坏帧 frames="+frames+" used="+previous+
+                                " dropped="+uvc.dropped+" "+badPacket);
+                            synced=false;
+                            startPackets=part=0;
+                            // Leave the deadline unchanged until another complete A frame is accepted.
+                            continue;
+                        }
                         part+=n;
                         if(n<len||part==payload){
                             part=0;
                             if((flags&2)!=0){
-                                uvc.end();
-                                pair.decode(frame);frames++; if(frames==10)reader.start();
-                                if(live!=null)live.image(pair);
-                                if(hands!=null&&pair.flag==1&&frames>10)hands.submit(pair);
+                                int endBytes=uvc.used;
+                                if(!uvc.end()){
+                                    android.util.Log.w("Pulsar","UVC 残帧(EOF) bytes="+endBytes+" dropped="+uvc.dropped);
+                                    continue;
+                                }
+                                try{
+                                    pair.decode(frame);
+                                }catch(IllegalArgumentException invalidFrame){
+                                    if(!continuous)throw invalidFrame;
+                                    // EOF is already verified, so the next packet starts a new frame.
+                                    uvc.discard();
+                                    android.util.Log.w("Pulsar","UVC 丢弃损坏帧 frames="+frames+
+                                        " dropped="+uvc.dropped+" "+invalidFrame);
+                                    continue;
+                                }
+                                frames++; if(frames==10)reader.start();
+                                long arrival=System.nanoTime();
+                                if(live!=null){
+                                    if(live.continuous)live.cadence.observe(pair);
+                                    boolean accepted=live.image(pair);
+                                    if(live.continuous && accepted)start=System.nanoTime();
+                                    if(bridge && pair.flag==1 && frames>10)live.submitB(pair,arrival);
+                                }
+                                if(!bridge&&hands!=null&&pair.flag==1&&frames>10)hands.submit(pair,arrival);
                                 if(optical && pair.flag==1 && frames>10){
                                     if(bFrame==null)bFrame=new byte[Inputs.FRAME];
                                     System.arraycopy(frame,0,bFrame,0,frame.length);
                                 }
-                                if(trace!=null)trace.frames.next(System.nanoTime()).putLong(pair.timeNs).putInt(pair.rawIndex)
+                                if(trace!=null)trace.frames.next(arrival).putLong(pair.timeNs).putInt(pair.rawIndex)
                                     .putInt(pair.flag).putInt(pair.exposureUs).putInt(frame.length).putInt(zeroPackets);
 
                             }
                         }
                     }
                 } finally {
-                    for(UsbRequest req:requests) if(req!=null){req.cancel();req.close();}
                     if(live!=null)live.close(manualEnd);
-                    reader.join();
-                    if(live!=null)live.result.get();
+                    try{
+                        for(UsbRequest req:requests) if(req!=null){try{req.cancel();}finally{req.close();}}
+                    }finally{
+                        boolean interrupted=false;
+                        for(Thread thread:new Thread[]{reader,slam})if(thread!=null){
+                            while(thread.isAlive()){
+                                try{thread.join();}catch(InterruptedException e){interrupted=true;}
+                            }
+                        }
+                        if(interrupted){
+                            Thread.currentThread().interrupt();
+                            throw new InterruptedException("等待取流退出时中断");
+                        }
+                        if(live!=null && live.continuous && reader.getState()!=Thread.State.NEW)hid.get();
+                        if(live!=null)live.result.get();
+                    }
                 }
                 if(live!=null)return (live.calibrated?"本机头显标定 ":"样例标定 A 帧实验 ")+live.result.get()+" "+(hid.isDone()?hid.get():"未启动 HID")+(bridge?" UVC dropped="+uvc.dropped:"");
                 if(optical){
@@ -132,9 +177,9 @@ final class KitStream {
                     for(int cx:new int[]{160,320,480})
                         for(int y=-4;y<=4;y++)for(int x=-4;x<=4;x++)
                             if(x*x+y*y<=16)control[(240+y)*640+cx+x]=(byte)255;
-                    int check=blobs(control,0,-1,null);
+                    int check=blobs(control,0,-1,null,null);
                     if(check!=3)throw new IOException("FindBlob 合成对照 "+check+"/3");
-                    int left=blobs(pair.left,pair.timeNs,0,null),right=blobs(pair.right,pair.timeNs,1,null);
+                    int left=blobs(pair.left,pair.timeNs,0,null,null),right=blobs(pair.right,pair.timeNs,1,null,null);
                     if(left<0||right<0)throw new IOException("FindBlob "+left+"/"+right);
                     return "B frame "+pair.timeNs+" control=3/3 FindBlob L/R="+left+"/"+right+
                         " pixels>180="+bright(pair.left)+"/"+bright(pair.right)+" "+status;

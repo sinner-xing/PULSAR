@@ -41,6 +41,7 @@ public final class CinemaControlsUi {
     private final float density;
 
     private Button btnSpeed, btnLoop, btnEq, btnAspect, btnAudioOut, btnCrop, btnSleep;
+    private Button btnVolGain, btnVoiceBoost;
     private Button btnBackend, btnHwdec, btnHdr, btnAudioDelay;
 
     public CinemaControlsUi(Activity activity, Runnable pickSubtitleAction) {
@@ -109,9 +110,8 @@ public final class CinemaControlsUi {
             }
         }));
         btnCrop = btn("去黑边: 关", v -> withSvc(s -> {
-            boolean on = s.toggleCinemaCropLetterbox();
+            toast(s.toggleTrim(false));
             refreshButtons(s);
-            toast(on ? "已开启 2.39:1 电影去上下黑边" : "已关闭去黑边");
         }));
         btnSleep = btn("定时: 关闭", v -> withSvc(s -> {
             String lbl = s.cycleCinemaSleepTimer();
@@ -124,6 +124,23 @@ public final class CinemaControlsUi {
         rowFx.addView(btnCrop, weightLp());
         rowFx.addView(btnSleep, weightLp());
         box.addView(rowFx);
+
+        LinearLayout rowGain = row();
+        btnVolGain = btn("增益: 1.0x", v -> withSvc(s -> {
+            float g = s.getCinemaPlayer().cycleVolumeGain();
+            s.saveCurrentPerVideoSettings();
+            refreshButtons(s);
+            toast(String.format(Locale.ROOT, "本片音量增益: %.1fx", g));
+        }));
+        btnVoiceBoost = btn("轻声增强: 关", v -> withSvc(s -> {
+            boolean on = s.getCinemaPlayer().toggleVoiceBoost();
+            s.saveCurrentPerVideoSettings();
+            refreshButtons(s);
+            toast(on ? "轻声对白增强: 开" : "轻声对白增强: 关");
+        }));
+        rowGain.addView(btnVolGain, weightLp());
+        rowGain.addView(btnVoiceBoost, weightLp());
+        box.addView(rowGain);
 
         TextView mpvLbl = new TextView(activity);
         mpvLbl.setText("libmpv 全能解码引擎与蓝牙音轨延时（DTS/TrueHD/HDR/ASS）");
@@ -216,9 +233,8 @@ public final class CinemaControlsUi {
             }
         }));
         btnCrop = btn("去黑边: 关", v -> withSvc(s -> {
-            boolean on = s.toggleCinemaCropLetterbox();
+            toast(s.toggleTrim(false));
             refreshButtons(s);
-            toast(on ? "已开启 2.39:1 电影去上下黑边" : "已关闭去黑边");
         }));
         btnSleep = btn("定时: 关闭", v -> withSvc(s -> {
             String lbl = s.cycleCinemaSleepTimer();
@@ -316,8 +332,14 @@ public final class CinemaControlsUi {
         if (btnEq != null) btnEq.setText("音效: " + cp.getEqPresetName());
         if (btnAspect != null) btnAspect.setText("比例: " + svc.getCinemaAspectOverrideLabel());
         if (btnAudioOut != null) btnAudioOut.setText("声音: " + svc.getCinemaAudioOutputLabel());
-        if (btnCrop != null) btnCrop.setText(svc.cinemaCropLetterbox ? "去黑边: 开" : "去黑边: 关");
+        if (btnCrop != null) btnCrop.setText("去黑边 · " + svc.cinemaTrim.label());
         if (btnSleep != null) btnSleep.setText("定时: " + svc.getCinemaSleepShortLabel());
+        if (btnVolGain != null) {
+            btnVolGain.setText(String.format(Locale.ROOT, "增益: %.1fx", cp.getVolumeGain()));
+        }
+        if (btnVoiceBoost != null) {
+            btnVoiceBoost.setText(cp.isVoiceBoostEnabled() ? "轻声增强: 开" : "轻声增强: 关");
+        }
         if (btnBackend != null) {
             boolean mpvPref = cp.getPreferredBackend() == CinemaPlayer.BACKEND_MPV;
             btnBackend.setText(mpvPref
@@ -376,13 +398,16 @@ public final class CinemaControlsUi {
                 return;
             }
             stateTv.setText(String.format(Locale.ROOT,
-                "当前:%s\n延时:%dms · 筛选:%s · 字号:%.0f%% · 颜色:%s · 高度:%+dpx",
+                "当前:%s\n延时:%dms · 筛选:%s · 字号:%.0f%% · 颜色:%s · 背景:%s · 高度:%+dpx\n3D出屏:%.0f%% · 字幕眼别:%s",
                 cp.getActiveSubtitleSummary(),
                 cp.getSubtitleDelayMs(),
                 CinemaSubtitleHelper.bilingualLabel(cp.getBilingualMode()),
                 cp.getSubtitleScale() * 100f,
                 cp.getSubtitleColorName(),
-                cp.getSubtitleOffsetY()));
+                cp.getSubtitleBgAlphaName(),
+                cp.getSubtitleOffsetY(),
+                svc != null ? svc.subtitlePopOut : 30f,
+                VrEngineNative.viewEyeLabel(svc != null ? svc.subtitleEyeMode : 0)));
         };
         syncState.run();
 
@@ -435,7 +460,32 @@ public final class CinemaControlsUi {
                 syncState.run();
             }
         }), weightLp());
+        rStyle.addView(btn("背景透明", v -> {
+            if (cp != null) {
+                toast("字幕背景: " + cp.cycleSubtitleBgAlpha());
+                syncState.run();
+            }
+        }), weightLp());
         box.addView(rStyle);
+
+        box.addView(label("3D 字幕立体深度与眼别"));
+        LinearLayout rSub3d = row();
+        rSub3d.addView(btn("出屏 -10%", v -> {
+            if (svc != null) svc.setSubtitlePopOut(svc.subtitlePopOut - 10f);
+            syncState.run();
+        }), weightLp());
+        rSub3d.addView(btn("出屏 +10%", v -> {
+            if (svc != null) svc.setSubtitlePopOut(svc.subtitlePopOut + 10f);
+            syncState.run();
+        }), weightLp());
+        rSub3d.addView(btn("眼别切换", v -> {
+            if (svc != null) {
+                svc.setSubtitleEyeMode((svc.subtitleEyeMode + 1) % 3);
+                toast("字幕眼别: " + VrEngineNative.viewEyeLabel(svc.subtitleEyeMode));
+            }
+            syncState.run();
+        }), weightLp());
+        box.addView(rSub3d);
 
         LinearLayout rPos = row();
         rPos.addView(btn("⬆ 上移字幕", v -> { if (cp != null) cp.adjustSubtitleOffsetY(-20); syncState.run(); }), weightLp());

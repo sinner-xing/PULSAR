@@ -48,7 +48,13 @@ public final class BridgeKeepAliveService extends Service {
         } else {
             startForeground(2001, n);
         }
+        Tracking.foreground(this);
         return START_NOT_STICKY;
+    }
+
+    @Override public void onDestroy(){
+        Tracking.stop();
+        super.onDestroy();
     }
 
     @Override

@@ -42,14 +42,58 @@ public final class PulsarPoseClient {
     private static final int FLAG_HAND_UPDATE = 128;
     private static final int FLAG_SESSION_END = 256;
 
+    // 6DoF controller button layout inside the 32-bit rawButtons word (bytes 0..3 per hand):
+    //   byte 0..1 (0x0000FFFF): analog trigger (0..4)
+    //   byte 2    (0x00FF0000): analog grip    (0..4)
+    //   byte 3    (0xFF000000): physical digital buttons from HID 0x31 / 0x55
+    public static final int CTRL_BTN_TRIGGER    = 0x0000FFFF;
+    public static final int CTRL_BTN_GRIP       = 0x00FF0000;
+    public static final int CTRL_BTN_HOME       = 0x02000000; // HID bit 1
+    public static final int CTRL_BTN_THUMBSTICK = 0x08000000; // HID bit 3
+    public static final int CTRL_BTN_BACK       = 0x10000000; // HID bit 4 (B / Y)
+    public static final int CTRL_BTN_CONFIRM    = 0x20000000; // HID bit 5 (A / X)
+
+    // Verified Par-CG012 HID thumbstick raw range (~+-1500, resting drift <= ~60)
+    public static final int STICK_DEADZONE = 240;
+    public static final float STICK_FULL_SCALE = 1400f;
+    private static final float STICK_SWIPE_THRESHOLD = 0.55f;
+
+    public static boolean isTriggerPressed(int rawButtons) {
+        return (rawButtons & CTRL_BTN_TRIGGER) != 0;
+    }
+
+    public static boolean isGripPressed(int rawButtons) {
+        return (rawButtons & CTRL_BTN_GRIP) != 0;
+    }
+
+    public static boolean isDigitalPressed(int rawButtons, int mask) {
+        return (rawButtons & mask) != 0;
+    }
+
+    /**
+     * Normalizes raw Par-CG012 s16 thumbstick axis (~+-1500) to [-1, 1] with deadzone.
+     * Official Huawei HID reports negative raw Y when pushing stick upward, so callers pass invert=true for Y.
+     */
+    public static float normalizeStickAxis(short raw, boolean invert) {
+        int v = raw;
+        int av = Math.abs(v);
+        if (av <= STICK_DEADZONE) return 0f;
+        float mag = (av - STICK_DEADZONE) / (STICK_FULL_SCALE - STICK_DEADZONE);
+        if (mag > 1f) mag = 1f;
+        float signed = v > 0 ? mag : -mag;
+        return invert ? -signed : signed;
+    }
+
     public interface InputListener {
         void onControllerClick(int handSlot, int rawButtons);
-        void onControllerStickSwipe(boolean up);
+        void onControllerStickSwipe(boolean next);
         default void onControllerStickHorizontal(int handSlot, boolean right) {}
         default void onControllerButtonState(int handSlot, boolean pressed, int rawButtons) {}
+        default void onControllerAuxButtonState(int handSlot, int buttonMask, boolean pressed) {}
         default void onControllerSessionReset() {}
         default void onControllerStickAxis(int handSlot, float stickX, float stickY) {}
         default void onGesturePinchState(int handSlot, boolean pressed) {}
+        default void onGestureShortcut(boolean recenter) {}
         default void onGestureSessionReset() {}
     }
 
@@ -94,8 +138,30 @@ public final class PulsarPoseClient {
     public final Snapshot state = new Snapshot();
     private volatile InputListener inputListener;
     private volatile boolean gestureModeActive;
+    private volatile int requestedHands = 3;
+    private int packetHands = 3;
+    private final boolean[] waitForNeutral = new boolean[2];
+
+    public void setHands(int mask) {
+        requestedHands = mask;
+    }
+
+    int packetHands() { return packetHands; }
+
     private volatile boolean running;
-    private DatagramSocket socket;
+    private volatile DatagramSocket socket;
+    private volatile boolean blocked,managed;
+    private volatile int nextSeq;
+    private volatile boolean listening;
+
+    void block(){blocked=true;}
+    void activate(int first){
+        nextSeq=first;
+        prevBtn[0]=prevBtn[1]=prevSeq=0;
+        lastClickMs[0]=lastClickMs[1]=lastStickSwipeMs=lastStickHorizMs=0;
+        managed=true;
+        blocked=false;
+    }
     private Thread thread;
 
     private final int[] prevBtn = new int[2];
@@ -136,6 +202,23 @@ public final class PulsarPoseClient {
         return gestureModeActive;
     }
 
+    public static void dispatchAuxButtonEdges(InputListener il, int handSlot, int oldBtn, int newBtn) {
+        if (il == null) return;
+        boolean oldGrip = isGripPressed(oldBtn);
+        boolean newGrip = isGripPressed(newBtn);
+        if (newGrip != oldGrip) {
+            il.onControllerAuxButtonState(handSlot, CTRL_BTN_GRIP, newGrip);
+        }
+        int[] masks = {CTRL_BTN_HOME, CTRL_BTN_BACK, CTRL_BTN_CONFIRM, CTRL_BTN_THUMBSTICK};
+        for (int m : masks) {
+            boolean was = isDigitalPressed(oldBtn, m);
+            boolean now = isDigitalPressed(newBtn, m);
+            if (now != was) {
+                il.onControllerAuxButtonState(handSlot, m, now);
+            }
+        }
+    }
+
     public static boolean isPulsarInstalled(Context ctx) {
         try {
             ctx.getPackageManager().getPackageInfo("dev.pulsar.vr", 0);
@@ -164,8 +247,8 @@ public final class PulsarPoseClient {
             it.setPackage("dev.pulsar.vr");
             it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             ctx.startActivity(it);
-            DebugLogger.log("PULSAR", "已通过 ACTION_BRIDGE_HOME 打开 PULSAR（需在其前台手动启动 6DoF 联动服务）");
-            return new LaunchResult(true, "已打开 PULSAR，请在首页点「启动 6DoF 追踪」", "ACTION_BRIDGE_HOME");
+            DebugLogger.log("PULSAR", "已通过 ACTION_BRIDGE_HOME 打开 PULSAR（需在其首页启动追踪）");
+            return new LaunchResult(true, "已打开 PULSAR，请在首页点「启动 6DoF 手柄」", "ACTION_BRIDGE_HOME");
         } catch (Exception e) {
             bridgeErr = e;
             String errDesc = e.getClass().getSimpleName() + ": " + e.getMessage();
@@ -182,7 +265,7 @@ public final class PulsarPoseClient {
             it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             ctx.startActivity(it);
             DebugLogger.logf("PULSAR", "已通过普通桌面入口打开 PULSAR（ACTION_BRIDGE_HOME 失败原因: %s）", bridgeErr.toString());
-            return new LaunchResult(true, "已打开 PULSAR，请在首页点「启动 6DoF 追踪」", "LAUNCHER_FALLBACK");
+            return new LaunchResult(true, "已打开 PULSAR，请在首页点「启动 6DoF 手柄」", "LAUNCHER_FALLBACK");
         } catch (Exception e2) {
             String d = "bridge=" + bridgeErr + " | launcher=" + e2;
             Log.w(TAG, "Launcher fallback also failed: " + d);
@@ -216,18 +299,36 @@ public final class PulsarPoseClient {
     }
 
     public synchronized void start() {
-        if (running) return;
+        managed=blocked=false;
+        start(null,null);
+    }
+    synchronized void start(Runnable ready,java.util.function.Consumer<String> failure){
+        if (running) {
+            if(ready!=null){
+                if(listening)ready.run();
+                else failure.accept("UDP 尚未绑定");
+            }
+            return;
+        }
+        blocked=ready!=null;
         running = true;
-        thread = new Thread(this::loop, "PulsarPoseRx");
+        thread = new Thread(()->loop(ready,failure), "PulsarPoseRx");
         thread.start();
     }
 
     public synchronized void stop() {
         running = false;
         if (socket != null) {
-            try { socket.close(); } catch (Exception ignored) {}
-            socket = null;
+            socket.close();
         }
+        if(thread!=null){
+            try{thread.join();}
+            catch(InterruptedException e){Thread.currentThread().interrupt();throw new IllegalStateException(e);}
+        }
+        socket=null;thread=null;
+        prevBtn[0]=prevBtn[1]=prevSeq=0;
+        lastClickMs[0]=lastClickMs[1]=lastStickSwipeMs=lastStickHorizMs=0;
+        lastHeadMs=lastHandsMs=lastGestureMs=0;
         state.connected = false;
         state.head6Dof = false;
         state.hand1Valid = false;
@@ -302,12 +403,14 @@ public final class PulsarPoseClient {
         }
     }
 
-    private void loop() {
+    private void loop(Runnable ready,java.util.function.Consumer<String> failure) {
         try {
             socket = new DatagramSocket(null);
-            socket.setReuseAddress(true);
+            if(!running)return;
             socket.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[]{127, 0, 0, 1}), PORT));
             socket.setSoTimeout(500);
+            listening=true;
+            if(ready!=null)ready.run();
 
             byte[] raw = new byte[1024];
             float[] jointsBuf = new float[63];
@@ -320,6 +423,7 @@ public final class PulsarPoseClient {
 
             while (running) {
                 try {
+                    pkt.setLength(raw.length);
                     socket.receive(pkt);
                 } catch (java.net.SocketTimeoutException timeout) {
                     long now = System.nanoTime() / 1000000L;
@@ -344,7 +448,25 @@ public final class PulsarPoseClient {
                     }
                     continue;
                 }
+                if(!running||blocked)continue;
                 int len = pkt.getLength();
+                if(managed){
+                    if(len<12 || b.getShort(4)!=1 || (b.getInt(0)!=0x52534c50 && b.getInt(0)!=0x48534c50))continue;
+                    int seq=b.getInt(8);
+                    if(seq-nextSeq<0)continue;
+                    nextSeq=seq+1;
+                }
+                int selected = requestedHands;
+                if (packetHands != selected) {
+                    packetHands = selected;
+                    prevBtn[0] = prevBtn[1] = 0;
+                    waitForNeutral[0] = waitForNeutral[1] = true;
+                    state.hand1Valid = state.hand2Valid = false;
+                    state.hand1State = state.hand2State = 0;
+                    state.gestureHand0Valid = state.gestureHand1Valid = false;
+                    state.gesturePinch0 = state.gesturePinch1 = false;
+                    VrEngineNative.resetHandInteraction();
+                }
                 // Branch 1: Dedicated 608-byte "PLSH" v1 bare-hand gesture packet
                 if (len >= PLSH_PACKET_SIZE && raw[0] == 'P' && raw[1] == 'L' && raw[2] == 'S' && raw[3] == 'H') {
                     b.position(4);
@@ -391,7 +513,7 @@ public final class PulsarPoseClient {
                         float conf = b.getFloat();
                         float aimOx = b.getFloat(), aimOy = b.getFloat(), aimOz = b.getFloat();
                         float aimDx = b.getFloat(), aimDy = b.getFloat(), aimDz = b.getFloat();
-                        boolean hValid = ((handMask & (1 << h)) != 0) && hState >= 1;
+                        boolean hValid = ((handMask & selected & (1 << h)) != 0) && hState >= 1;
                         boolean hasJoints = hValid && ((gFlags & GESTURE_FLAG_JOINTS_VALID) != 0);
                         if (hasJoints) {
                             for (int j = 0; j < 63; j++) jointsBuf[j] = b.getFloat();
@@ -407,7 +529,9 @@ public final class PulsarPoseClient {
                             if (!hValid) {
                                 if (h == 0) state.gesturePinch0 = false;
                                 else state.gesturePinch1 = false;
-                            } else if (edge != 0) {
+                            } else if (edge == 2 || edge == 3) {
+                                if (il != null) il.onGestureShortcut(edge == 3);
+                            } else if (edge == 1 || edge == -1) {
                                 boolean pressed = edge > 0;
                                 if (h == 0) state.gesturePinch0 = pressed;
                                 else state.gesturePinch1 = pressed;
@@ -522,8 +646,8 @@ public final class PulsarPoseClient {
                 // Strict mutual exclusion: physical 6DoF controller poses & buttons are ignored in gesture mode.
                 if (!gestureModeActive && (flags & FLAG_HAND_UPDATE) != 0) {
                     lastHandsMs = now;
-                    boolean h1Ok = (flags & (FLAG_HAND1_OK | FLAG_HAND1_ACTIVE)) != 0 || c1State >= 1;
-                    boolean h2Ok = (flags & (FLAG_HAND2_OK | FLAG_HAND2_ACTIVE)) != 0 || c2State >= 1;
+                    boolean h1Ok = (selected & 1) != 0 && ((flags & (FLAG_HAND1_OK | FLAG_HAND1_ACTIVE)) != 0 || c1State >= 1);
+                    boolean h2Ok = (selected & 2) != 0 && ((flags & (FLAG_HAND2_OK | FLAG_HAND2_ACTIVE)) != 0 || c2State >= 1);
                     state.hand1Valid = h1Ok;
                     state.hand2Valid = h2Ok;
                     state.hand1State = h1Ok ? Math.max(1, c1State) : 0;
@@ -536,53 +660,79 @@ public final class PulsarPoseClient {
                         seenFirstHand1 = true;
                         DebugLogger.logf("PULSAR", "首次收到右手有效姿态 seq=%d devNs=%d state=%d", seq, deviceNs, state.hand2State);
                     }
-                    VrEngineNative.feedExternalHand6Dof(0, h1Ok, c1qx, c1qy, c1qz, c1qw, c1px, c1py, c1pz);
-                    VrEngineNative.feedExternalHand6Dof(1, h2Ok, c2qx, c2qy, c2qz, c2qw, c2px, c2py, c2pz);
-                    VrEngineNative.setExternalHandStates(state.hand1State, state.hand2State);
+                    VrEngineNative.feedExternalHands(seq,
+                            state.hand1State, c1qx, c1qy, c1qz, c1qw, c1px, c1py, c1pz,
+                            state.hand2State, c2qx, c2qy, c2qz, c2qw, c2px, c2py, c2pz);
                 }
 
                 // Optional 16-byte controller button/trigger/stick payload (bytes 136..151)
                 if (!gestureModeActive && len >= PACKET_SIZE_INPUT) {
                     InputListener il = inputListener;
                     for (int s = 0; s < 2; s++) {
+                        if ((selected & (1 << s)) == 0) continue;
+                        if(managed && (s==0?c1State:c2State)==0){
+                            if (prevBtn[s] != 0) {
+                                int cleared = prevBtn[s];
+                                prevBtn[s] = 0;
+                                if (il != null) {
+                                    if (isTriggerPressed(cleared)) il.onControllerButtonState(s, false, 0);
+                                    dispatchAuxButtonEdges(il, s, cleared, 0);
+                                    il.onControllerStickAxis(s, 0f, 0f);
+                                }
+                            }
+                            continue;
+                        }
                         int off = PACKET_SIZE_V1 + s * 8;
                         int btn = (raw[off] & 0xff)
                             | ((raw[off + 1] & 0xff) << 8)
                             | ((raw[off + 2] & 0xff) << 16)
                             | ((raw[off + 3] & 0xff) << 24);
-                        int oldBtn = prevBtn[s];
-                        boolean wasPressed = (oldBtn != 0);
-                        boolean isPressed = (btn != 0);
-                        int rising = btn & ~oldBtn;
-                        prevBtn[s] = btn;
-                        if (btn != oldBtn) {
-                            DebugLogger.logf("CTRL", "hand=%d monoMs=%d rawBtn=0x%08x->0x%08x pressed=%d",
-                                s, now, oldBtn, btn, isPressed ? 1 : 0);
-                        }
-                        if (isPressed != wasPressed && il != null) {
-                            il.onControllerButtonState(s, isPressed, btn);
-                        }
-                        if (rising != 0 && now - lastClickMs[s] > 220) {
-                            lastClickMs[s] = now;
-                            Log.i(TAG, String.format("Controller[%d] btn=0x%08x rising=0x%08x", s, btn, rising));
-                            if (il != null) il.onControllerClick(s, btn);
-                        }
                         short stickX = (short) ((raw[off + 4] & 0xff) | ((raw[off + 5] & 0xff) << 8));
                         short stickY = (short) ((raw[off + 6] & 0xff) | ((raw[off + 7] & 0xff) << 8));
+                        float sx = normalizeStickAxis(stickX, false);
+                        float sy = normalizeStickAxis(stickY, true);
+                        if (waitForNeutral[s]) {
+                            int keys = CTRL_BTN_TRIGGER | CTRL_BTN_GRIP | CTRL_BTN_HOME |
+                                CTRL_BTN_BACK | CTRL_BTN_CONFIRM | CTRL_BTN_THUMBSTICK;
+                            if ((btn & keys) != 0 || sx != 0f || sy != 0f) continue;
+                            waitForNeutral[s] = false;
+                        }
+                        int oldBtn = prevBtn[s];
+                        boolean wasTrigger = isTriggerPressed(oldBtn);
+                        boolean isTrigger = isTriggerPressed(btn);
+                        prevBtn[s] = btn;
+                        if (btn != oldBtn) {
+                            DebugLogger.logf("CTRL", "hand=%d monoMs=%d rawBtn=0x%08x->0x%08x trigger=%d",
+                                s, now, oldBtn, btn, isTrigger ? 1 : 0);
+                        }
                         if (il != null) {
-                            float sx = Math.max(-1f, Math.min(1f, stickX / 32767f));
-                            float sy = Math.max(-1f, Math.min(1f, stickY / 32767f));
+                            if (isTrigger != wasTrigger) {
+                                il.onControllerButtonState(s, isTrigger, btn);
+                            }
+                            if (btn != oldBtn) {
+                                dispatchAuxButtonEdges(il, s, oldBtn, btn);
+                            }
+                        }
+                        if (isTrigger && !wasTrigger && now - lastClickMs[s] > 220) {
+                            lastClickMs[s] = now;
+                            Log.i(TAG, String.format("Controller[%d] trigger down btn=0x%08x", s, btn));
+                            if (il != null) il.onControllerClick(s, btn);
+                        }
+                        if (il != null) {
                             il.onControllerStickAxis(s, sx, sy);
                         }
-                        int absX = Math.abs(stickX);
-                        int absY = Math.abs(stickY);
-                        if (!isPressed) {
-                            if (absY > 14000 && absY >= absX && now - lastStickSwipeMs > 420) {
+                        float absX = Math.abs(sx);
+                        float absY = Math.abs(sy);
+                        int rawAbsX = Math.abs((int) stickX);
+                        int rawAbsY = Math.abs((int) stickY);
+                        if (!isTrigger) {
+                            if (absY >= STICK_SWIPE_THRESHOLD && rawAbsY >= rawAbsX && now - lastStickSwipeMs > 420) {
                                 lastStickSwipeMs = now;
-                                if (il != null) il.onControllerStickSwipe(stickY > 0);
-                            } else if (absX > 14000 && absX > absY && now - lastStickHorizMs > 420) {
+                                // Pushing stick down (sy < 0) advances to next item; pushing up (sy > 0) goes previous
+                                if (il != null) il.onControllerStickSwipe(sy < 0f);
+                            } else if (absX >= STICK_SWIPE_THRESHOLD && rawAbsX > rawAbsY && now - lastStickHorizMs > 420) {
                                 lastStickHorizMs = now;
-                                if (il != null) il.onControllerStickHorizontal(s, stickX > 0);
+                                if (il != null) il.onControllerStickHorizontal(s, sx > 0f);
                             }
                         }
                     }
@@ -597,7 +747,14 @@ public final class PulsarPoseClient {
                 }
             }
         } catch (Exception e) {
-            if (running) Log.w(TAG, "PoseBridge listener stopped: " + e.getMessage());
+            if (running){
+                Log.w(TAG,"PoseBridge listener stopped: "+e);
+                if(failure!=null)failure.accept(e.toString());
+            }
+        }finally{
+            listening=false;
+            if(socket!=null)socket.close();
+            running=false;
         }
     }
 }

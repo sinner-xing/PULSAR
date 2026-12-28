@@ -124,9 +124,22 @@ inline Vec3 rayAnchorSphereDirection(
     return (rayOrig + rayDir * std::max(0.25f, fallbackHitDist) - anchor).normalized();
 }
 
+// Hold the screen normal fixed. Intersect the controller ray with the original
+// plane and translate it so the grabbed material point stays under the pointer.
+inline void slideFlatScreen(SpatialWindow& win, const Vec3& headP, float u, float v,
+                            const Vec3& rayOrig, const Vec3& rayDir) {
+    Quat inv = win.orientation().conj();
+    Vec3 origin = inv.rotate(rayOrig - win.center(headP));
+    Vec3 dir = inv.rotate(rayDir);
+    if (dir.z >= -1e-5f || origin.z <= 0.f) return;
+    Vec3 delta = origin - dir * (origin.z / dir.z) - win.localPoint(u, v);
+    win.planeOffset.x += delta.x;
+    win.planeOffset.y += delta.y;
+}
+
 // Exact closed-form spherical drag solver (zero smoothing lag, zero press jump, zero off-center slip):
 // Solves (outDragYawDeg, outDragPitchDeg) such that the grabbed local point
-//   vLocal = (0, 0, -win.effectiveDistance()) + win.localPoint(grabU, grabV)
+//   vLocal = win.localCenter() + win.localPoint(grabU, grabV)
 // rotated by win.orientation() points directly along the ray's intersection with the anchor sphere.
 inline void solveWindowDragOrientation(
     const SpatialWindow& win,
@@ -139,7 +152,7 @@ inline void solveWindowDragOrientation(
     float& outDragYawDeg,
     float& outDragPitchDeg) {
     Vec3 anchor = (win.followHead ? headP : Vec3{0, 0, 0}) + win.worldOffset;
-    Vec3 vLocal = Vec3{0.0f, 0.0f, -win.effectiveDistance()} + win.localPoint(grabU, grabV);
+    Vec3 vLocal = win.localCenter() + win.localPoint(grabU, grabV);
     float radius = std::max(0.25f, vLocal.len());
     Vec3 a = vLocal * (1.0f / radius);
 
@@ -167,6 +180,53 @@ inline void solveWindowDragOrientation(
     outDragYawDeg = wrapAngleDeg180(totalYawDeg - baseYaw);
     outDragPitchDeg = totalPitchDeg - basePitch;
 }
+
+// A level yaw sweep traces an upward arc when the viewer is reclined.
+// Measure displacement in the view at button-down, independent of subsequent head turns.
+struct Cf20ScreenDrag {
+    Vec3 eye, start;
+    Quat head, remote;
+
+    void begin(const SpatialWindow& win, const Vec3& pressEye, const Quat& pressHead,
+               const Quat& pressRemote) {
+        remote = pressRemote;
+        eye = pressEye;
+        head = pressHead;
+        start = head.conj().rotate(win.center(eye) - eye);
+    }
+
+    // Preserve the 2:1 horizontal lock and fade it out towards a diagonal.
+    static float horizontalWeight(float across, float rise) {
+        if (rise >= across) return 0.f;
+        return std::min(1.f, 2.f * (1.f - rise / across));
+    }
+
+    void constrain(SpatialWindow& win, bool slide, const Quat& currentRemote) const {
+        Vec3 center = win.center(eye) - eye;
+        Vec3 c = head.conj().rotate(center);
+        if (start.z >= 0.f || c.z >= 0.f) return;
+        // Project the initial center to the current depth before comparing X and Y.
+        Vec3 delta = c - start * (c.z / start.z);
+        float weight = horizontalWeight(std::fabs(delta.x), std::fabs(delta.y));
+        // Near the zenith, a level wrist sweep barely moves the ray. The relative
+        // rotation still has a well-defined world yaw axis, even at the top bar.
+        if (weight < 1.f) {
+            Quat turn = currentRemote * remote.conj();
+            weight = std::max(weight, horizontalWeight(std::fabs(turn.y),
+                                  std::sqrt(turn.x * turn.x + turn.z * turn.z)));
+        }
+        if (weight == 0.f) return;
+        c.y -= delta.y * weight;
+        Vec3 ray = head.rotate(c.normalized());
+        // Reproject the corrected center onto the same plane or distance sphere.
+        if (slide) {
+            slideFlatScreen(win, eye, .5f, .5f, eye, ray);
+        } else {
+            solveWindowDragOrientation(win, eye, .5f, .5f, center.len(),
+                                       eye, ray, win.dragYawDeg, win.dragPitchDeg);
+        }
+    }
+};
 
 // Normalized UI rect [u0, v0, u1, v1] for HUD interactive buttons (buttons must NEVER start window drag!)
 struct UiUvRect {
@@ -219,10 +279,22 @@ inline float solveWindowCornerResizeScale(
     Quat invQ = q.conj();
     Vec3 oL = invQ.rotate(rayOrig - ctr);
     Vec3 dL = invQ.rotate(rayDir).normalized();
+    if (win.useArcDegrees) {
+        // A fixed-angle cylinder scales uniformly about the center or the giant screen's bottom.
+        // Project onto the plane normal to the ray to solve the scale, including the corner's Z.
+        Vec3 axis = grabStartLocal + win.centerFromAnchor(startWidth);
+        oL = oL + win.centerFromAnchor(win.effectiveWidth());
+        Vec3 projected = axis - dL * axis.dot(dL);
+        if (projected.len2() < 1e-8f) return win.dragWidthScale;
+        float ratio = oL.dot(projected) / projected.len2();
+        if ((axis * ratio - oL).dot(dL) <= .1f) return win.dragWidthScale;
+        float width = startWidth * ratio / win.fitFactor();
+        return std::clamp(width, SpatialWindow::kMinEffectiveWidth, SpatialWindow::kMaxEffectiveWidth) / win.width;
+    }
     if (std::fabs(dL.z) < 0.06f) return win.dragWidthScale;
 
     float t = (grabStartLocal.z - oL.z) / dL.z;
-    if (t <= 0.10f || t > 20.0f) return win.dragWidthScale;
+    if (t <= 0.10f || !std::isfinite(t)) return win.dragWidthScale;
     Vec3 pNow = oL + dL * t;
 
     float sx = (cornerIdx == 1 || cornerIdx == 3) ? 1.0f : -1.0f;
@@ -525,9 +597,9 @@ inline bool buildLaserBeamRibbonQuad(
 // second hand can never overwrite the cursor on a window currently pressed or dragged.
 struct WindowCursorAssign {
     bool hovered[kMaxWindows] = {};
-    int owner[kMaxWindows] = {-1, -1, -1, -1, -1};
-    float hitU[kMaxWindows] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
-    float hitV[kMaxWindows] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
+    int owner[kMaxWindows] = {-1, -1, -1, -1, -1, -1};
+    float hitU[kMaxWindows] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
+    float hitV[kMaxWindows] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
 };
 
 inline WindowCursorAssign resolveWindowCursorAssignments(

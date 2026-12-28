@@ -16,6 +16,8 @@
 #include <vector>
 
 #include "cv10_optics_xr.h"
+#include "atw_math.h"
+#include "plsr_tracker.h"
 #include "present_tracker.h"
 #include "pulsar_log.h"
 
@@ -270,7 +272,7 @@ public:
         // Release any unconsumed pending frame's fences & swapchain locks cleanly
         // (runs before join so we never drop the pending frame's sync objects!).
         if (hadPending) {
-            releaseFrameSlots(drained, nullptr, nullptr);
+            releaseFrameSlots(drained);
         }
 
         cv_.notify_all();
@@ -313,7 +315,7 @@ public:
                 stats_.submittedFrames++;
                 if (frame.hasStereoLayer && frame.layerCount > 0) {
                     stats_.stereoFrames++;
-                } else {
+                } else if (!frame.layerCount) {
                     stats_.emptyFrames++;
                 }
                 accept = true;
@@ -322,11 +324,24 @@ public:
 
         if (hadDropped) {
             // Release old unconsumed frame outside mu_ (and while clientCtx is current).
-            releaseFrameSlots(dropped, nullptr, nullptr);
+            releaseFrameSlots(dropped);
         }
         if (accept) {
             cv_.notify_one();
         }
+    }
+
+    void clearWarpSourceLocked() {
+        for (int i = 0; i < kMaxFrameImages; ++i) {
+            auto& img = warpSource_.image(i);
+            if (img.syncState) img.syncState->displayedIndex.store(-1);
+        }
+        warpSource_ = {};
+    }
+
+    void stopReprojection() override {
+        std::lock_guard<std::mutex> lk(mu_);
+        clearWarpSourceLocked();
     }
 
     void onSwapchainDestroying(const std::shared_ptr<SwapchainSyncState>& syncState) override {
@@ -335,23 +350,28 @@ public:
         bool hadCanceled = false;
         {
             std::unique_lock<std::mutex> lk(mu_);
-            if (hasPendingFrame_ &&
-                (pendingFrame_.eyes[0].syncState == syncState ||
-                 pendingFrame_.eyes[1].syncState == syncState)) {
+            for (int i = 0; i < kMaxFrameImages; ++i)
+                if (warpSource_.image(i).syncState == syncState) clearWarpSourceLocked();
+            bool pending = false;
+            for (int i = 0; hasPendingFrame_ && i < kMaxFrameImages; ++i)
+                pending |= pendingFrame_.image(i).syncState == syncState;
+            if (pending) {
                 canceled = std::move(pendingFrame_);
                 pendingFrame_ = CompositorFrameSubmit{};
                 hasPendingFrame_ = false;
                 hadCanceled = true;
             }
             inFlightCv_.wait(lk, [this, &syncState] {
-                return !(inFlight_ &&
-                         (inFlightSync_[0] == syncState || inFlightSync_[1] == syncState));
+                if (inFlight_) {
+                    for (const auto& state : inFlightSync_) if (state == syncState) return false;
+                }
+                return true;
             });
         }
         if (hadCanceled) {
             // Canceled before compositor thread picked it up; release both eyes cleanly
             // without creating any late readDoneFence.
-            releaseFrameSlots(canceled, nullptr, nullptr);
+            releaseFrameSlots(canceled);
         }
     }
 
@@ -401,10 +421,9 @@ private:
         deferredSyncs_.clear();
     }
 
-    void releaseFrameSlots(CompositorFrameSubmit& frame, void* readDoneL, void* readDoneR) {
-        void* readFences[2] = {readDoneL, readDoneR};
-        for (int e = 0; e < 2; ++e) {
-            CompositorViewSubmit& eye = frame.eyes[e];
+    void releaseFrameSlots(CompositorFrameSubmit& frame, std::array<void*, kMaxFrameImages> readFences = {}) {
+        for (int e = 0; e < kMaxFrameImages; ++e) {
+            auto& eye = frame.image(e);
             if (eye.writeDoneFence) {
                 deleteSyncWithDeferredQueue(eye.writeDoneFence);
                 eye.writeDoneFence = nullptr;
@@ -443,6 +462,21 @@ private:
     struct Uniforms {
         GLint uLeftEye = -1;
         GLint uRightEye = -1;
+        GLint uLeftArray = -1;
+        GLint uRightArray = -1;
+        GLint uLayers = -1;
+        GLint uWarp = -1;
+        GLint uBackdrop = -1;
+        GLint uUseBackdrop = -1;
+        GLint uQuad = -1;
+        GLint uQuadArray = -1;
+        GLint uQuadLayer = -1;
+        GLint uCylinder = -1;
+        GLint uQuadMode = -1;
+        GLint uQuadSize = -1;
+        GLint uQuadRect = -1;
+        GLint uQuadOrigin = -1;
+        GLint uQuadRotation = -1;
         GLint uTanBoundsL = -1;
         GLint uTanBoundsR = -1;
         GLint uUvRectL = -1;
@@ -454,7 +488,34 @@ private:
         GLint uDiagPattern = -1;
     };
 
+    GLuint batchFbo_ = 0, batchTexture_ = 0;
+    // More than four panels exceed the portable single-pass sampler budget.
+    // Accumulate premultiplied linear color, encoding only on the window pass.
+    bool createBatchTarget() {
+        glGenTextures(1,&batchTexture_);
+        glActiveTexture(GL_TEXTURE12);
+        glBindTexture(GL_TEXTURE_2D,batchTexture_);
+        glTexStorage2D(GL_TEXTURE_2D,1,GL_RGBA8,surfW_,surfH_);
+        glBindTexture(GL_TEXTURE_2D,0);
+        glGenFramebuffers(1,&batchFbo_);
+        glBindFramebuffer(GL_FRAMEBUFFER,batchFbo_);
+        glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,batchTexture_,0);
+        const auto status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glBindFramebuffer(GL_FRAMEBUFFER,0);
+        if (batchFbo_ && batchTexture_ && status == GL_FRAMEBUFFER_COMPLETE) return true;
+        PX_LOGE("[LAYERS] batch framebuffer incomplete status=0x%x",status);
+        glDeleteFramebuffers(1,&batchFbo_);
+        glDeleteTextures(1,&batchTexture_);
+        batchFbo_ = batchTexture_ = 0;
+        return false;
+    }
+
     void destroySurfaceAndGl() {
+        if (batchFbo_) {
+            glDeleteFramebuffers(1,&batchFbo_);
+            glDeleteTextures(1,&batchTexture_);
+            batchFbo_ = batchTexture_ = 0;
+        }
         if (prog_ != 0) {
             glDeleteProgram(prog_);
             prog_ = 0;
@@ -487,7 +548,11 @@ private:
         logTracker_.reset(0);
         {
             std::lock_guard<std::mutex> lk(mu_);
+            clearWarpSourceLocked();
             stats_.bridgeGeneration = 0;
+            stats_.lastPresentTimeNs = -1;
+            stats_.lastPresentDeltaUs = -1;
+            stats_.scanout = {};
             stats_.surfaceWidth = 0;
             stats_.surfaceHeight = 0;
             stats_.refreshHz = 0.0f;
@@ -526,7 +591,14 @@ private:
             return false;
         }
         compSurface_ = surf;
-        eglSwapInterval(dpy_, 1);
+        // The compositor thread already paces at the external display period.
+        // Request asynchronous Android queueing so a slow consumer can take
+        // the newest warp instead of presenting queued, stale poses in FIFO order.
+        if (!eglSwapInterval(dpy_, 0)) {
+            outErr = std::string("eglSwapInterval failed: ") + eglErrName(eglGetError());
+            destroySurfaceAndGl();
+            return false;
+        }
 
         EGLint actualW = 0, actualH = 0;
         const EGLBoolean qWOk = eglQuerySurface(dpy_, compSurface_, EGL_WIDTH, &actualW);
@@ -602,6 +674,21 @@ private:
 
         u_.uLeftEye = glGetUniformLocation(prog_, "uLeftEye");
         u_.uRightEye = glGetUniformLocation(prog_, "uRightEye");
+        u_.uLeftArray = glGetUniformLocation(prog_, "uLeftArray");
+        u_.uRightArray = glGetUniformLocation(prog_, "uRightArray");
+        u_.uLayers = glGetUniformLocation(prog_, "uLayers");
+        u_.uWarp = glGetUniformLocation(prog_, "uWarp");
+        u_.uBackdrop = glGetUniformLocation(prog_, "uBackdrop");
+        u_.uUseBackdrop = glGetUniformLocation(prog_, "uUseBackdrop");
+        u_.uQuad = glGetUniformLocation(prog_, "uQuad");
+        u_.uQuadArray = glGetUniformLocation(prog_, "uQuadArray");
+        u_.uQuadLayer = glGetUniformLocation(prog_, "uQuadLayer");
+        u_.uCylinder = glGetUniformLocation(prog_, "uCylinder");
+        u_.uQuadMode = glGetUniformLocation(prog_, "uQuadMode");
+        u_.uQuadSize = glGetUniformLocation(prog_, "uQuadSize");
+        u_.uQuadRect = glGetUniformLocation(prog_, "uQuadRect");
+        u_.uQuadOrigin = glGetUniformLocation(prog_, "uQuadOrigin");
+        u_.uQuadRotation = glGetUniformLocation(prog_, "uQuadRotation");
         u_.uTanBoundsL = glGetUniformLocation(prog_, "uTanBoundsL");
         u_.uTanBoundsR = glGetUniformLocation(prog_, "uTanBoundsR");
         u_.uUvRectL = glGetUniformLocation(prog_, "uUvRectL");
@@ -656,7 +743,7 @@ private:
         return true;
     }
 
-    void renderFrame(CompositorFrameSubmit& frame, const DebugOverrides& ovr) {
+    void renderFrame(CompositorFrameSubmit& frame, const DebugOverrides& ovr, bool repeat) {
         if (compSurface_ == EGL_NO_SURFACE || prog_ == 0) {
             uint64_t droppedCount = 0;
             {
@@ -669,7 +756,7 @@ private:
                     static_cast<long long>(frame.displayTime),
                     frame.layerCount,
                     static_cast<unsigned long long>(droppedCount));
-            releaseFrameSlots(frame, nullptr, nullptr);
+            releaseFrameSlots(frame);
             return;
         }
 
@@ -678,8 +765,8 @@ private:
             flushDeferredSyncsLocked();
         }
         std::string waitErr;
-        if (!waitAndReleaseWriteFence(frame.eyes[0].writeDoneFence, frame.frameIndex, 0, waitErr) ||
-            !waitAndReleaseWriteFence(frame.eyes[1].writeDoneFence, frame.frameIndex, 1, waitErr)) {
+        for (int i = 0; i < kMaxFrameImages; ++i) {
+            if (waitAndReleaseWriteFence(frame.image(i).writeDoneFence, frame.frameIndex, i, waitErr)) continue;
             PX_LOGE("[EGL] %s", waitErr.c_str());
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -687,7 +774,7 @@ private:
                 stats_.swapFailCount++;
             }
             // releaseFrameSlots cleans up any remaining writeDoneFence and releases slot locks.
-            releaseFrameSlots(frame, nullptr, nullptr);
+            releaseFrameSlots(frame);
             return;
         }
 
@@ -705,20 +792,49 @@ private:
 
         const bool validStereo = frame.hasStereoLayer && frame.layerCount > 0 &&
                                  frame.eyes[0].glTexture != 0 && frame.eyes[1].glTexture != 0;
-        glUniform1i(u_.uHasFrame, validStereo ? 1 : 0);
+        glUniform1i(u_.uBackdrop, 12);
+        glUniform1i(u_.uLeftEye, 0);
+        glUniform1i(u_.uRightEye, 1);
+        glUniform1i(u_.uLeftArray, 2);
+        glUniform1i(u_.uRightArray, 3);
+        glUniform2i(u_.uLayers, frame.eyes[0].arrayLayer, frame.eyes[1].arrayLayer);
 
+        // Re-read pose on the GL thread, after waiting for app writes. Never
+        // carry a rotation across a recenter, session or surface boundary.
+        const int64_t now = monotonicNowNs();
+        const auto feedback = getStats();
+        const int64_t poseBaseNs = now + frame.predictedDisplayPeriod;
+        const bool timed = frame.compositorModeSynced && frame.bridgeGeneration == attachedBridgeGen_ &&
+            feedback.scanout.current(now, frame.predictedDisplayPeriod, frame.displayModeId);
+        const int64_t lead = frame.predictedDisplayPeriod + (timed ? feedback.scanout.offsetNs : 0);
+        const auto target = AndroidTrackingProvider()->sample(now + lead);
+        const bool warp = frame.headLive && target.headLive &&
+            target.recenterSeq == frame.recenterSeq && target.trackingSessionEpoch == frame.trackingEpoch &&
+            frame.bridgeGeneration == attachedBridgeGen_;
+        for (int e = 0; e < 2; ++e) {
+            // VIEW coordinates move with the head. Apply the submitted
+            // camera offset in VIEW without introducing any head motion.
+            const auto q = frame.projectionViewSpace
+                ? QuatConjugate(NormalizeQuat(frame.sourceEye[e]))
+                : WarpRotation(!warp, frame.sourceEye[e], target.headPose.orientation);
+            glUniform4f(u_.uWarp + e, q.x, q.y, q.z, q.w);
+        }
+        auto alphaMode = [](XrCompositionLayerFlags flags) {
+            if (!(flags & XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT)) return 0;
+            return (flags & XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT) ? 2 : 1;
+        };
         if (validStereo) {
-            const bool isSrgb = (frame.eyes[0].format == GL_SRGB8_ALPHA8);
-            glUniform1i(u_.uEncodeSrgb, isSrgb ? 1 : 0);
 
             for (int e = 0; e < 2; ++e) {
                 const CompositorViewSubmit& eye = frame.eyes[e];
-                glActiveTexture(e == 0 ? GL_TEXTURE0 : GL_TEXTURE1);
-                glBindTexture(GL_TEXTURE_2D, eye.glTexture);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                const bool layered = eye.arrayLayer >= 0;
+                const GLenum target = layered ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
+                glActiveTexture((layered ? GL_TEXTURE2 : GL_TEXTURE0) + e);
+                glBindTexture(target, eye.glTexture);
+                glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
                 const float tanL = std::tan(eye.fov.angleLeft);
                 const float tanR = std::tan(eye.fov.angleRight);
@@ -732,10 +848,8 @@ private:
                             eye.rectX * invW, eye.rectY * invH,
                             eye.rectW * invW, eye.rectH * invH);
             }
-            glUniform1i(u_.uLeftEye, 0);
-            glUniform1i(u_.uRightEye, 1);
+
         } else {
-            glUniform1i(u_.uEncodeSrgb, 0);
             glUniform4f(u_.uTanBoundsL, -Cv10OpticalParams::kTanHalfFov, Cv10OpticalParams::kTanHalfFov,
                         -Cv10OpticalParams::kTanHalfFov, Cv10OpticalParams::kTanHalfFov);
             glUniform4f(u_.uTanBoundsR, -Cv10OpticalParams::kTanHalfFov, Cv10OpticalParams::kTanHalfFov,
@@ -744,27 +858,94 @@ private:
             glUniform4f(u_.uUvRectR, 0.0f, 0.0f, 1.0f, 1.0f);
         }
 
+        const int panels = static_cast<int>(frame.layerCount) - int(validStereo);
+        const bool srgb = (validStereo ? frame.eyes[0].format : frame.panels[0].image.format) == GL_SRGB8_ALPHA8;
+        if (panels > kPanelsPerPass && !batchFbo_ && !createBatchTarget()) {
+            releaseFrameSlots(frame);
+            std::lock_guard<std::mutex> lk(mu_);
+            clearWarpSourceLocked();
+            recordFailureLocked("Layer batch framebuffer creation failed");
+            return;
+        }
         glBindVertexArray(vao_);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
+        for (int first = 0; first == 0 || first < panels; first += kPanelsPerPass) {
+            const bool last = first + kPanelsPerPass >= panels;
+            const int projection = static_cast<int>(frame.projectionIndex) - first;
+            // A projection at a batch boundary belongs to the preceding batch.
+            const bool drawScene = validStereo && projection >= (first ? 1 : 0) && projection <= kPanelsPerPass;
+            glBindFramebuffer(GL_FRAMEBUFFER,last ? 0 : batchFbo_);
+            // The opaque Android output keeps the clear alpha of 1. Only
+            // intermediate batches need coverage for subsequent blending.
+            glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,last ? GL_FALSE : GL_TRUE);
+            glActiveTexture(GL_TEXTURE12);
+            glBindTexture(GL_TEXTURE_2D,last && first ? batchTexture_ : 0);
+            glUniform1i(u_.uUseBackdrop,last && first);
+            glUniform1i(u_.uEncodeSrgb,last && srgb);
+            glUniform1i(u_.uHasFrame,drawScene);
+            if (!last && first) {
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
+            } else {
+                glDisable(GL_BLEND);
+            }
+            for (int i = 0; i < kPanelsPerPass; ++i) {
+                const auto& panel = frame.panels[first+i];
+                const auto& quad = panel.image;
+                glUniform1i(u_.uQuad + i, 4 + i);
+                glUniform1i(u_.uQuadArray + i, 4 + kPanelsPerPass + i);
+                glUniform1i(u_.uQuadLayer + i, quad.arrayLayer);
+                glUniform2f(u_.uCylinder + i, panel.radius, panel.centralAngle);
+                if (!quad.glTexture) {
+                    glUniform4i(u_.uQuadMode + i, 0, 0, 0, alphaMode(frame.projectionFlags));
+                    continue;
+                }
+                const bool layered = quad.arrayLayer >= 0;
+                const GLenum panelTarget = layered ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
+                glActiveTexture(GL_TEXTURE4 + (layered ? kPanelsPerPass : 0) + i);
+                glBindTexture(panelTarget, quad.glTexture);
+                glTexParameteri(panelTarget, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(panelTarget, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(panelTarget, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(panelTarget, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                const int visible = panel.visibility == XR_EYE_VISIBILITY_BOTH ? 3 :
+                                    panel.visibility == XR_EYE_VISIBILITY_LEFT ? 1 : 2;
+                glUniform4i(u_.uQuadMode + i, visible, projection, alphaMode(panel.flags),
+                            alphaMode(frame.projectionFlags));
+                glUniform2f(u_.uQuadSize + i, panel.size.width, panel.size.height);
+                const float dx = 1.0f / quad.texW, dy = 1.0f / quad.texH;
+                glUniform4f(u_.uQuadRect + i, quad.rectX * dx, quad.rectY * dy, quad.rectW * dx, quad.rectH * dy);
+                for (int e = 0; e < 2; ++e) {
+                    XrPosef eye = panel.eyeInQuad[e];
+                    if (warp && !panel.viewSpace) {
+                        XrPosef offset = PoseIdentity();
+                        offset.position.x = (e ? 0.5f : -0.5f) * Cv10OpticalParams::kIpdMeters;
+                        eye = PoseMultiply(panel.localToPanel, PoseMultiply(target.headPose, offset));
+                    }
+                    const auto& p = eye.position;
+                    const auto& q = eye.orientation;
+                    glUniform3f(u_.uQuadOrigin + 2*i + e, p.x, p.y, p.z);
+                    glUniform4f(u_.uQuadRotation + 2*i + e, q.x, q.y, q.z, q.w);
+                }
+            }
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
         glBindVertexArray(0);
+        glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
 
         // Insert per-eye read-done fences BEFORE eglSwapBuffers so client cannot overwrite
         // textures until the compositor GPU draw has finished sampling them.
-        void* readDoneL = nullptr;
-        void* readDoneR = nullptr;
-        if (validStereo) {
-            readDoneL = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-            readDoneR = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-            if (!readDoneL || !readDoneR) {
+        std::array<void*, kMaxFrameImages> readFences{};
+        if (frame.layerCount) {
+            bool failed = false;
+            for (int i = 0; i < kMaxFrameImages; ++i) {
+                if (!frame.image(i).glTexture) continue;
+                readFences[i] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                if (!readFences[i]) { failed = true; break; }
+            }
+            if (failed) {
                 const GLenum glErr = glGetError();
-                if (readDoneL) {
-                    glDeleteSync(reinterpret_cast<GLsync>(readDoneL));
-                    readDoneL = nullptr;
-                }
-                if (readDoneR) {
-                    glDeleteSync(reinterpret_cast<GLsync>(readDoneR));
-                    readDoneR = nullptr;
-                }
+                for (void* fence : readFences)
+                    if (fence) glDeleteSync(reinterpret_cast<GLsync>(fence));
                 char buf[192];
                 std::snprintf(buf, sizeof(buf),
                               "glFenceSync(readDone) returned null (f=%llu glErr=0x%x)",
@@ -777,7 +958,7 @@ private:
                 }
                 // Wait synchronously on GPU so client textures are safe before releasing slots.
                 glFinish();
-                releaseFrameSlots(frame, nullptr, nullptr);
+                releaseFrameSlots(frame);
                 // Do NOT call eglSwapBuffers or count this failed frame as swapOk.
                 return;
             } else {
@@ -802,7 +983,7 @@ private:
         const EGLint swapErr = (swapOk == EGL_TRUE) ? EGL_SUCCESS : eglGetError();
 
         // Release compositor ownership AFTER recording read-done fences.
-        releaseFrameSlots(frame, readDoneL, readDoneR);
+        releaseFrameSlots(frame, readFences);
 
         if (hasFrameTimestamps_ && gotNextId && swapOk == EGL_TRUE) {
             presentTracker_.recordSubmit(nextFrameId, frame.frameIndex,
@@ -813,7 +994,7 @@ private:
                                          frame.displayModeId,
                                          frame.displayW,
                                          frame.displayH,
-                                         frame.periodSource);
+                                         frame.periodSource, poseBaseNs);
         }
 
         PresentFeedbackResult fb = presentTracker_.pollFeedback([this](uint64_t eglId) {
@@ -858,9 +1039,11 @@ private:
                 stats_.lastPresentTimeNs = presentTracker_.lastValidPresentNs();
                 stats_.lastHistPresentFrame = presentTracker_.lastValidXrFrame();
             }
-            if (fb.status == PresentQueryStatus::VALID_ADJACENT ||
+            if (fb.status == PresentQueryStatus::FIRST_VALID ||
+                fb.status == PresentQueryStatus::VALID_ADJACENT ||
                 fb.status == PresentQueryStatus::VALID_SPAN) {
                 stats_.lastPresentDeltaUs = fb.deltaUs;
+                stats_.scanout.observe(fb, monotonicNowNs());
                 stats_.prevHistPresentFrame = fb.prevXrFrameIndex;
             }
             snap = stats_;
@@ -871,6 +1054,7 @@ private:
                     eglErrName(swapErr), static_cast<unsigned long long>(frame.frameIndex), surfaceGen_);
         }
 
+        if (repeat && swapOk == EGL_TRUE) return;
         const bool forceLog = logTracker_.shouldLogComposited(
             frame.frameIndex, swapOk == EGL_TRUE, fb);
         if (forceLog) {
@@ -881,7 +1065,7 @@ private:
             PX_LOGI("[FRAME] COMPOSITED f=%llu surfGen=%d eglId=%llu predT=%lld predP=%lld appT=%lld submitNs=%lld "
                     "pSrc=%s hz=%.2f mode=%d:%dx%d bridgeGen=%d compSync=%d viewLocated=%d viewStatus=%s viewValid=0x%llx layers=%u stereo=%d imgL=%u imgR=%u "
                     "replaced=%llu droppedNoOut=%llu swapOk=%d swapUs=%lld histPres=%s histMeta=%s "
-                    "surf=%dx%d pattern=%d distort=%d rot=%d",
+                    "surf=%dx%d pattern=%d distort=%d rot=%d warp=%d leadUs=%lld repeats=%llu",
                     static_cast<unsigned long long>(frame.frameIndex),
                     surfaceGen_,
                     static_cast<unsigned long long>(gotNextId ? nextFrameId : 0),
@@ -906,7 +1090,8 @@ private:
                     swapOk == EGL_TRUE ? 1 : 0,
                     static_cast<long long>(swapDurUs),
                     histBuf, histMetaBuf, surfW_, surfH_,
-                    ovr.diagPattern ? 1 : 0, ovr.enableDistort ? 1 : 0, ovr.cv10Rotate ? 1 : 0);
+                    ovr.diagPattern ? 1 : 0, ovr.enableDistort ? 1 : 0, ovr.cv10Rotate ? 1 : 0,
+                    warp, static_cast<long long>(lead / 1000), static_cast<unsigned long long>(repeats_));
         }
     }
 
@@ -920,12 +1105,18 @@ private:
             CompositorFrameSubmit frame{};
             bool gotFrame = false;
             bool shouldStop = false;
+            bool repeat = false;
 
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait_for(lk, std::chrono::milliseconds(16), [this] {
-                    return !running_ || hasPendingFrame_;
-                });
+                if (warpSource_.headLive) {
+                    cv_.wait_for(lk, std::chrono::nanoseconds(nextWarpNs_ - monotonicNowNs()),
+                                 [this] { return !running_ || !warpSource_.headLive; });
+                } else {
+                    cv_.wait_for(lk, std::chrono::milliseconds(16), [this] {
+                        return !running_ || hasPendingFrame_;
+                    });
+                }
                 if (!running_) {
                     if (hasPendingFrame_) {
                         frame = std::move(pendingFrame_);
@@ -938,16 +1129,51 @@ private:
                     frame = std::move(pendingFrame_);
                     pendingFrame_ = CompositorFrameSubmit{};
                     hasPendingFrame_ = false;
-                    inFlight_ = true;
-                    inFlightSync_[0] = frame.eyes[0].syncState;
-                    inFlightSync_[1] = frame.eyes[1].syncState;
                     gotFrame = true;
+                    clearWarpSourceLocked();
+                    if (frame.layerCount && frame.headLive && frame.periodSource == PeriodSource::MEASURED_MODE) {
+                        warpSource_ = frame;
+                        // The source holds no fences or slot ownership between draws.
+                        for (int i = 0; i < kMaxFrameImages; ++i) {
+                            auto& img = warpSource_.image(i);
+                            img.writeDoneFence = nullptr;
+                            if (img.syncState) img.syncState->displayedIndex.store(img.imageIndex);
+                        }
+                    }
+                } else if (warpSource_.headLive) {
+                    frame = warpSource_;
+                    repeat = true;
+                    gotFrame = true;
+                    for (int i = 0; i < kMaxFrameImages; ++i) {
+                        auto& img = frame.image(i);
+                        if (!img.syncState) continue;
+                        auto& slot = img.syncState->slots[img.imageIndex];
+                        std::lock_guard<std::mutex> lock(slot.mu);
+                        if (slot.writeGeneration != img.writeGeneration || slot.gpuReadFaulted) {
+                            for (int j = i; j < kMaxFrameImages; ++j) frame.image(j).syncState.reset();
+                            clearWarpSourceLocked();
+                            gotFrame = false;
+                            break;
+                        }
+                        ++slot.pendingRefs;
+                        slot.inUseByCompositor = true;
+                    }
+                }
+                if (gotFrame && !shouldStop) {
+                    const int64_t now = monotonicNowNs();
+                    const auto period = frame.predictedDisplayPeriod;
+                    if (!nextWarpNs_ || nextWarpNs_ + period <= now || nextWarpNs_ > now)
+                        nextWarpNs_ = now;
+                    nextWarpNs_ += period;
+                    inFlight_ = true;
+                    for (int i = 0; i < kMaxFrameImages; ++i) inFlightSync_[i] = frame.image(i).syncState;
                 }
             }
 
+            if (repeat && !gotFrame) releaseFrameSlots(frame);
             if (shouldStop) {
                 if (gotFrame) {
-                    releaseFrameSlots(frame, nullptr, nullptr);
+                    releaseFrameSlots(frame);
                 }
                 break;
             }
@@ -960,8 +1186,10 @@ private:
                     if (ds.window) bridge_->releaseWindow(ds.window);
                     destroySurfaceAndGl();
                     std::lock_guard<std::mutex> lk(mu_);
-                    recordFailureLocked(ds.fatalError);
-                    PX_LOGE("[DISPLAY] Fatal display error observed: %s", ds.fatalError.c_str());
+                    if (stats_.outputStatus != OutputStatus::FAILED) {
+                        recordFailureLocked(ds.fatalError);
+                        PX_LOGE("[DISPLAY] Fatal display error observed: %s", ds.fatalError.c_str());
+                    }
                 } else if (ds.modeSnapshotFailed) {
                     // Snapshot failed: clear observed mode cache, keep EGLSurface draw path alive.
                     if (ds.window) bridge_->releaseWindow(ds.window);
@@ -1023,12 +1251,17 @@ private:
             }
 
             if (gotFrame) {
-                renderFrame(frame, ovr);
+                if (frame.bridgeGeneration && frame.bridgeGeneration != attachedBridgeGen_) {
+                    releaseFrameSlots(frame);
+                    stopReprojection();
+                } else {
+                    if (repeat) ++repeats_;
+                    renderFrame(frame, ovr, repeat);
+                }
                 {
                     std::lock_guard<std::mutex> lk(mu_);
                     inFlight_ = false;
-                    inFlightSync_[0].reset();
-                    inFlightSync_[1].reset();
+                    for (auto& state : inFlightSync_) state.reset();
                 }
                 inFlightCv_.notify_all();
             }
@@ -1069,9 +1302,12 @@ private:
     bool running_ = false;
     bool hasPendingFrame_ = false;
     bool inFlight_ = false;
-    std::shared_ptr<SwapchainSyncState> inFlightSync_[2]{};
+    std::shared_ptr<SwapchainSyncState> inFlightSync_[kMaxFrameImages]{};
     std::vector<void*> deferredSyncs_;
     CompositorFrameSubmit pendingFrame_{};
+    CompositorFrameSubmit warpSource_{};
+    int64_t nextWarpNs_ = 0;
+    uint64_t repeats_ = 0;
     CompositorStats stats_{};
     DisplayModeSnapshot observedMode_{};
     std::thread thread_;

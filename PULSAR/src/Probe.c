@@ -71,11 +71,11 @@ static int rejectData(void *context, void *data) {
 typedef struct {
     JNIEnv *env;
     jobject live;
-    jmethodID await,pose,observe;
+    jmethodID await,pose,observe,awaitQuery;
     jbyteArray packets;
     unsigned char *input;
     StereoFrame *frames;
-    size_t capacity,end;
+    size_t capacity,end,slots;
     int loaded;
 } LiveSource;
 static int observeA(void *ptr,int index,uint64_t ns,const float *v){
@@ -108,6 +108,12 @@ static int publishHead(void *ptr,uint64_t ns,const float *v,uint64_t target,cons
     if(future)(*env)->DeleteLocalRef(env,future);
     return !(*env)->ExceptionCheck(env);
 }
+static int awaitQuery(void *ptr,uint64_t ns){
+    LiveSource *src=ptr;
+    JNIEnv *env=src->env;
+    jint ready=(*env)->CallIntMethod(env,src->live,src->awaitQuery,(jlong)ns);
+    return (*env)->ExceptionCheck(env)?0:ready;
+}
 static int awaitLive(void *ptr,int index){
     LiveSource *src=ptr;
     if(index<src->loaded)return 1;
@@ -115,9 +121,9 @@ static int awaitLive(void *ptr,int index){
     jint ready=(*env)->CallIntMethod(env,src->live,src->await,index);
     if((*env)->ExceptionCheck(env))return 0;
     if(ready!=1)return ready;
-    StereoInput *in=src->frames[index].input;
+    StereoInput *in=src->frames[index%src->slots].input;
     if(in->end<=src->end||in->end-src->end>src->capacity||in->end%2||!in->ns||
-       (index&&in->ns<=src->frames[index-1].packet.ns))return 0;
+       (index&&in->ns<=src->frames[(index-1)%src->slots].packet.ns))return 0;
     size_t offset=src->end%src->capacity, length=in->end-src->end;
     size_t first=length<src->capacity-offset?length:src->capacity-offset;
     (*env)->GetByteArrayRegion(env,src->packets,offset*40,first*40,(jbyte *)src->input);
@@ -199,18 +205,26 @@ JNIEXPORT jstring JNICALL Java_dev_pulsar_vr_Main_probe(
             if(!method)goto done;
             jmethodID pose=(*env)->GetMethodID(env,type,"headPose","(JFFFFFFFJ[F)V");
             if(!pose)goto done;
-            source=(LiveSource){env,live,method,pose,NULL,recording,input,frames,count,0,0};
+            source=(LiveSource){env,live,method,pose,NULL,NULL,recording,input,frames,count,0,total,0};
+            jfieldID continuous=(*env)->GetFieldID(env,type,"continuous","Z");
+            if(!continuous)goto done;
+            session.continuous=(*env)->GetBooleanField(env,live,continuous);
+            jfieldID bridge=(*env)->GetFieldID(env,type,"streamOnly","Z");
+            if(!bridge)goto done;
+            if((*env)->GetBooleanField(env,live,bridge)){
+                source.awaitQuery=(*env)->GetMethodID(env,type,"awaitQuery","(J)I");
+                if(!source.awaitQuery)goto done;
+                session.awaitQuery=awaitQuery;
+            }
             jfieldID bare=(*env)->GetFieldID(env,type,"bare","Ldev/pulsar/vr/BareHands;");
             if(!bare)goto done;
-            if((*env)->GetObjectField(env,live,bare)){
+            if(session.continuous || (*env)->GetObjectField(env,live,bare)){
                 source.observe=(*env)->GetMethodID(env,type,"observeA","(IJ[F)V");
                 if(!source.observe)goto done;
                 session.observe=observeA;
             }
             jfieldID hands=(*env)->GetFieldID(env,type,"hands","Ldev/pulsar/vr/HandRun;");
             if(!hands)goto done;
-            jfieldID bridge=(*env)->GetFieldID(env,type,"streamOnly","Z");
-            if(!bridge)goto done;
             if((*env)->GetObjectField(env,live,hands)||(*env)->GetBooleanField(env,live,bridge))
                 session.pose=publishHead;
             session.source=&source;

@@ -2,6 +2,7 @@
 #include "math3d.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 namespace ph {
 
@@ -13,7 +14,8 @@ namespace ph {
 // Slot 4 = In-VR Native Floating HUD Dock & Interactive Drawers
 static constexpr int kSlotSubtitle = 3;
 static constexpr int kSlotHud    = 4;
-static constexpr int kMaxWindows = 5;
+static constexpr int kSlotPerf   = 5;
+static constexpr int kMaxWindows = 6;
 
 enum StereoMode : int {
     STEREO_2D              = 0,
@@ -72,6 +74,9 @@ inline bool isOuStereoMode(int stereoMode) {
 struct SpatialWindow {
     bool visible = false;
     bool hasFrame = false;
+    int64_t sourceTimeNs = 0;
+    int playbackRevision = 0;
+    bool hdr = false;
     unsigned int sourceRevision = 0; // Distinguish different sources reusing the same OES slot.
     unsigned int oesTexId = 0;
     int texW = 1920;
@@ -80,10 +85,13 @@ struct SpatialWindow {
     // Spatial placement in Home room (relative to anchor or head)
     float yawDeg = 0.0f;       // Horizontal angle around user (deg)
     float pitchDeg = 0.0f;     // Vertical elevation (deg, e.g. +60 for lie-down ceiling mode!)
-    float distance = 2.4f;     // Meters from user (1.2..5.5 m)
+    float distance = 2.4f;     // Meters from user
     float width = 2.6f;        // Physical width in meters (scales screen size)
     float aspect = 16.0f / 9.0f; // width / height (auto-switches 9/16 for Douyin vs 16/9 for Bilibili)
-    float curvature = 0.35f;   // 0.0 = flat quad, 0.1..1.0 = curved cylinder wrapping user
+    float curvature = 0.35f;   // 0 = flat. Arc in degrees for video, distance/radius for HUD.
+    bool useArcDegrees = false; // Video windows use a fixed arc. HUD keeps its distance-based radius.
+    float frameWidth = 0.0f; // Original 1.43:1 giant frame, independent of subsequent resizing.
+    static constexpr float kFrameAspect = 1.43f;
     bool followHead = false;   // true = smooth horizon-locked cinema gimbal follow, false = world-locked
     float gimbalYawDeg = 0.0f;   // Dynamic gimbal follow yaw offset (deg)
     float gimbalPitchDeg = 0.0f; // Dynamic gimbal follow pitch offset (deg)
@@ -91,6 +99,7 @@ struct SpatialWindow {
     float dragPitchDeg = 0.0f;   // User 6DoF ray-drag pitch offset (deg)
     float dragDistOffset = 0.0f; // User 6DoF ray-drag distance delta (meters)
     float dragWidthScale = 1.0f; // User 6DoF 4-corner resize multiplier (content windows only)
+    Vec3 planeOffset{}; // Translation in local screen axes, independent of headset rotation.
     Vec3 worldOffset{0, 0, 0};   // Extra 6DoF world drag offset
 
     // Stereo / 3D cinema config
@@ -103,6 +112,33 @@ struct SpatialWindow {
     float cropOffY = 0.0f;
     float cropScaleX = 1.0f;
     float cropScaleY = 1.0f;
+    // When both eyes are trimmed independently, the second eye starts after this gap.
+    float eyeGapX = 0, eyeGapY = 0;
+    float trimWidth = 1, trimHeight = 1, trimCenterX = 0, trimCenterY = 0;
+
+    // Pack only after trimming each eye. Outer padding belongs to the capture, not the film.
+    void setCrop(float x, float y, float w, float h, int mode, const int* edges,
+                 int turns, bool flipH, bool flipV) {
+        bool sbs = isSbsStereoMode(mode), ou = isOuStereoMode(mode);
+        trimWidth = (1000 - edges[0] - edges[2]) * .001f;
+        trimHeight = (1000 - edges[1] - edges[3]) * .001f;
+        cropOffX = x + w * edges[0] * .001f / (sbs ? 2 : 1);
+        cropOffY = y + h * edges[1] * .001f / (ou ? 2 : 1);
+        cropScaleX = w * trimWidth;
+        cropScaleY = h * trimHeight;
+        eyeGapX = sbs ? w * (1.f - trimWidth) * .5f : 0.f;
+        eyeGapY = ou ? h * (1.f - trimHeight) * .5f : 0.f;
+        // Inverse of applyPlanarTransform, converted to local X right and Y up.
+        float dx = (edges[0] - edges[2]) * .0005f;
+        float dy = (edges[1] - edges[3]) * .0005f;
+        for (int i=0; i<(turns & 3); ++i) {
+            std::swap(trimWidth, trimHeight);
+            std::swap(dx,dy);
+            dx = -dx;
+        }
+        trimCenterX = (flipH ? -dx : dx) / trimWidth;
+        trimCenterY = (flipV ? dy : -dy) / trimHeight;
+    }
 
     // Interaction state
     bool hovered = false;
@@ -113,8 +149,8 @@ struct SpatialWindow {
     float hitV = 0.5f;
 
     static constexpr float kMinEffectiveWidth = 0.85f;
-    static constexpr float kMaxEffectiveWidth = 12.0f;
-    static constexpr float kMaxContentDistance = 10.0f;
+    static constexpr float kMaxEffectiveWidth = 160.0f;
+    static constexpr float kMaxContentDistance = 96.0f;
 
     // External floating bottom drag-handle strip located strictly OUTSIDE/BELOW the screen (v in [1.005, 1.105]).
     static bool isInExternalBottomBar(float u, float v, float aspect) {
@@ -153,9 +189,14 @@ struct SpatialWindow {
         return (spx >= 0.0f ? 1 : 0) + (spy >= 0.0f ? 2 : 0);
     }
 
+    float fitFactor() const {
+        // Fit the untrimmed film first so removing a bar never enlarges the picture.
+        return frameWidth > 0 ? std::min(trimWidth, std::max(.25f, aspect) * trimHeight / kFrameAspect) : trimWidth;
+    }
+
     float effectiveWidth() const {
         if (isHud) return width;
-        return std::max(kMinEffectiveWidth, std::min(kMaxEffectiveWidth, width * dragWidthScale));
+        return std::max(kMinEffectiveWidth, std::min(kMaxEffectiveWidth, width * dragWidthScale)) * fitFactor();
     }
 
     float height() const {
@@ -179,12 +220,14 @@ struct SpatialWindow {
 
     float effectiveRadius() const {
         float w = effectiveWidth();
+        if (useArcDegrees && curvature >= 0.02f) return w / (curvature * DEG2RAD);
         return std::max(w / 2.5f, effectiveDistance() / std::max(0.05f, curvature));
     }
 
     void resetDrag() {
         dragYawDeg = 0.0f;
         dragPitchDeg = 0.0f;
+        planeOffset = {};
         worldOffset = {0.0f, 0.0f, 0.0f};
         if (isHud) {
             dragDistOffset = 0.0f;
@@ -206,7 +249,7 @@ struct SpatialWindow {
     Quat orientation() const {
         float y = yawDeg + dragYawDeg + (followHead ? gimbalYawDeg : 0.0f);
         float p = pitchDeg + dragPitchDeg + (followHead ? gimbalPitchDeg : 0.0f);
-        p = std::max(-65.0f, std::min(80.0f, p));
+        p = std::max(-90.0f, std::min(90.0f, p));
         return Quat::fromEulerYXZ(y * DEG2RAD, p * DEG2RAD, 0.0f);
     }
 
@@ -217,10 +260,24 @@ struct SpatialWindow {
         return Quat::fromEulerYXZ(y * DEG2RAD, p * DEG2RAD, 0.0f);
     }
 
+    Vec3 centerFromAnchor(float visibleWidth) const {
+        float y = trimCenterY + (frameWidth > 0 ? .5f / trimHeight : 0.f);
+        return {visibleWidth * trimCenterX, visibleWidth * y / std::max(.25f, aspect), 0.f};
+    }
+
+    Vec3 localCenter() const {
+        Vec3 c = centerFromAnchor(effectiveWidth());
+        if (frameWidth > 0) {
+            // Anchor the uncropped bottom during resize, even with asymmetric subtitles.
+            float initialHeight = frameWidth * fitFactor() / (std::max(.25f, aspect) * trimHeight);
+            c.y += frameWidth / (6.f * kFrameAspect) - initialHeight * .5f;
+        }
+        c.z = -effectiveDistance();
+        return c + planeOffset;
+    }
+
     Vec3 center(const Vec3& headPos) const {
-        Quat q = orientation();
-        Vec3 forward = q.rotate({0, 0, -1});
-        return (followHead ? headPos : Vec3{0, 0, 0}) + worldOffset + forward * effectiveDistance();
+        return (followHead ? headPos : Vec3{}) + worldOffset + orientation().rotate(localCenter());
     }
 
     // Compute local 3D point on curved/flat screen for normalized (u, v) in [0,1]x[0,1]
@@ -291,16 +348,39 @@ struct SpatialWindow {
             float v = 0.5f - p.y / h;
             bool inScreen = (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f);
             bool inExtHandle = allowExtBar && (isInExternalDragBar(u, v, aspect) || detectExternalCorner(u, v, aspect) >= 0);
-            if (inScreen || inExtHandle) {
-                if (bestT < 0.0f || t < bestT) {
-                    bestT = t;
-                    outU = u; outV = v;
-                    outWorldHit = ctr + q.rotate(p);
-                }
+            // Near root first. A handle on the cylinder extension cannot occlude the picture.
+            if (inScreen || (inExtHandle && bestT < 0.f)) {
+                bestT = t;
+                outU = u; outV = v;
+                outWorldHit = ctr + q.rotate(p);
+                if (inScreen) break;
             }
         }
         return bestT;
     }
 };
+
+// One world-space anchor per recenter. Keep the relative dock and side-screen
+// angles, without importing headset roll or changing the tracking coordinate system.
+inline void centerScreensOnView(SpatialWindow* windows, int primary, const Quat& head, const Vec3& eye) {
+    const auto& ref = windows[primary];
+    if (isSphereStereoMode(ref.stereoMode)) return;
+    Vec3 forward = head.rotate({0, 0, -1});
+    float yaw = std::atan2(-forward.x, -forward.z) / DEG2RAD - ref.yawDeg;
+    float pitch = std::atan2(forward.y, std::hypot(forward.x, forward.z)) / DEG2RAD - ref.pitchDeg;
+    for (int i = 0; i < kMaxWindows; ++i) {
+        auto& w = windows[i];
+        if (isSphereStereoMode(w.stereoMode)) continue;
+        w.dragYawDeg = yaw;
+        w.dragPitchDeg = pitch;
+        w.worldOffset = eye;
+        w.planeOffset = {};
+        // An explicit recenter targets the actual picture, including any giant-frame lift.
+        if (i == primary && (i == 0 || i == 1) && w.curvature < .02f) {
+            Vec3 c = w.localCenter();
+            w.planeOffset = {-c.x, -c.y, 0.f};
+        }
+    }
+}
 
 } // namespace ph

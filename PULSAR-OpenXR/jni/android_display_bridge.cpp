@@ -7,17 +7,47 @@
 #include <android/native_window_jni.h>
 #include <sys/system_properties.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 
 #include "pulsar_log.h"
+#include "plsr_tracker.h"
 
 namespace pulsar_xr {
 namespace {
+struct LiveTracker final : ITrackingProvider {
+    mutable std::mutex mu;
+    PlsrTracker tracker;
+    TrackingSample sample(int64_t displayNs) const override {
+        std::lock_guard<std::mutex> lock(mu);
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        return tracker.sampleDisplay(displayNs, std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+    }
+    bool tryHomeRecenter(int64_t nowNs, int64_t focusedSinceNs, XrPosef& previous) override {
+        std::lock_guard<std::mutex> lock(mu);
+        return tracker.tryHomeRecenter(nowNs, focusedSinceNs, previous);
+    }
+} live;
+void receivePose(JNIEnv* env,jclass,jbyteArray bytes,jlong time){
+    std::lock_guard<std::mutex> lock(live.mu);
+    if(!bytes){
+        live.tracker=PlsrTracker{};
+        live.tracker.setExpiryNs(1200000000LL);
+        return;
+    }
+    uint8_t packet[kPlsrPacketSize];
+    env->GetByteArrayRegion(bytes,0,sizeof packet,reinterpret_cast<jbyte*>(packet));
+    if(!env->ExceptionCheck())live.tracker.feedBytes(packet,sizeof packet,time);
+}
+}
+ITrackingProvider* AndroidTrackingProvider(){return &live;}
+namespace {
 
-constexpr const char* kRuntimePackage = "dev.pulsar.openxr";
+constexpr const char* kRuntimePackage = PULSAR_RUNTIME_PACKAGE;
+jstring runtimePackage(JNIEnv* env, jclass) { return env->NewStringUTF(kRuntimePackage); }
 constexpr const char* kHostClassName = "dev.pulsar.openxr.Cv10DisplayHost";
 // Context.CONTEXT_INCLUDE_CODE (0x01) | Context.CONTEXT_IGNORE_SECURITY (0x02)
 constexpr jint kCreatePkgCtxFlags = 0x01 | 0x02;
@@ -134,7 +164,7 @@ public:
             return false;
         }
 
-        // Standard single loading path: createPackageContext(dev.pulsar.openxr, CONTEXT_INCLUDE_CODE | CONTEXT_IGNORE_SECURITY).
+        // Standard single loading path: createPackageContext(kRuntimePackage, CONTEXT_INCLUDE_CODE | CONTEXT_IGNORE_SECURITY).
         // No unverified DexClassLoader fallback is used; failures report directly.
         jclass activityCls = env->GetObjectClass(activityRef_);
         jmethodID midCreatePkgCtx = env->GetMethodID(
@@ -192,6 +222,14 @@ public:
         hostClass_ = reinterpret_cast<jclass>(env->NewGlobalRef(loadedCls));
         env->DeleteLocalRef(loadedCls);
 
+        JNINativeMethod methods[] = {
+            {const_cast<char*>("receivePose"), const_cast<char*>("([BJ)V"), reinterpret_cast<void*>(receivePose)},
+            {const_cast<char*>("runtimePackage"), const_cast<char*>("()Ljava/lang/String;"), reinterpret_cast<void*>(runtimePackage)}
+        };
+        if(env->RegisterNatives(hostClass_,methods,2)!=JNI_OK){
+            logAndClearException(env,"RegisterNatives Cv10DisplayHost");
+            return false;
+        }
         midCtor_ = env->GetMethodID(hostClass_, "<init>", "(Landroid/app/Activity;)V");
         midProbe_ = env->GetStaticMethodID(hostClass_, "probeClientEnvironment", "(Landroid/app/Activity;)Ljava/lang/String;");
         midAttach_ = env->GetMethodID(hostClass_, "attach", "()V");
@@ -243,6 +281,19 @@ public:
         }
     }
 
+    bool startTracking() override {
+        std::lock_guard<std::mutex> lk(mu_);
+        ScopedJniEnv scoped(vm_);
+        JNIEnv* env=scoped.get();
+        if(!env||!hostObj_)return false;
+        jmethodID ready=env->GetMethodID(hostClass_,"startTracking","()Z");
+        bool ok=ready && env->CallBooleanMethod(hostObj_,ready);
+        if(env->ExceptionCheck()){
+            logAndClearException(env,"startTracking");
+            return false;
+        }
+        return ok;
+    }
     bool attach() override {
         std::lock_guard<std::mutex> lk(mu_);
         ScopedJniEnv scoped(vm_);

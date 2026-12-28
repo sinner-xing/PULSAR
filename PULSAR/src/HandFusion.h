@@ -161,7 +161,7 @@ struct Velocity {
 };
 struct Tracker {
     Velocity velocity;
-    alignas(16) Byte tracker[0xb0],imu[0xc0],ctrl[0x210];
+    alignas(16) Byte tracker[0xb0],imu[0xd0],ctrl[0x210];
     double latest,first;
     Byte *state()const{return get<Byte*>(tracker,16);}
 };
@@ -220,24 +220,24 @@ struct Fusion {
     }
     // H 1556b0..155710 gates the output pass on the buffer's actual end.
     // PredictImu uses fixed +Z gravity. Rotate only the temporary world frame.
-    bool predict(Tracker &a,V gravity,Transform m,Output &v,double end){
+    bool predict(Tracker &a,const Byte *ctrl,V gravity,Transform m,Output &v,double end){
         v.end=end;
-        v.start=get<double>(a.ctrl,0x1f8);
-        if(!(v.end>v.start&&v.end-v.start<=.5)||get<int>(a.ctrl,0x1f4)==4)return true;
+        v.start=get<double>(ctrl,0x1f8);
+        if(!(v.end>v.start&&v.end-v.start<=.5)||get<int>(ctrl,0x1f4)==4)return true;
         V up=gravity.unit();
         V axis=fabs(up.x)<fabs(up.y)?V{1,0,0}:V{0,1,0};
         V x=axis.cross(up).unit();
         Q level=rotation({x,up.cross(x),up}).inv();
-        Transform i=get<Transform>(a.ctrl,0x40);
+        Transform i=get<Transform>(ctrl,0x40);
         Q wi=level*Q{{i.x,i.y,i.z},i.w};
         alignas(16) Byte state[0x100]={},output[0xb0]={};
-        put(output,0xa8,get<int>(a.ctrl,0));
+        put(output,0xa8,get<int>(ctrl,0));
         put(state,0,v.start);
-        memcpy(state+0x10,a.ctrl+0x68,12);  // local velocity
+        memcpy(state+0x10,ctrl+0x68,12);  // local velocity
         put(state,0x60,pose(wi,{0,0,0}));  // displacement from current IMU origin
-        memcpy(state+0x7c,a.ctrl+0x74,24);  // gyro and accelerometer biases
-        memcpy(state+0x94,a.ctrl+0xf0,36);
-        memcpy(state+0xb8,a.ctrl+0xcc,36);
+        memcpy(state+0x7c,ctrl+0x74,24);  // gyro and accelerometer biases
+        memcpy(state+0x94,ctrl+0xf0,36);
+        memcpy(state+0xb8,ctrl+0xcc,36);
         void *imuRef[]={a.imu,nullptr};
         fn<void(*)(void*,double,double,void*,void*)>(0x15580c)(output,v.start,v.end,state,imuRef);
         Transform delta=get<Transform>(state,0x60);
@@ -255,6 +255,51 @@ struct Fusion {
         V p={head.px,head.py,head.pz};
         for(int h=0;h<2;h++)
             if(!hands[h].velocity.apply(stamp,r,p,out[h],target[h]))return -7;
+        return 1;
+    }
+    int publish(Tracker &a,const Byte *ctrl,Q r,V p,V gravity,double imuTime,const Transform &opticalPose,
+                Output &v,double lead,Target &target){
+        v={};
+        target={};
+        v.tracking(a.tracker[0],get<int>(ctrl,0x1c0));
+        v.loss=get<int>(a.tracker,64);
+        // The SDK invalidates the EKF clock offset on loss (it can be NaN).
+        // An inactive output carries status only, never EKF data or predictions.
+        if(!v.active)return 1;
+        Byte *s=a.state();
+        v.dt=get<double>(s,256);
+        if(!v.valid&&a.velocity.estimated){
+            // Query the same interpolated endpoint as 17967c. The newest
+            // report can be later than this B frame. Discard the pre-stop
+            // velocity estimate for the rest of this loss interval.
+            struct Range {double start,end;bool interpolate;} range{imuTime,imuTime,true};
+            struct Events {Byte *begin,*end,*capacity;} events{};
+            int rc=fn<int(*)(void*,const Range*,Events*)>(0x1eccac)(a.imu,&range,&events);
+            bool one=events.begin&&events.end==events.begin+88;
+            bool stationary=one&&events.begin[72];
+            if(events.begin)fn<Op>(0xfc490)(events.begin);
+            if(rc||!one)return -8;
+            if(stationary)a.velocity.estimated=false;
+        }
+        Transform i=get<Transform>(s,0),m=get<Transform>(s,224);
+        Q world=Q{{i.x,i.y,i.z},i.w}.inv();
+        Q model=r.inv()*world*Q{{m.x,m.y,m.z},m.w};
+        V pos=r.inv().turn(V{i.px,i.py,i.pz}+world.turn({m.px,m.py,m.pz})-p);
+        if(!(isfinite(pos.len())&&fabs(model.a.dot(model.a)+model.w*model.w-1)<.001))return -3;
+        v.relative=pose(model,pos);
+        if(v.valid){
+            V optical={opticalPose.px,opticalPose.py,opticalPose.pz};
+            a.velocity.opticalError=r.turn(optical-pos);
+        }
+        double latest=fn<double(*)(void*)>(0x1ed354)(a.imu);
+        if(!predict(a,ctrl,gravity,m,v,latest))return -5;
+        // The common device-time interval starts at B, after each hand's own clock correction.
+        double end=v.start+lead;
+        if(lead>0&&lead<=.5&&end<=latest&&v.start>=fn<double(*)(void*)>(0x1ed294)(a.imu)){
+            Output common={};
+            if(!predict(a,ctrl,gravity,m,common,end))return -6;
+            target={common.predictedWorld,common.predicted};
+        }
         return 1;
     }
     int step(double stamp,const Transform &head,V acc,const Observation *obs,Output *out,double lead,Target *target){
@@ -290,44 +335,8 @@ struct Fusion {
             double imuTime=t+get<double>(s,256);
             fn<bool(*)(void*,void*,void*)>(0x17915c)(a.tracker,&headRef,ctrlRef);
             if(headRef.failed)return -9;
-            Output &v=out[h];
-            v={};
-            target[h]={};
-            v.tracking(a.tracker[0],get<int>(a.ctrl,0x1c0));
-            v.loss=get<int>(a.tracker,64);v.dt=get<double>(s,256);
-            if(!v.active)continue;
-            if(!v.valid&&a.velocity.estimated){
-                // Query the same interpolated endpoint as 17967c. The newest
-                // report can be later than this B frame. Discard the pre-stop
-                // velocity estimate for the rest of this loss interval.
-                struct Range {double start,end;bool interpolate;} range{imuTime,imuTime,true};
-                struct Events {Byte *begin,*end,*capacity;} events{};
-                int rc=fn<int(*)(void*,const Range*,Events*)>(0x1eccac)(a.imu,&range,&events);
-                bool one=events.begin&&events.end==events.begin+88;
-                bool stationary=one&&events.begin[72];
-                if(events.begin)fn<Op>(0xfc490)(events.begin);
-                if(rc||!one)return -8;
-                if(stationary)a.velocity.estimated=false;
-            }
-            Transform i=get<Transform>(s,0),m=get<Transform>(s,224);
-            Q world=Q{{i.x,i.y,i.z},i.w}.inv();
-            Q model=r.inv()*world*Q{{m.x,m.y,m.z},m.w};
-            V pos=r.inv().turn(V{i.px,i.py,i.pz}+world.turn({m.px,m.py,m.pz})-p);
-            if(!(isfinite(pos.len())&&fabs(model.a.dot(model.a)+model.w*model.w-1)<.001))return -3;
-            v.relative=pose(model,pos);
-            if(v.valid){
-                V optical={o.model.px,o.model.py,o.model.pz};
-                a.velocity.opticalError=r.turn(optical-pos);
-            }
-            double latest=fn<double(*)(void*)>(0x1ed354)(a.imu);
-            if(!predict(a,gravity,m,v,latest))return -5;
-            // The common device-time interval starts at B, after each hand's own clock correction.
-            double end=v.start+lead;
-            if(lead>0&&lead<=.5&&end<=latest&&v.start>=fn<double(*)(void*)>(0x1ed294)(a.imu)){
-                Output common={};
-                if(!predict(a,gravity,m,common,end))return -6;
-                target[h]={common.predictedWorld,common.predicted};
-            }
+            int rc=publish(a,a.ctrl,r,p,gravity,imuTime,o.model,out[h],lead,target[h]);
+            if(rc!=1)return rc;
         }
         return 1;
     }

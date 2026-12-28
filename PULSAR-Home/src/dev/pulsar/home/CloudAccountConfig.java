@@ -45,6 +45,12 @@ public final class CloudAccountConfig {
     public String driveId = "";
     public String rootFolderId = "";
     public String deviceId = "";
+    String guangyaSubject = "";
+    interface GuangyaRenewal {
+        CloudAccountConfig renew(CloudAccountConfig expired) throws java.io.IOException;
+    }
+    transient GuangyaRenewal renewGuangya;
+    transient java.util.function.Consumer<CloudAccountConfig> saveGuangya;
     public String userAgent = "";
     public long updatedAtMs = 0L;
 
@@ -178,6 +184,7 @@ public final class CloudAccountConfig {
             o.put("refreshToken", refreshToken == null ? "" : refreshToken);
             o.put("driveId", driveId == null ? "" : driveId);
             o.put("rootFolderId", rootFolderId == null ? "" : rootFolderId);
+            if (PROVIDER_GUANGYA.equals(provider)) o.put("guangyaSubject", guangyaSubject);
             o.put("deviceId", deviceId == null ? "" : deviceId);
             o.put("userAgent", userAgent == null ? "" : userAgent);
             o.put("updatedAtMs", updatedAtMs);
@@ -197,6 +204,7 @@ public final class CloudAccountConfig {
         c.refreshToken = o.optString("refreshToken", "");
         c.driveId = o.optString("driveId", "");
         c.rootFolderId = o.optString("rootFolderId", "");
+        c.guangyaSubject = o.optString("guangyaSubject","");
         c.deviceId = o.optString("deviceId", "");
         c.userAgent = o.optString("userAgent", "");
         c.updatedAtMs = o.optLong("updatedAtMs", 0L);

@@ -282,7 +282,12 @@ public final class CinemaPlaylistStore {
                 o.put("uri", e.uriOrUrl);
                 o.put("ts", e.timestampMs);
                 if (e.lanServer != null) o.put("lanServer", e.lanServer.toJson());
-                if (e.cloudAccount != null) o.put("cloudAccount", e.cloudAccount.toJson());
+                if (e.cloudAccount != null) {
+                    CloudAccountConfig a = e.cloudAccount;
+                    if (CloudAccountConfig.PROVIDER_GUANGYA.equals(a.provider)) {
+                        o.put("cloudAccount", new JSONObject().put("provider",a.provider).put("id",a.id));
+                    } else o.put("cloudAccount", a.toJson());
+                }
                 if (e.lanItem != null) {
                     JSONObject io = new JSONObject();
                     io.put("name", e.lanItem.name);

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <vector>
+#include <deque>
 
 #include <openxr/openxr.h>
 
@@ -38,7 +39,7 @@ class ITrackingProvider {
 public:
     virtual ~ITrackingProvider() = default;
     virtual TrackingSample sample(int64_t nowNs) const = 0;
-    virtual void recenter() = 0;
+    virtual bool tryHomeRecenter(int64_t nowNs, int64_t focusedSinceNs, XrPosef& previous) = 0;
 };
 
 struct PlsrTrackerStats {
@@ -77,9 +78,10 @@ public:
     PlsrDecodeError feedPacket(const PlsrPacket& pkt, int64_t hostNs);
     void endSession();
     void endSessionAt(int64_t hostNs);
-    void recenter() override;
+    bool tryHomeRecenter(int64_t nowNs, int64_t focusedSinceNs, XrPosef& previous) override;
     void recenterAt(int64_t hostNs);
     TrackingSample sample(int64_t nowNs) const override;
+    TrackingSample sampleDisplay(int64_t displayNs, int64_t nowNs) const;
     const PlsrTrackerStats& stats() const { return stats_; }
 
 private:
@@ -128,6 +130,11 @@ private:
     uint32_t recenterSeq_ = 0;
     uint64_t trackingSessionEpoch_ = 1;
     HandState hands_[2]{};
+    int64_t homeDownNs_[2]{};
+    int64_t lastImuHostNs_ = 0;
+    int64_t lastImuDeviceNs_ = 0;
+    XrVector3f eyeAngularVelocity_{};
+    bool homeFired_ = false;
 
     bool hasLastSessionSeq_ = false;
     uint32_t lastSessionSeq_ = 0;
@@ -138,7 +145,7 @@ private:
     bool hasLastHandDeviceNs_ = false;
     int64_t lastHandDeviceNs_ = 0;
 
-    std::vector<HistorySnapshot> history_;
+    std::deque<HistorySnapshot> history_;
     PlsrTrackerStats stats_{};
 };
 

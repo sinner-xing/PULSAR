@@ -7,7 +7,7 @@ import static dev.pulsar.vr.PoseFrame.Pose;
 
 // The HID and B workers share this session. Each controller has its own IMU clock.
 final class GyroHands {
-    private static final long WINDOW=2_000_000_000L/15; // same two A periods as GyroHead
+    static final long WINDOW=2_000_000_000L/15; // same two A periods as GyroHead
     private static final class Rate {
         final long ns;
         final double x,y,z;
@@ -26,7 +26,9 @@ final class GyroHands {
         final ArrayDeque<Rate> samples=new ArrayDeque<>();
         Pose pose;
         Pose from,to;
-        long moveStart,span;
+        long moveStart,span,pairGap;
+        private boolean held;
+        private long recoveryEnd;
         long lastReport;
         Slot(ByteBuffer config,int slot){
             config.position(0x1060+slot*0xc18);
@@ -44,6 +46,12 @@ final class GyroHands {
             double k=Math.sin(angle*.5)/angle;
             pose=pose.compose(new Pose((float)(x*k),(float)(y*k),(float)(z*k),
                                       (float)Math.cos(angle*.5),0,0,0));
+        }
+        boolean ahead(long now,long us){
+            Rate prev=samples.peekLast();
+            // Compare elapsed time, not absolute clocks. A real pause advances
+            // both. A jump ahead of the headset must not advance either consumer.
+            return prev!=null && us*1000>now && us*1000-prev.ns-(now-lastReport)>WINDOW;
         }
         boolean sample(long now,long us,float[] axes){
             Rate prev=samples.peekLast();
@@ -66,42 +74,76 @@ final class GyroHands {
             }
             return true;
         }
-        // Advance only within the measured .82 common-to-IMU prediction interval.
+        // Spread the optical correction across the measured B spacing.
         // Rotation is already integrated up to this hand's latest report.
         // Both hands share the HID report clock. Never integrate a repeated gyro sample.
         void translate(long t){
             if(pose==null || to==null)return;
             float f=Math.min(1f,(float)(t-moveStart)/span);
             // Reach the same endpoint with zero final speed and no extrapolation.
-            f=f+f*f*(1-f);
+            if(recoveryEnd!=0){
+                // One 90 Hz interval each for acceleration and braking. Peak
+                // speed stays at 22.5 spans/s, as in the old 15 Hz smoothstep.
+                if(f<.2f)f=3.125f*f*f;
+                else if(f<.8f)f=1.25f*(f-.1f);
+                else f=1-3.125f*(1-f)*(1-f);
+            }else f=f+f*f*(1-f);
             pose=new Pose(pose.qx,pose.qy,pose.qz,pose.qw,
                 from.x+(to.x-from.x)*f,from.y+(to.y-from.y)*f,from.z+(to.z-from.z)*f);
         }
-        void update(PoseFrame.Hand hand,Pose model,long lead,long now){
+        boolean covers(long target){
+            return !samples.isEmpty() && samples.peekFirst().ns<=target && samples.peekLast().ns>=target;
+        }
+        boolean update(PoseFrame.Hand hand,Pose model,long lead,long now,boolean continuous){
             if(!hand.valid){
                 // Keep only an already tracked origin. The HID samples still turn it
                 // after the optical tracker resets. Never start a hand from IMU alone.
                 to=null;
+                held=pose!=null;
+                recoveryEnd=0;
                 if(pose!=null){
                     // No optical quaternion replaces accumulated float roundoff here.
                     float x=pose.qx,y=pose.qy,z=pose.qz,w=pose.qw;
                     float n=(float)Math.sqrt(x*x+y*y+z*z+w*w);
                     pose=new Pose(x/n,y/n,z/n,w/n,pose.x,pose.y,pose.z);
                 }
-                return;
+                return true;
             }
-            track(model,Math.round(hand.startSeconds*1e9)+lead,
-                  hand.predictedWorld,Math.round(hand.endSeconds*1e9),now);
+            long target=Math.round(hand.startSeconds*1e9)+lead;
+            if(continuous && model!=null && !covers(target)){
+                pose=from=to=null;
+                held=false;
+                recoveryEnd=0;
+                return false;
+            }
+            track(model,target,hand.predictedWorld,Math.round(hand.endSeconds*1e9),now);
+            return true;
         }
         void track(Pose model,long target,Pose endpoint,long end,long now){
             translate(now);
             Pose previous=pose;
+            if(model!=null && endpoint!=null && end<target)
+                throw new IllegalStateException("手柄末端早于共同预测时刻");
             anchor(model,target);
+            if(previous==null || model==null || now>=recoveryEnd)recoveryEnd=0;
+            if(held && previous!=null && model!=null){
+                // Resume from the displayed origin one 90 Hz interval before the next A.
+                // The other B sharing this A retargets without restarting it.
+                from=previous;
+                moveStart=now;
+                span=1_000_000_000L*5/90;
+                recoveryEnd=now+span;
+            }
+            held=false;
+            if(recoveryEnd!=0){
+                to=endpoint==null?model:endpoint;
+                translate(now);
+                return;
+            }
             if(model==null || endpoint==null){
                 to=null;
                 return;
             }
-            if(end<target)throw new IllegalStateException("手柄末端早于共同预测时刻");
             if(end==target){
                 to=null;
                 return;
@@ -109,13 +151,13 @@ final class GyroHands {
             from=previous!=null && to!=null?previous:model;
             to=endpoint;
             moveStart=now;
-            span=end-target;
+            span=pairGap>0?pairGap:end-target;
             translate(moveStart);
         }
         void anchor(Pose model,long target){
             pose=model;
             if(model==null)return;
-            if(samples.isEmpty() || samples.peekFirst().ns>target || samples.peekLast().ns<target)
+            if(!covers(target))
                 throw new IllegalStateException("手柄预测目标缺少 IMU 覆盖 "+target);
             Rate prev=null;
             for(Rate r:samples){
@@ -136,8 +178,10 @@ final class GyroHands {
         boolean dirty=false;
         now=m.headNs;
         if(m.hands.length==2){
-            dirty|=left.sample(now,m.handUs[0],m.hands[0]);
-            dirty|=right.sample(now,m.handUs[1],m.hands[1]);
+            if(left.ahead(now,m.handUs[0]))m.aheadMask|=1;
+            else dirty|=left.sample(now,m.handUs[0],m.hands[0]);
+            if(right.ahead(now,m.handUs[1]))m.aheadMask|=2;
+            else dirty|=right.sample(now,m.handUs[1],m.hands[1]);
         }
         if(left.pose!=null && (now-left.lastReport>WINDOW || now-lastFrame>WINDOW)){
             left.pose=null;dirty=true;
@@ -151,19 +195,21 @@ final class GyroHands {
             PoseBridge.publishHandRotation(now,left.pose,right.pose);
         }
     }
-    synchronized void frame(PoseFrame f){
+    synchronized int frame(PoseFrame f,boolean continuous,long pairGap){
         PoseFrame.Prediction p=f.prediction;
         if(p==null){
             left.pose=right.pose=null;
             PoseBridge.publishFrame(f,f.model1.valid?f.model1.world:null,
                                       f.model2.valid?f.model2.world:null);
-            return;
+            return 0;
         }
-        long lead=p.deviceNs-f.deviceNs;
-        left.update(f.model1,p.model1,lead,now);
-        right.update(f.model2,p.model2,lead,now);
+        long lead=p.handNs-f.deviceNs;
+        left.pairGap=right.pairGap=pairGap;
+        int missing=left.update(f.model1,p.model1,lead,now,continuous)?0:1;
+        if(!right.update(f.model2,p.model2,lead,now,continuous))missing|=2;
         lastFrame=now;
         PoseBridge.publishFrame(f,left.pose,right.pose);
+        return missing;
     }
     synchronized void invalidate(long ns){
         left.pose=right.pose=null;

@@ -7,6 +7,36 @@
 
 namespace ph {
 
+// Render samples only. Keep the raw orientation history independent of the
+// projected cursor. Only the component sustained over two intervals can lead.
+struct ControllerAim {
+    Quat last{};
+    Vec3 step{};
+    int64_t stamp = 0;
+    uint32_t origin = 0;
+    Quat project(Quat q, int64_t now, uint32_t recenter, int64_t period, int64_t lead) {
+        int64_t dt = now - stamp;
+        bool continuous = stamp && origin == recenter && dt > 0 && dt <= period * 3 / 2;
+        Quat delta = last.conj() * q;
+        stamp = now;
+        last = q;
+        origin = recenter;
+        if (delta.w < 0) delta = {-delta.x,-delta.y,-delta.z,-delta.w};
+        Vec3 axis{delta.x,delta.y,delta.z};
+        float angle = 2.f * std::atan2(axis.len(), delta.w);
+        if (!continuous || axis.len2() <= 1e-14f || !(angle > 0 && angle <= 15.f * DEG2RAD)) {
+            step = {};
+            return q;
+        }
+        Vec3 dir = axis.normalized();
+        float rate = angle / dt;
+        float common = std::min(rate, step.dot(dir));
+        step = dir * rate;
+        if (common <= 0 || lead <= 0) return q;
+        return (q * Quat::fromAxisAngle(dir, common * std::min(dt, lead))).normalized();
+    }
+};
+
 // Monotonic-clock state machine for external PULSAR 6DoF head & dual-hand poses (P0-B + P0-C).
 // Uses host CLOCK_MONOTONIC exclusively for expiry (immune to frame rate drops, dt clamping,
 // surface pauses, and device clock restarts), while keeping device timestamps separate for diagnostics.
@@ -117,11 +147,16 @@ struct ExternalPoseState {
         return (nowNs - lastHostNs) < kTimeoutNs;
     }
 
+    Quat inverseHeading() const {
+        const Vec3 f = headRawQ.rotate({0,0,-1});
+        return Quat::fromAxisAngle({0,1,0}, std::atan2(f.x,-f.z));
+    }
+
     void feedHead(int64_t nowNs, int64_t deviceNs, const Quat& rawQ, const Vec3& rawP) {
         headRawQ = rawQ.normalized();
         if (!headEver) {
-            // Establish room origin once per active external session; transient timeouts do NOT wipe it.
-            recenterQ = headRawQ.conj();
+            // The bridge publishes a gravity-aligned Y-up room for head and hands.
+            recenterQ = inverseHeading();
             recenterP = rawP;
             headEver = true;
             recenterSeq++;
@@ -129,6 +164,10 @@ struct ExternalPoseState {
         headRawP = rawP;
         headDeviceNs = deviceNs;
         headLastHostNs = nowNs;
+        if (recenterPending) {
+            recenterPending = false;
+            recenter();
+        }
         headPoseSeq++;
     }
 
@@ -158,15 +197,22 @@ struct ExternalPoseState {
         }
     }
 
+    bool recenterPending = false;
+    void requestRecenter() {
+        recenterPending = headEver;
+    }
+
     void recenter() {
         if (headEver) {
-            recenterQ = headRawQ.conj();
-            recenterP = headRawP;
+            recenterQ = inverseHeading();
+            recenterP.x = headRawP.x;
+            recenterP.z = headRawP.z;
             recenterSeq++;
         }
     }
 
     void endSession() {
+        recenterPending = false;
         headEver = false;
         headLastHostNs = 0;
         headDeviceNs = 0;

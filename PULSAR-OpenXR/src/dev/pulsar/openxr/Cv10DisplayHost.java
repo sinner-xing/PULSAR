@@ -4,8 +4,16 @@ import android.app.Activity;
 import android.app.Application;
 import android.app.Presentation;
 import android.content.Context;
-import android.content.pm.PackageInfo;
-import android.content.pm.PackageManager;
+import dev.pulsar.link.Control;
+import java.io.IOException;
+import java.io.DataInputStream;
+import android.os.ParcelFileDescriptor;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.ErrnoException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import static dev.pulsar.link.Control.*;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -20,11 +28,7 @@ import android.view.SurfaceView;
 import android.view.Window;
 import android.view.WindowManager;
 
-import java.net.DatagramSocket;
-import java.net.InetAddress;
 import java.util.Locale;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 
 /**
  * Hosted inside the OpenXR client process by libopenxr_pulsar.so.
@@ -35,9 +39,6 @@ import java.util.concurrent.TimeUnit;
  * Strictly selects a CV10-compatible external display (never treats an arbitrary
  * secondary display as CV10 and never substitutes fabricated dimensions/refresh).
  * Tracks requested vs actual display mode separately and propagates fatal errors.
- *
- * Also exposes probeClientEnvironment() for the XR-02 independent INTERNET /
- * loopback UDP bind investigation (uses ephemeral port 0, never touches 28082).
  */
 public final class Cv10DisplayHost {
     private static final String TAG = "PulsarOpenXR";
@@ -48,7 +49,6 @@ public final class Cv10DisplayHost {
     private final DisplayManager displayManager;
 
     volatile boolean detached = false;
-    private volatile boolean attachAborted = false;
     private volatile boolean activityResumed = false;
     private volatile boolean activityStopping = false;
     private volatile boolean activityDestroyed = false;
@@ -82,7 +82,7 @@ public final class Cv10DisplayHost {
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
         @Override public void onDisplayAdded(int displayId) {
             Log.i(TAG, "[DISPLAY] onDisplayAdded id=" + displayId);
-            if (!detached && !activityStopping && !activityDestroyed) {
+            if (granted && !detached && !activityStopping && !activityDestroyed) {
                 ensurePresentationOnMain();
             }
         }
@@ -131,25 +131,27 @@ public final class Cv10DisplayHost {
                     Log.i(TAG, "[XR-02] Client Activity onResume pkg=" + a.getPackageName());
                     activityResumed = true;
                     activityStopping = false;
-                    if (!detached) {
-                        ensurePresentationOnMain();
-                    }
+                    if (detached || !fatalError.isEmpty()) return;
+                    if (control == null) {
+                        requestControl();
+                    } else if (granted) ensurePresentationOnMain();
                 }
                 @Override public void onActivityPaused(Activity a) {
                     if (a != activity) return;
                     Log.i(TAG, "[XR-02] Client Activity onPause finishing=" + a.isFinishing());
                     activityResumed = false;
-                    if (a.isFinishing()) {
-                        activityStopping = true;
-                        dismissPresentationOnMain();
-                    }
+                    // A second XR activity can resume before the old one reaches
+                    // onStop. End display/pose ownership before that handoff.
+                    if (a.isFinishing()) activityStopping = true;
+                    releaseOnMain();
                 }
                 @Override public void onActivityStopped(Activity a) {
                     if (a != activity) return;
                     Log.i(TAG, "[XR-02] Client Activity onStop finishing=" + a.isFinishing());
                     activityResumed = false;
                     activityStopping = true;
-                    dismissPresentationOnMain();
+                    // A client can keep its XrSession in IDLE for the whole background period.
+                    releaseOnMain();
                 }
                 @Override public void onActivitySaveInstanceState(Activity a, Bundle outState) {}
                 @Override public void onActivityDestroyed(Activity a) {
@@ -158,7 +160,7 @@ public final class Cv10DisplayHost {
                     activityResumed = false;
                     activityStopping = true;
                     activityDestroyed = true;
-                    dismissPresentationOnMain();
+                    releaseOnMain();
                     unregisterListenersOnMain();
                 }
             };
@@ -184,139 +186,204 @@ public final class Cv10DisplayHost {
         Log.e(TAG, "[DISPLAY] FATAL: " + fatalError);
     }
 
-    /**
-     * Independent XR-02 investigation helper (does NOT modify client permissions
-     * and does NOT bind port 28082).
-     */
     public static String probeClientEnvironment(Activity activity) {
-        String pkg = activity.getPackageName();
-        String procName = Build.VERSION.SDK_INT >= 28 ? Application.getProcessName() : "unknown";
-        int pid = Process.myPid();
-        int uid = Process.myUid();
-
-        boolean internetGranted = activity.checkSelfPermission("android.permission.INTERNET")
-                == PackageManager.PERMISSION_GRANTED;
-        boolean internetDeclared = false;
-        try {
-            PackageInfo pi = activity.getPackageManager().getPackageInfo(
-                    pkg, PackageManager.GET_PERMISSIONS);
-            if (pi.requestedPermissions != null) {
-                for (String perm : pi.requestedPermissions) {
-                    if ("android.permission.INTERNET".equals(perm)) {
-                        internetDeclared = true;
-                        break;
-                    }
-                }
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "[PROBE] getPackageInfo failed: " + t, t);
-        }
-
-        String udpResult;
-        DatagramSocket sock = null;
-        try {
-            sock = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
-            int port = sock.getLocalPort();
-            udpResult = "OK(ephemeral_port=" + port + ")";
-        } catch (Throwable t) {
-            udpResult = "FAIL(" + t.getClass().getSimpleName() + ": " + t.getMessage() + ")";
-        } finally {
-            if (sock != null) {
-                try {
-                    sock.close();
-                } catch (Throwable t) {
-                    Log.w(TAG, "[PROBE] sock.close() failed: " + t, t);
-                }
-            }
-        }
-
-        String summary = String.format(Locale.ROOT,
-                "pkg=%s proc=%s pid=%d uid=%d internetDeclared=%s internetGranted=%s loopbackUdpBind=%s",
-                pkg, procName, pid, uid, internetDeclared, internetGranted, udpResult);
-        Log.i(TAG, "[PROBE] " + summary);
+        String pkg=activity.getPackageName();
+        String summary="pkg="+pkg+" pid="+Process.myPid()+" uid="+Process.myUid()+" transport=local";
+        // Check the actual caller UID without requesting input or disturbing Home.
+        Handler main=new Handler(Looper.getMainLooper());
+        main.post(()->{
+            Control[] probe=new Control[1];
+            Runnable timeout=()->{
+                Log.e(TAG,"[PROBE] control timeout "+pkg);
+                probe[0].close();
+            };
+            probe[0]=new Control(activity.getApplicationContext(),main.getLooper(),(event,id,mode,detail)->{
+                main.removeCallbacks(timeout);
+                Log.i(TAG,"[PROBE] control "+pkg+" event="+event+" "+detail);
+                probe[0].close();
+            },STATUS,0);
+            main.postDelayed(timeout,TIMEOUT_MS);
+            probe[0].bind(runtimePackage());
+        });
         return summary;
     }
 
-    public void attach() {
-        detached = false;
-        attachAborted = false;
-        fatalError = (displayManager == null) ? "DisplayManager service unavailable" : "";
-        if (displayManager == null) {
-            return;
+    private static native String runtimePackage();
+    private static native void receivePose(byte[] packet,long hostNs);
+    private volatile int handoff,boundary;
+    private volatile boolean granted,releaseFailed;
+    private volatile Control control;
+    private boolean waitingSurface;
+    private final Runnable timeout=()->{
+        if(!detached && !granted && control!=null){
+            setFatalError("PULSAR timeout during XR handoff");
+            releaseOnMain();
         }
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            registerAndShowOnMain();
-            return;
+    };
+    private void requestControl(){
+        Log.i(TAG,"PULSAR request package="+activity.getPackageName()+" uid="+android.os.Process.myUid());
+        control=new Control(activity,Looper.getMainLooper(),this::event,REQUEST,CONTROLLER);
+        mainHandler.postDelayed(timeout,TIMEOUT_MS);
+        control.bind(runtimePackage());
+    }
+
+    private ParcelFileDescriptor poses;
+    private DataInputStream poseInput;
+    private Thread receiver;
+
+    private void event(int what,int id,int value,String detail){
+        if(detached)return;
+        switch(what){
+            case PENDING: handoff=id;break;
+            case PREPARE:
+                if(id!=handoff)return;
+                waitingSurface=true;
+                ensurePresentationOnMain();
+                if(!fatalError.isEmpty())releaseOnMain();
+                break;
+            case ACTIVE:
+                synchronized(this){
+                    if(detached || id!=handoff || granted)return;
+                    poses=control.takePoseChannel();
+                    if(poses==null){
+                        setFatalError("Missing PLSR channel");
+                        releaseOnMain();
+                        return;
+                    }
+                    poseInput=new DataInputStream(new ParcelFileDescriptor.AutoCloseInputStream(poses));
+                    boundary=value;
+                    receivePose(null,0);
+                    granted=true;
+                    receiver=new Thread(this::receive,"PulsarXR-Rx");
+                    receiver.start();
+                    mainHandler.removeCallbacks(timeout);
+                }
+                break;
+            case OFF:
+                // No active source yet. Leave the session unfocused so onResume
+                // can acquire the channel after the user starts tracking.
+                Log.w(TAG,"[XR-02] Waiting for tracking: "+detail);
+                releaseOnMain();
+                break;
+            case ERROR: case STOPPED:
+                setFatalError("PULSAR "+detail);
+                releaseOnMain();
+                break;
         }
-        if (activityStopping || activityDestroyed) {
-            mainHandler.post(this::registerAndShowOnMain);
-            return;
-        }
-        final CountDownLatch latch = new CountDownLatch(1);
-        mainHandler.post(() -> {
-            try {
-                registerAndShowOnMain();
-            } finally {
-                latch.countDown();
+    }
+    private void receive(){
+        // UNIX stream reads can split or coalesce writes. Deliver one complete
+        // PLSR v1 packet to the tracker per call, including both input blocks.
+        byte[] buf=new byte[152];
+        ByteBuffer header=ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN);
+        int next=boundary;
+        try{
+            while(granted){
+                poseInput.readFully(buf);
+                if(!granted)break;
+                if(header.getInt(0)!=0x52534c50 || header.getShort(4)!=1)
+                    throw new IOException("Invalid PLSR header");
+                int seq=header.getInt(8);
+                if(seq-next<0)continue;
+                if(next==boundary)Log.i(TAG,"[XR-02] First local PLSR frame id="+handoff+" seq="+seq);
+                next=seq+1;
+                receivePose(buf,System.nanoTime());
             }
-        });
-        try {
-            if (!latch.await(1000, TimeUnit.MILLISECONDS)) {
-                attachAborted = true;
-                setFatalError("attach() timed out waiting for main thread (1000ms)");
-                mainHandler.post(() -> {
-                    dismissPresentationOnMain();
-                    unregisterListenersOnMain();
+        }catch(IOException e){
+            if(granted){
+                Thread failed=Thread.currentThread();
+                mainHandler.post(()->{
+                    if(receiver!=failed || !granted)return;
+                    setFatalError("PLSR channel "+e);
+                    releaseOnMain();
                 });
             }
-        } catch (InterruptedException ie) {
-            Thread.currentThread().interrupt();
-            attachAborted = true;
-            setFatalError("attach() interrupted while waiting for main thread");
-            mainHandler.post(() -> {
-                dismissPresentationOnMain();
-                unregisterListenersOnMain();
-            });
+        }finally{receivePose(null,0);}
+    }
+    public boolean startTracking(){
+        // NativeActivity can wait for the XR worker to process APP_CMD_START.
+        // Never block xrCreateSession waiting for a callback on that main thread.
+        return mainHandler.post(()->{
+            if(detached)return;
+            registerListenersOnMain();
+            if(activityResumed && !activityStopping && !activityDestroyed && control==null)requestControl();
+        });
+    }
+    public void attach() {
+        detached=false;
+        android.app.ActivityManager.RunningAppProcessInfo process=new android.app.ActivityManager.RunningAppProcessInfo();
+        android.app.ActivityManager.getMyMemoryState(process);
+        if(process.importance!=android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND ||
+                !activityResumed || activityStopping || activityDestroyed ||
+                displayManager==null || findCv10ExternalDisplay()==null){
+            setFatalError("XR handoff requires a foreground activity and CV10 display");
+            return;
+        }
+    }
+
+    private synchronized boolean stopReceiver(){
+        granted=false;
+        if(poses!=null){
+            // Wake a blocking read before joining, even while the writer is idle.
+            try{Os.shutdown(poses.getFileDescriptor(),OsConstants.SHUT_RD);}
+            catch(ErrnoException e){
+                setFatalError("PLSR shutdown "+e);
+                releaseFailed=true;
+                return false;
+            }
+        }
+        if(receiver!=null){
+            try{receiver.join();}
+            catch(InterruptedException e){
+                Thread.currentThread().interrupt();
+                releaseFailed=true;
+                setFatalError("PLSR receiver join interrupted");
+                return false;
+            }
+        }
+        receiver=null;
+        if(poseInput!=null){
+            try{poseInput.close();}
+            catch(IOException e){
+                setFatalError("PLSR close "+e);
+                releaseFailed=true;
+                return false;
+            }
+            poseInput=null;
+            poses=null;
+        }
+        return true;
+    }
+
+    private void releaseOnMain(){
+        mainHandler.removeCallbacks(timeout);
+        waitingSurface=false;
+        if(!stopReceiver())return;
+        dismissPresentationOnMain();
+        Control previous=control;
+        control=null;
+        int id=handoff;
+        handoff=0;
+        if(previous!=null){
+            if(!releaseFailed && id!=0 && previous.isConnected())previous.send(RELEASED,id,0);
+            previous.close();
         }
     }
 
     public void detach() {
-        detached = true;
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            dismissPresentationOnMain();
+        if(detached)return;
+        detached=true;
+        stopReceiver();
+        Runnable finish=()->{
+            releaseOnMain();
             unregisterListenersOnMain();
-            return;
-        }
-        // CRITICAL DEADLOCK PREVENTION:
-        // Never block waiting on main thread if the Activity is already stopping/destroyed.
-        if (activityStopping || activityDestroyed) {
-            mainHandler.post(() -> {
-                dismissPresentationOnMain();
-                unregisterListenersOnMain();
-            });
-            return;
-        }
-        final CountDownLatch latch = new CountDownLatch(1);
-        mainHandler.post(() -> {
-            try {
-                dismissPresentationOnMain();
-                unregisterListenersOnMain();
-            } finally {
-                latch.countDown();
-            }
-        });
-        try {
-            if (!latch.await(250, TimeUnit.MILLISECONDS)) {
-                Log.w(TAG, "[DISPLAY] detach() timed out after 250ms; cleanup posted async");
-            }
-        } catch (InterruptedException ie) {
-            Thread.currentThread().interrupt();
-            Log.w(TAG, "[DISPLAY] detach() interrupted", ie);
-        }
+        };
+        if(Looper.myLooper()==Looper.getMainLooper())finish.run();
+        else mainHandler.post(finish);
     }
 
-    private void registerAndShowOnMain() {
-        if (detached || attachAborted) {
+    private void registerListenersOnMain() {
+        if (detached) {
             dismissPresentationOnMain();
             unregisterListenersOnMain();
             return;
@@ -329,16 +396,6 @@ public final class Cv10DisplayHost {
             if (displayManager != null) {
                 displayManager.registerDisplayListener(displayListener, mainHandler);
             }
-        }
-        if (!detached && !attachAborted && !activityStopping && !activityDestroyed) {
-            ensurePresentationOnMain();
-            if (!fatalError.isEmpty()) {
-                dismissPresentationOnMain();
-                unregisterListenersOnMain();
-            }
-        } else if (detached || attachAborted) {
-            dismissPresentationOnMain();
-            unregisterListenersOnMain();
         }
     }
 
@@ -490,6 +547,29 @@ public final class Cv10DisplayHost {
         }
     }
 
+    private int requestedInternalMode, previousInternalMode;
+
+    // SurfaceFlinger can pace the external Presentation on the activity display.
+    private void matchActivityRefresh(float hz) {
+        Window window = activity.getWindow();
+        Display display = window.getDecorView().getDisplay();
+        if (display == null || display.getDisplayId() != Display.DEFAULT_DISPLAY) return;
+        Display.Mode current = display.getMode();
+        for (Display.Mode mode : display.getSupportedModes()) {
+            if (mode.getPhysicalWidth() != current.getPhysicalWidth() ||
+                    mode.getPhysicalHeight() != current.getPhysicalHeight() ||
+                    Math.round(mode.getRefreshRate()) != Math.round(hz)) continue;
+            WindowManager.LayoutParams lp = window.getAttributes();
+            previousInternalMode = lp.preferredDisplayModeId;
+            requestedInternalMode = mode.getModeId();
+            lp.preferredDisplayModeId = requestedInternalMode;
+            window.setAttributes(lp);
+            Log.i(TAG, "[DISPLAY] Activity request " + requestedInternalMode + " @" + mode.getRefreshRate());
+            return;
+        }
+        Log.w(TAG, "[DISPLAY] No matching activity display mode @" + hz);
+    }
+
     private void ensurePresentationOnMain() {
         if (detached || activityStopping || activityDestroyed || activity.isFinishing() || activity.isDestroyed()) {
             return;
@@ -536,16 +616,28 @@ public final class Cv10DisplayHost {
             clearModeInfo();
             setFatalError("Presentation.show() failed: " + t.getClass().getSimpleName() + ": " + t.getMessage());
             Log.e(TAG, "[DISPLAY] Presentation.show() exception detail", t);
+            return;
         }
+        matchActivityRefresh(requestedHz);
     }
 
     private void dismissPresentationOnMain() {
+        if (requestedInternalMode != 0) {
+            Window window = activity.getWindow();
+            WindowManager.LayoutParams lp = window.getAttributes();
+            if (!activity.isDestroyed() && lp.preferredDisplayModeId == requestedInternalMode) {
+                lp.preferredDisplayModeId = previousInternalMode;
+                window.setAttributes(lp);
+            }
+            requestedInternalMode = 0;
+        }
         if (presentation != null) {
             Log.i(TAG, "[DISPLAY] Dismissing Presentation id=" + currentDisplayId);
             try {
                 presentation.dismiss();
             } catch (Throwable t) {
-                Log.w(TAG, "[DISPLAY] presentation.dismiss() warning: " + t, t);
+                releaseFailed=true;
+                setFatalError("Presentation.dismiss "+t);
             }
             presentation = null;
         }
@@ -658,6 +750,10 @@ public final class Cv10DisplayHost {
                 aHz = actualHz;
                 validSurf = (currentSurface != null);
             }
+            if(waitingSurface && !detached && hasValidSurface() && !activityStopping && control!=null){
+                waitingSurface=false;
+                control.send(READY,handoff,CONTROLLER);
+            }
             displaySummary = String.format(Locale.ROOT,
                     "id=%d reqMode=%d(%dx%d@%.2fHz) actualMode=%d(%dx%d@%.2fHz) surf=%dx%d",
                     currentDisplayId,
@@ -722,7 +818,7 @@ public final class Cv10DisplayHost {
     }
     public String getDisplaySummary() { return displaySummary; }
     public String getFatalError() { return fatalError; }
-    public boolean isActivityResumed() { return activityResumed; }
+    public boolean isActivityResumed() { return activityResumed && granted; }
     public boolean isActivityStopping() { return activityStopping; }
     public boolean isActivityDestroyed() { return activityDestroyed; }
 }

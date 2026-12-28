@@ -715,13 +715,38 @@ public final class CloudDriveClient {
         return h;
     }
 
+    // Both listing and resolving signed media URLs can return HTTP 200 with business code 117.
+    private static HttpResult guangyaPost(CloudAccountConfig acc, String url, String payload) throws IOException {
+        byte[] body = payload.getBytes(StandardCharsets.UTF_8);
+        synchronized (acc) {
+            HttpResult r = httpRequest("POST", url, body, withJsonContentType(guangyaHeaders(acc)));
+            if (r.code == 404 || parseJson(r.body).optInt("code",0) != 117) return r;
+            if (acc.renewGuangya == null)
+                throw new IOException("光鸭令牌无效 (117)，请在平板重新保存网页登录");
+            CloudAccountConfig next = acc.renewGuangya.renew(acc);
+            if (!acc.id.equals(next.id) || !acc.provider.equals(next.provider)
+                    || next.accessToken.isEmpty() || acc.accessToken.equals(next.accessToken))
+                throw new IOException("光鸭未取得本账号的新令牌 (117)");
+            HttpResult retry = httpRequest("POST", url, body, withJsonContentType(guangyaHeaders(next)));
+            int code = parseJson(retry.body).optInt("code",0);
+            if (code == 117) throw new IOException("光鸭续期后令牌仍无效 (117)，请重新登录");
+            if (retry.code >= 200 && retry.code < 300 && (code == 0 || code == 200)) {
+                acc.accessToken = next.accessToken;
+                acc.refreshToken = next.refreshToken;
+                acc.guangyaSubject = next.guangyaSubject;
+                acc.cookie = next.cookie;
+                acc.saveGuangya.accept(acc);
+            }
+            return retry;
+        }
+    }
+
     private static List<LanServerConfig.MediaItem> listGuangya(CloudAccountConfig acc, String parentId) throws IOException {
         requireBearer(acc, "光鸭云盘");
         String base = baseOr(CloudAccountConfig.PROVIDER_GUANGYA, "https://api.guangyapan.com");
         boolean isRoot = (parentId == null || parentId.isEmpty() || "/".equals(parentId)
             || "0".equals(parentId) || "root".equalsIgnoreCase(parentId));
         String pid = isRoot ? "" : parentId;
-        Map<String, String> h = withJsonContentType(guangyaHeaders(acc));
 
         String[] endpoints = {
             "/userres/v1/file/get_file_list",
@@ -746,7 +771,7 @@ public final class CloudDriveClient {
         for (String payload : payloads) {
             JSONObject root = null;
             for (int idx = 0; idx < endpoints.length; idx++) {
-                HttpResult r = httpRequest("POST", base + endpoints[idx], payload.getBytes(StandardCharsets.UTF_8), h);
+                HttpResult r = guangyaPost(acc, base + endpoints[idx], payload);
                 lastBody = r.body;
                 if (r.code == 404 && idx + 1 < endpoints.length) continue;
                 JSONObject obj = parseJson(r.body);
@@ -854,7 +879,6 @@ public final class CloudDriveClient {
         requireBearer(acc, "光鸭云盘");
         String base = baseOr(CloudAccountConfig.PROVIDER_GUANGYA, "https://api.guangyapan.com");
         String payload = "{\"fileId\":\"" + jsonEsc(item.path) + "\"}";
-        Map<String, String> h = guangyaHeaders(acc);
 
         String[] endpoints = {
             "/nd.bizuserres.s/v1/get_res_download_url",
@@ -863,8 +887,7 @@ public final class CloudDriveClient {
         String lastBody = "";
         JSONObject root = null;
         for (int idx = 0; idx < endpoints.length; idx++) {
-            HttpResult r = httpRequest("POST", base + endpoints[idx], payload.getBytes(StandardCharsets.UTF_8),
-                withJsonContentType(h));
+            HttpResult r = guangyaPost(acc, base + endpoints[idx], payload);
             lastBody = r.body;
             if (r.code == 404 && idx + 1 < endpoints.length) continue;
             JSONObject obj = parseJson(r.body);

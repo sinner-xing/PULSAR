@@ -43,6 +43,8 @@ struct PulsarInstance {
     uint64_t magic = kMagicInstance;
     bool extAndroidCreateInstance = false;
     bool extOpenGlEsEnable = false;
+    bool extGenericController = false;
+    bool extCylinder = false;
     bool graphicsRequirementsQueried = false;
     XrVersion requestedApiVersion = 0;
     std::string appName;
@@ -62,12 +64,11 @@ struct PulsarInstance {
     std::map<XrPath, std::string> idToPath;
     std::vector<struct PulsarActionSet*> actionSets;
     struct PulsarSession* activeSession = nullptr;
-    bool suggestedBindingsAny = false;
-    uint32_t suggestedProfileCount = 0;
-#ifdef PULSAR_HOST_TEST
-    std::map<struct PulsarAction*, std::vector<std::pair<XrPath, std::string>>> suggestedActionBindings;
-    XrPath lastSuggestedProfile = XR_NULL_PATH;
-#endif
+    struct SuggestedBinding {
+        XrPath profile;
+        std::string path;
+    };
+    std::map<struct PulsarAction*, std::vector<SuggestedBinding>> suggestedActionBindings;
 };
 
 struct PulsarActionSet {
@@ -143,6 +144,10 @@ struct PulsarSession {
     bool lifecycleStoppingHandled = false;
     bool outputFailedHandled = false;
     bool actionSetsAttached = false;
+    XrPath controllerProfile[2]{};
+    bool profileChangePending = false;
+    XrTime focusedSinceNs = 0;
+    XrEventDataReferenceSpaceChangePending pendingStageChange{};
     XrViewConfigurationType activeViewConfig = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
 
     std::deque<QueuedSessionState> stateQueue;
@@ -224,7 +229,6 @@ struct PulsarSession {
     // Compositor backend
     std::unique_ptr<ICompositor> compositor;
 
-#ifdef PULSAR_HOST_TEST
     struct SyncedHandInput {
         bool live = false;
         int32_t state = 0;
@@ -248,6 +252,19 @@ struct PulsarSession {
         bool changed = false;
         XrTime lastChangeTime = 0;
     };
+    struct SyncedFloatState {
+        bool valid = false;
+        float current = 0;
+        bool changed = false;
+        XrTime lastChangeTime = 0;
+        void update(bool active, float value, XrTime now) {
+            changed = valid && active && current != value;
+            if (!active) lastChangeTime = 0;
+            else if (!valid || changed) lastChangeTime = now;
+            valid = active;
+            current = active ? value : 0;
+        }
+    };
     struct SyncedVec2State {
         bool valid = false;
         XrVector2f current{0.0f, 0.0f};
@@ -264,8 +281,9 @@ struct PulsarSession {
     std::map<std::pair<PulsarAction*, int>, SyncedVec2State> syncedVec2States;
     std::map<PulsarAction*, SyncedBoolState> syncedCombinedBoolStates;
     std::map<PulsarAction*, SyncedVec2State> syncedCombinedVec2States;
+    std::map<std::pair<PulsarAction*, int>, SyncedFloatState> syncedFloatStates;
+    std::map<PulsarAction*, SyncedFloatState> syncedCombinedFloatStates;
     SyncedHandInput syncedHands[2]{};
-#endif
 };
 
 enum class FenceWaitResult {

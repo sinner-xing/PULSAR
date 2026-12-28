@@ -57,8 +57,8 @@ static void streamStereo(Session *s,Context *ctx,const uintptr_t *table,void *ob
     if (s->start) return;
     s->started=1;
     double last=0;
-    for (size_t f=0;f<total;f++) {
-        StereoFrame *frame=&frames[f];
+    for (size_t f=0;s->continuous || f<total;f++) {
+        StereoFrame *frame=&frames[f%total];
         if(s->await){
             if(!awaitStereo(s,(int)f))goto stop;
             prepareFrame(frame,frame->input,(uint32_t)f+1);
@@ -81,9 +81,13 @@ static void streamStereo(Session *s,Context *ctx,const uintptr_t *table,void *ob
         if (s->imagePush) goto failed;
         uint64_t pushed=s->trace?traceClock():0;
         s->images++;
-        // Pace by recorded image intervals, using the last interval for the final query.
+        // A bridge can query before it acquires the next A slot.
         size_t next=f+1<total?f+1:f;
-        if(s->await && f+1<total){
+        if(s->awaitQuery && (s->continuous || f+1<total)){
+            int ready=s->awaitQuery(s->source,frame->packet.ns);
+            if(ready==-1){s->manualEnd=1;goto stop;}
+            if(ready!=1){s->waitError=EIO;goto stop;}
+        } else if(s->await && (s->continuous || f+1<total)){
             if(!awaitStereo(s,(int)f+1))goto stop;
         } else s->waitError=waitFrame(frames[next].packet.ns-frames[next-1].packet.ns);
         if (s->waitError || __atomic_load_n(&ctx->unexpected,__ATOMIC_RELAXED)) goto stop;

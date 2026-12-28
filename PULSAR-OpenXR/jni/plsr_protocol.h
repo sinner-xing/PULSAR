@@ -183,10 +183,11 @@ inline PlsrDecodeError DecodePlsrV1(const uint8_t* data, size_t len, PlsrPacket&
 }
 
 inline float NormalizePlsrStickAxis(int16_t raw) {
-    const float v = static_cast<float>(raw) / 32767.0f;
-    if (v > 1.0f) return 1.0f;
-    if (v < -1.0f) return -1.0f;
-    return v;
+    // Match Home's measured Par-CG012 dead zone and full travel.
+    const int magnitude = raw < 0 ? -int(raw) : int(raw);
+    if (magnitude <= 240) return 0;
+    const float normalized = magnitude >= 1400 ? 1.0f : (magnitude - 240) / 1160.0f;
+    return raw < 0 ? -normalized : normalized;
 }
 
 }  // namespace pulsar_xr

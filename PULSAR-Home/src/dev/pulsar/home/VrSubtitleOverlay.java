@@ -29,6 +29,7 @@ public final class VrSubtitleOverlay {
     private String lastText = "";
     private float lastScale = -1f;
     private int lastColor = 0;
+    private int lastBgAlpha = -1;
     private boolean lastEnabled = false;
     private boolean dirty = true;
     private volatile boolean active = false;
@@ -52,20 +53,23 @@ public final class VrSubtitleOverlay {
     }
 
     /** Updates subtitle state and redraws the SurfaceTexture ONLY when text or style changes. */
-    public synchronized boolean updateAndDraw(boolean enabled, String text, float scale, int color) {
+    public synchronized boolean updateAndDraw(boolean enabled, String text, float scale, int color, int bgAlpha) {
         String clean = (enabled && text != null) ? text.trim() : "";
         boolean hasText = !clean.isEmpty();
         float clampedScale = Math.max(0.75f, Math.min(1.6f, scale));
         int effColor = (color != 0) ? color : 0xFFF6FAFF;
+        int effBgAlpha = Math.max(0, Math.min(255, bgAlpha));
 
         if (!dirty && enabled == lastEnabled && clean.equals(lastText)
-                && Math.abs(clampedScale - lastScale) < 0.001f && effColor == lastColor) {
+                && Math.abs(clampedScale - lastScale) < 0.001f && effColor == lastColor
+                && effBgAlpha == lastBgAlpha) {
             return false;
         }
         lastEnabled = enabled;
         lastText = clean;
         lastScale = clampedScale;
         lastColor = effColor;
+        lastBgAlpha = effBgAlpha;
         active = hasText;
 
         if (surface == null || !surface.isValid()) {
@@ -87,7 +91,7 @@ public final class VrSubtitleOverlay {
                 float sy = c.getHeight() / (float) H;
                 c.scale(sx > 0f ? sx : RETINA_SCALE, sy > 0f ? sy : RETINA_SCALE);
                 try {
-                    drawSubtitle(c, clean, clampedScale, effColor);
+                    drawSubtitle(c, clean, clampedScale, effColor, effBgAlpha);
                 } finally {
                     c.restore();
                 }
@@ -103,7 +107,7 @@ public final class VrSubtitleOverlay {
         }
     }
 
-    private void drawSubtitle(Canvas c, String text, float scale, int color) {
+    private void drawSubtitle(Canvas c, String text, float scale, int color, int bgAlpha) {
         float textSize = 31f * scale;
         pText.setTextSize(textSize);
         float maxLineW = W - 96f;
@@ -158,9 +162,11 @@ public final class VrSubtitleOverlay {
         float padX = 28f * scale;
         float halfW = Math.min(W * 0.5f - 20f, maxW * 0.5f + padX);
         float top = (H - boxH) * 0.5f;
-        RectF bg = new RectF(W * 0.5f - halfW, top, W * 0.5f + halfW, top + boxH);
-        pFill.setColor(0xB8060B14);
-        c.drawRoundRect(bg, 14f, 14f, pFill);
+        if (bgAlpha > 0) {
+            RectF bg = new RectF(W * 0.5f - halfW, top, W * 0.5f + halfW, top + boxH);
+            pFill.setColor((bgAlpha << 24) | 0x060B14);
+            c.drawRoundRect(bg, 14f, 14f, pFill);
+        }
 
         pText.setColor(color);
         Paint.FontMetrics fm = pText.getFontMetrics();

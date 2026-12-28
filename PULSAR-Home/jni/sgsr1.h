@@ -40,6 +40,7 @@ static constexpr const char* kSgsr1 = R"GLSL(
 vec3 sgsrLoad(vec2 p, vec2 lo, vec2 hi, vec2 texSize, mat4 texMat, bool wrapX) {
     if (wrapX) p.x = lo.x + mod(p.x - lo.x, max(1.0, hi.x - lo.x));
     vec2 uv = clamp(p, lo + 0.5, hi - 0.5) / texSize;
+    if (uEasuActive == 3) return texture(uEasuTex, (uv-uDirectUvCrop.xy)/uDirectUvCrop.zw).rgb;
     return texture(SR_SOURCE, (texMat * vec4(uv.x, 1.0 - uv.y, 0.0, 1.0)).xy).rgb;
 }
 

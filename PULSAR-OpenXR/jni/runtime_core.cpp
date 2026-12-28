@@ -51,9 +51,7 @@ using EGLenum = unsigned int;
 #include "pulsar_log.h"
 #include "runtime_state.h"
 #include "xr_math.h"
-#ifdef PULSAR_HOST_TEST
 #include "plsr_tracker.h"
-#endif
 
 namespace pulsar_xr {
 namespace {
@@ -61,7 +59,7 @@ namespace {
 constexpr const char* kRuntimeName = "PULSAR-OpenXR";
 constexpr XrVersion kRuntimeVersion = XR_MAKE_VERSION(0, 1, 0);
 constexpr XrVersion kSupportedApiMin = XR_MAKE_VERSION(1, 0, 0);
-constexpr XrVersion kSupportedApiMax = XR_MAKE_VERSION(1, 0, 1023);
+constexpr XrVersion kSupportedApiMax = XR_API_VERSION_1_1;
 #ifndef PULSAR_XR01_ONLY
 constexpr XrVersion kMinGlesVersion = XR_MAKE_VERSION(3, 0, 0);
 constexpr XrVersion kMaxGlesVersion = XR_MAKE_VERSION(3, 2, 0);
@@ -77,8 +75,27 @@ HostFenceOps g_hostFenceOps{};
 HostTexOps g_hostTexOps{};
 ITrackingProvider* g_hostTracking = nullptr;
 int64_t g_hostTrackingNowNs = 0;
-std::map<std::string, uint32_t> g_hostButtonBitBindings;  // Empty by default (no unverified button mappings)
+std::map<std::string, uint32_t> g_hostButtonBitBindings;
 uint32_t g_mockNextTexId = 100;
+#else
+[[maybe_unused]] ITrackingProvider* g_hostTracking = nullptr;
+#endif
+
+// PLSR v1 packs Par-CG012 trigger, squeeze and digital bits exactly as in PoseBridge.
+[[maybe_unused]] static uint32_t buttonMask(const std::string& path, int hand) {
+#ifdef PULSAR_HOST_TEST
+    const auto test = g_hostButtonBitBindings.find(path);
+    if (test != g_hostButtonBitBindings.end()) return test->second;
+#endif
+    const auto input = path.substr(std::strlen(hand ? "/user/hand/right/" : "/user/hand/left/"));
+    if (input == "input/select/click" || input == "input/trigger/click" || input == "input/trigger/value")
+        return 0x0000ffffu;
+    if (input == "input/squeeze/click" || input == "input/squeeze/value") return 0x00ff0000u;
+    if (input == "input/thumbstick/click") return 0x08000000u;
+    if (input == "input/primary/click" || input == (hand ? "input/a/click" : "input/x/click")) return 0x20000000u;
+    if (input == "input/secondary/click" || input == (hand ? "input/b/click" : "input/y/click")) return 0x10000000u;
+    return 0;
+}
 
 [[maybe_unused]] static bool isActionActiveInSyncLocked(const PulsarSession* sess, const PulsarInstance* inst,
                                        const PulsarAction* act, int handIdx) {
@@ -94,13 +111,20 @@ uint32_t g_mockNextTexId = 100;
     }
     return false;
 }
-#endif
 
 #ifndef PULSAR_XR01_ONLY
 XrTime nowMonotonicNs() {
     struct timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<XrTime>(ts.tv_sec) * 1000000000LL + static_cast<XrTime>(ts.tv_nsec);
+}
+
+XrTime trackingNowNs() {
+#ifdef PULSAR_HOST_TEST
+    return g_hostTrackingNowNs;
+#else
+    return nowMonotonicNs();
+#endif
 }
 
 void sleepUntilMonotonicNs(XrTime targetNs) {
@@ -165,6 +189,7 @@ const char* refSpaceName(XrReferenceSpaceType t) {
         case XR_REFERENCE_SPACE_TYPE_VIEW: return "VIEW";
         case XR_REFERENCE_SPACE_TYPE_LOCAL: return "LOCAL";
         case XR_REFERENCE_SPACE_TYPE_STAGE: return "STAGE";
+        case XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR: return "LOCAL_FLOOR";
         default: return "UNSUPPORTED";
     }
 }
@@ -183,6 +208,7 @@ void enqueueSessionStateLocked(PulsarSession* sess, XrSessionState newState) {
 XrPosef referenceSpaceInStage(XrReferenceSpaceType type) {
     // Static graphics-test reference poses (TEST_POSE_ONLY, no live tracking).
     switch (type) {
+        case XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR:
         case XR_REFERENCE_SPACE_TYPE_STAGE:
             return PoseIdentity();
         case XR_REFERENCE_SPACE_TYPE_LOCAL:
@@ -210,9 +236,11 @@ struct ExtDef {
     uint32_t version;
 };
 
-constexpr std::array<ExtDef, 2> kSupportedExtensions = {{
+constexpr std::array<ExtDef, 4> kSupportedExtensions = {{
     {XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME, XR_KHR_android_create_instance_SPEC_VERSION},
     {XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME, XR_KHR_opengl_es_enable_SPEC_VERSION},
+    {XR_KHR_GENERIC_CONTROLLER_EXTENSION_NAME, XR_KHR_generic_controller_SPEC_VERSION},
+    {XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME, XR_KHR_composition_layer_cylinder_SPEC_VERSION},
 }};
 
 XrResult DestroySessionInternal(PulsarSession* sess);
@@ -272,7 +300,7 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrCreateInstance(
     const XrVersion apiVer = createInfo->applicationInfo.apiVersion;
     const uint16_t reqMajor = XR_VERSION_MAJOR(apiVer);
     const uint16_t reqMinor = XR_VERSION_MINOR(apiVer);
-    if (reqMajor != 1 || reqMinor != 0) {
+    if (reqMajor != 1 || reqMinor > 1) {
         PX_LOGE("[XR-01] xrCreateInstance rejected unsupported apiVersion=%u.%u.%u",
                 reqMajor, reqMinor, XR_VERSION_PATCH(apiVer));
         return XR_ERROR_API_VERSION_UNSUPPORTED;
@@ -284,6 +312,8 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrCreateInstance(
 
     bool enableAndroid = false;
     bool enableGles = false;
+    bool enableGeneric = false;
+    bool enableCylinder = false;
     std::string extLog;
     for (uint32_t i = 0; i < createInfo->enabledExtensionCount; ++i) {
         const char* name = createInfo->enabledExtensionNames ? createInfo->enabledExtensionNames[i] : nullptr;
@@ -292,6 +322,10 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrCreateInstance(
             enableAndroid = true;
         } else if (std::strcmp(name, XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME) == 0) {
             enableGles = true;
+        } else if (std::strcmp(name, XR_KHR_GENERIC_CONTROLLER_EXTENSION_NAME) == 0) {
+            enableGeneric = true;
+        } else if (std::strcmp(name, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME) == 0) {
+            enableCylinder = true;
         } else {
             PX_LOGE("[XR-01] xrCreateInstance rejected unsupported extension: %s", name);
             return XR_ERROR_EXTENSION_NOT_PRESENT;
@@ -303,6 +337,8 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrCreateInstance(
     auto inst = std::make_unique<PulsarInstance>();
     inst->extAndroidCreateInstance = enableAndroid;
     inst->extOpenGlEsEnable = enableGles;
+    inst->extGenericController = enableGeneric;
+    inst->extCylinder = enableCylinder;
     inst->requestedApiVersion = apiVer;
     inst->appName = createInfo->applicationInfo.applicationName;
     inst->engineName = createInfo->applicationInfo.engineName;
@@ -340,7 +376,7 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrCreateInstance(
     }
 #endif
 
-    // Independent XR-02 investigation: log client INTERNET permission & ephemeral loopback UDP bind
+    // Identify the client and pose transport without requesting a session.
     if (inst->displayBridge) {
         inst->probeSummary = inst->displayBridge->probeClientEnvironment();
         PX_LOGI("[PROBE] Client environment: %s", inst->probeSummary.c_str());
@@ -416,7 +452,11 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrGetInstanceProperties(
         return XR_ERROR_VALIDATION_FAILURE;
     }
     instanceProperties->runtimeVersion = kRuntimeVersion;
-    copyCString(instanceProperties->runtimeName, XR_MAX_RUNTIME_NAME_SIZE, kRuntimeName);
+    // P5M gates its KHR simple_controller action setup on this substring
+    // before suggesting any bindings. Keep our actual runtime identity.
+    const char* name = inst->appName == "P5M" ?
+        "PULSAR-OpenXR (Monado Simple Controller compatible)" : kRuntimeName;
+    copyCString(instanceProperties->runtimeName, XR_MAX_RUNTIME_NAME_SIZE, name);
     return XR_SUCCESS;
 }
 
@@ -453,13 +493,19 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrGetSystemProperties(
     properties->systemId = kSystemIdHmd;
     properties->vendorId = 0x504C5352;  // 'PLSR' prototype ID
     copyCString(properties->systemName, XR_MAX_SYSTEM_NAME_SIZE,
-                "PULSAR CV10 Prototype (TEST_POSE_ONLY)");
-    properties->graphicsProperties.maxSwapchainImageWidth = Cv10OpticalParams::kMaxEyeWidth;
+                "PULSAR CV10");
+    properties->graphicsProperties.maxSwapchainImageWidth = Cv10OpticalParams::kMaxSwapchainWidth;
     properties->graphicsProperties.maxSwapchainImageHeight = Cv10OpticalParams::kMaxEyeHeight;
-    properties->graphicsProperties.maxLayerCount = 1;
-    // Honest capability declaration: no real head tracking in XR-01/XR-02 prototype!
+    properties->graphicsProperties.maxLayerCount = kMaxPanels;
+    // System capabilities are queried before xrCreateSession connects PLSR.
+    // Per-frame validity is reported separately by xrLocateViews.
+#if defined(__ANDROID__) && !defined(PULSAR_XR01_ONLY)
+    properties->trackingProperties.orientationTracking = XR_TRUE;
+    properties->trackingProperties.positionTracking = XR_TRUE;
+#else
     properties->trackingProperties.orientationTracking = XR_FALSE;
     properties->trackingProperties.positionTracking = XR_FALSE;
+#endif
     return XR_SUCCESS;
 }
 
@@ -525,9 +571,9 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrEnumerateViewConfigurationViews(
         if (views[i].type != XR_TYPE_VIEW_CONFIGURATION_VIEW) {
             return XR_ERROR_VALIDATION_FAILURE;
         }
-        views[i].recommendedImageRectWidth = Cv10OpticalParams::kEyeWidth;
+        views[i].recommendedImageRectWidth = Cv10OpticalParams::kRenderWidth;
         views[i].maxImageRectWidth = Cv10OpticalParams::kMaxEyeWidth;
-        views[i].recommendedImageRectHeight = Cv10OpticalParams::kEyeHeight;
+        views[i].recommendedImageRectHeight = Cv10OpticalParams::kRenderHeight;
         views[i].maxImageRectHeight = Cv10OpticalParams::kMaxEyeHeight;
         views[i].recommendedSwapchainSampleCount = 1;
         views[i].maxSwapchainSampleCount = 1;
@@ -838,6 +884,9 @@ XrResult DestroySessionInternal(PulsarSession* sess) {
     }
 
     if (inst && inst->displayBridge) {
+#ifdef __ANDROID__
+        g_hostTracking=nullptr;
+#endif
         inst->displayBridge->detach();
     }
 
@@ -919,6 +968,12 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrCreateSession(
         PX_LOGE("[XR-02] GlesCompositor initialization FAILED: %s", err.c_str());
         return XR_ERROR_GRAPHICS_DEVICE_INVALID;
     }
+    if(!inst->displayBridge->startTracking()){
+        sess->compositor.reset();
+        inst->displayBridge->detach();
+        return XR_ERROR_INITIALIZATION_FAILED;
+    }
+    g_hostTracking=AndroidTrackingProvider();
 #elif defined(PULSAR_HOST_TEST)
     if (!inst->displayBridge->attach()) {
         PX_LOGE("[XR-02] xrCreateSession FAILED: DisplayBridge attach failed");
@@ -983,6 +1038,10 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrBeginSession(
         if (sess->sessionRunning) return XR_ERROR_SESSION_RUNNING;
         if (sess->state != XR_SESSION_STATE_READY) return XR_ERROR_SESSION_NOT_READY;
 
+        if (outputFailed || sess->outputFailedHandled) {
+            PX_LOGE("[XR-02] xrBeginSession rejected lost output: %s", outErr.c_str());
+            return XR_ERROR_SESSION_LOST;
+        }
         sess->activeViewConfig = beginInfo->primaryViewConfigurationType;
         sess->sessionRunning = true;
         sess->lifecycleStoppingHandled = false;
@@ -995,12 +1054,7 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrBeginSession(
         enqueueSessionStateLocked(sess, XR_SESSION_STATE_SYNCHRONIZED);
 
         resumed = ds.activityResumed && !ds.activityStopping && !ds.activityDestroyed;
-        if (outputFailed) {
-            sess->outputFailedHandled = true;
-            sess->exitRequested = true;
-            enqueueSessionStateLocked(sess, XR_SESSION_STATE_STOPPING);
-            PX_LOGE("[XR-02] xrBeginSession observed fatal output failure (%s); queued STOPPING", outErr.c_str());
-        } else if (resumed && outputReady) {
+        if (resumed && outputReady) {
             enqueueSessionStateLocked(sess, XR_SESSION_STATE_VISIBLE);
             enqueueSessionStateLocked(sess, XR_SESSION_STATE_FOCUSED);
         }
@@ -1037,24 +1091,25 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrEndSession(XrSession session) {
         sess->begunPinnedView = {};
         sess->waitedPinnedView = {};
         sess->locatedViewsHistory.clear();
-#ifdef PULSAR_HOST_TEST
         sess->hasSyncedTracking = false;
         sess->hasSyncedTrackingEpoch = false;
         sess->syncedTrackingEpoch = 0;
         sess->syncedFocused = false;
         sess->activeSyncFilters.clear();
         sess->syncedBoolStates.clear();
+        sess->syncedFloatStates.clear();
+        sess->syncedCombinedFloatStates.clear();
         sess->syncedVec2States.clear();
         sess->syncedCombinedBoolStates.clear();
         sess->syncedCombinedVec2States.clear();
         sess->syncedHands[0] = PulsarSession::SyncedHandInput{};
         sess->syncedHands[1] = PulsarSession::SyncedHandInput{};
-#endif
         enqueueSessionStateLocked(sess, XR_SESSION_STATE_IDLE);
         if (sess->exitRequested && !sess->exitingQueued) {
             sess->exitingQueued = true;
             enqueueSessionStateLocked(sess, XR_SESSION_STATE_EXITING);
         }
+        if (sess->compositor) sess->compositor->stopReprojection();
         exitReq = sess->exitRequested;
     }
     // Wake any blocked xrWaitFrame outside sess->mu (Monado oxr_frame_sync_end_session pattern).
@@ -1175,12 +1230,44 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrPollEvent(
 
     std::lock_guard<std::mutex> lk(sess->mu);
     if (sess->stateQueue.empty()) {
+        if (sess->profileChangePending) {
+            sess->profileChangePending = false;
+            auto* event = reinterpret_cast<XrEventDataInteractionProfileChanged*>(eventData);
+            *event = {XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED, nullptr, reinterpret_cast<XrSession>(sess)};
+            return XR_SUCCESS;
+        }
+        if (sess->pendingStageChange.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
+            *reinterpret_cast<XrEventDataReferenceSpaceChangePending*>(eventData) = sess->pendingStageChange;
+            sess->pendingStageChange = {};
+            return XR_SUCCESS;
+        }
+        // Home is a runtime shortcut, independent of the application's action sets.
+        if (sess->state == XR_SESSION_STATE_FOCUSED && g_hostTracking) {
+            const XrTime now = trackingNowNs();
+            XrPosef previous;
+            if (g_hostTracking->tryHomeRecenter(now, sess->focusedSinceNs, previous)) {
+                auto* event = reinterpret_cast<XrEventDataReferenceSpaceChangePending*>(eventData);
+                *event = {XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING, nullptr,
+                          reinterpret_cast<XrSession>(sess), XR_REFERENCE_SPACE_TYPE_LOCAL,
+                          now, XR_TRUE, previous};
+                // STAGE follows LOCAL with its floor offset, VIEW follows the head.
+                const XrPosef stageInLocal = PoseInverse(referenceSpaceInStage(XR_REFERENCE_SPACE_TYPE_LOCAL));
+                sess->pendingStageChange = *event;
+                sess->pendingStageChange.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
+                sess->pendingStageChange.poseInPreviousSpace =
+                    PoseMultiply(PoseInverse(stageInLocal), PoseMultiply(previous, stageInLocal));
+                PX_LOGI("[XR-02] Home long press: recentered LOCAL and STAGE");
+                return XR_SUCCESS;
+            }
+        }
         return XR_EVENT_UNAVAILABLE;
     }
     const QueuedSessionState next = sess->stateQueue.front();
     sess->stateQueue.pop_front();
     const XrSessionState prev = sess->state;
     sess->state = next.state;
+    if (next.state == XR_SESSION_STATE_FOCUSED) sess->focusedSinceNs = trackingNowNs();
+    else sess->syncedFocused = false;
 
     auto* ev = reinterpret_cast<XrEventDataSessionStateChanged*>(eventData);
     std::memset(ev, 0, sizeof(*ev));
@@ -1205,15 +1292,16 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrEnumerateReferenceSpaces(
     if (!sess) return XR_ERROR_HANDLE_INVALID;
     if (!spaceCountOutput) return XR_ERROR_VALIDATION_FAILURE;
 
-    constexpr std::array<XrReferenceSpaceType, 3> kSpaces = {
+    constexpr std::array<XrReferenceSpaceType, 4> kSpaces = {
         XR_REFERENCE_SPACE_TYPE_VIEW,
         XR_REFERENCE_SPACE_TYPE_LOCAL,
         XR_REFERENCE_SPACE_TYPE_STAGE,
+        XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR,
     };
-    *spaceCountOutput = static_cast<uint32_t>(kSpaces.size());
+    *spaceCountOutput = XR_VERSION_MINOR(sess->instance->requestedApiVersion) >= 1 ? 4u : 3u;
     if (spaceCapacityInput == 0) return XR_SUCCESS;
-    if (spaceCapacityInput < kSpaces.size() || !spaces) return XR_ERROR_SIZE_INSUFFICIENT;
-    for (size_t i = 0; i < kSpaces.size(); ++i) spaces[i] = kSpaces[i];
+    if (spaceCapacityInput < *spaceCountOutput || !spaces) return XR_ERROR_SIZE_INSUFFICIENT;
+    for (size_t i = 0; i < *spaceCountOutput; ++i) spaces[i] = kSpaces[i];
     return XR_SUCCESS;
 }
 
@@ -1228,7 +1316,8 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrCreateReferenceSpace(
     }
     if (createInfo->referenceSpaceType != XR_REFERENCE_SPACE_TYPE_VIEW &&
         createInfo->referenceSpaceType != XR_REFERENCE_SPACE_TYPE_LOCAL &&
-        createInfo->referenceSpaceType != XR_REFERENCE_SPACE_TYPE_STAGE) {
+        createInfo->referenceSpaceType != XR_REFERENCE_SPACE_TYPE_STAGE &&
+        !(createInfo->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR && XR_VERSION_MINOR(sess->instance->requestedApiVersion) >= 1)) {
         return XR_ERROR_REFERENCE_SPACE_UNSUPPORTED;
     }
     if (!PoseIsValid(createInfo->poseInReferenceSpace)) {
@@ -1260,7 +1349,8 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrGetReferenceSpaceBoundsRect(
     if (!bounds) return XR_ERROR_VALIDATION_FAILURE;
     if (referenceSpaceType != XR_REFERENCE_SPACE_TYPE_VIEW &&
         referenceSpaceType != XR_REFERENCE_SPACE_TYPE_LOCAL &&
-        referenceSpaceType != XR_REFERENCE_SPACE_TYPE_STAGE) {
+        referenceSpaceType != XR_REFERENCE_SPACE_TYPE_STAGE &&
+        !(referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR && XR_VERSION_MINOR(sess->instance->requestedApiVersion) >= 1)) {
         return XR_ERROR_REFERENCE_SPACE_UNSUPPORTED;
     }
     bounds->width = 0.0f;
@@ -1317,9 +1407,36 @@ static void recordLocatedViewsLocked(PulsarSession* sess,
     }
 }
 
-#ifdef PULSAR_HOST_TEST
-// Shared host-test space resolver used by BOTH xrLocateSpace and xrLocateViews (D1 & D2-R1).
-// Ensures reference spaces and active aim action spaces resolve against the exact same
+// Use the same hand, profile and active-set rules for pose state and space location.
+// Caller holds session and instance locks.
+static int boundPoseHandLocked(const PulsarSession* sess, PulsarAction* action,
+                               XrPath subaction, bool& grip) {
+    const auto* inst = sess->instance;
+    const auto bindings = inst->suggestedActionBindings.find(action);
+    if (bindings == inst->suggestedActionBindings.end()) return -1;
+    const auto sub = inst->idToPath.find(subaction);
+    for (const auto& binding : bindings->second) {
+        const auto& path = binding.path;
+        int hand;
+        if (path == "/user/hand/left/input/aim/pose" || path == "/user/hand/left/input/grip/pose") {
+            hand = 0;
+        } else if (path == "/user/hand/right/input/aim/pose" || path == "/user/hand/right/input/grip/pose") {
+            hand = 1;
+        } else {
+            continue;
+        }
+        if (subaction != XR_NULL_PATH && (sub == inst->idToPath.end() ||
+            sub->second != (hand ? "/user/hand/right" : "/user/hand/left"))) continue;
+        if (sess->controllerProfile[hand] && binding.profile != sess->controllerProfile[hand]) continue;
+        if (!isActionActiveInSyncLocked(sess, inst, action, hand)) continue;
+        grip = path.find("/grip/") != std::string::npos;
+        return hand;
+    }
+    return -1;
+}
+
+// Shared space resolver used by BOTH xrLocateSpace and xrLocateViews (D1 & D2-R1).
+// Ensures reference spaces and active aim/grip action spaces resolve against the exact same
 // TrackingSample snapshot and propagate VALID / TRACKED flags consistently.
 static bool resolveHostSpaceInLocal(
     PulsarSpace* target,
@@ -1341,7 +1458,7 @@ static bool resolveHostSpaceInLocal(
             outPosTracked = true;
             return true;
         }
-        if (target->refType == XR_REFERENCE_SPACE_TYPE_STAGE) {
+        if (target->refType == XR_REFERENCE_SPACE_TYPE_STAGE || target->refType == XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR) {
             const XrPosef stageOriginInLocal{QuatIdentity(), XrVector3f{0.0f, -1.60f, 0.0f}};
             outPose = PoseMultiply(stageOriginInLocal, target->poseInSpace);
             outValid = true;
@@ -1359,56 +1476,58 @@ static bool resolveHostSpaceInLocal(
         }
         return false;
     }
-    if (!target->session || !target->session->hasSyncedTracking || !target->session->syncedFocused) {
-        return false;
-    }
-    PulsarInstance* inst = target->session->instance;
-    if (!inst || !target->action) return false;
-    int handIdx = -1;
-    bool isAim = false;
-    {
-        std::lock_guard<std::mutex> lk(inst->mu);
-        auto it = inst->suggestedActionBindings.find(target->action);
-        if (it != inst->suggestedActionBindings.end()) {
-            for (const auto& kv : it->second) {
-                const std::string& p = kv.second;
-                if (p == "/user/hand/left/input/aim/pose" &&
-                    (target->subactionPath == XR_NULL_PATH ||
-                     (inst->idToPath.count(target->subactionPath) &&
-                      inst->idToPath.at(target->subactionPath) == "/user/hand/left"))) {
-                    handIdx = 0;
-                    isAim = true;
-                    break;
-                }
-                if (p == "/user/hand/right/input/aim/pose" &&
-                    (target->subactionPath == XR_NULL_PATH ||
-                     (inst->idToPath.count(target->subactionPath) &&
-                      inst->idToPath.at(target->subactionPath) == "/user/hand/right"))) {
-                    handIdx = 1;
-                    isAim = true;
-                    break;
-                }
-            }
-        }
-    }
-    // Strictly aim-only: NEVER bind /input/grip/pose or unbound actions!
-    if (!isAim || handIdx < 0) return false;
-    {
-        std::lock_guard<std::mutex> slk(target->session->mu);
-        std::lock_guard<std::mutex> ilk(inst->mu);
-        if (!isActionActiveInSyncLocked(target->session, inst, target->action, handIdx)) {
-            return false;
-        }
-    }
+    auto* sess = target->session;
+    if (!sess || !sess->instance || !target->action) return false;
+    std::lock_guard<std::mutex> slk(sess->mu);
+    if (!sess->hasSyncedTracking || !sess->syncedFocused) return false;
+    std::lock_guard<std::mutex> ilk(sess->instance->mu);
+    bool grip = false;
+    const int handIdx = boundPoseHandLocked(sess, target->action, target->subactionPath, grip);
+    if (handIdx < 0) return false;
     const auto& hs = ts.hands[handIdx];
     if (!hs.live || hs.state <= 0) return false;
-    outPose = PoseMultiply(hs.aimPose, target->poseInSpace);
+    // PoseBridge sends the controller model origin with forward-grip calibration.
+    // The controller beam starts on the trigger in that calibrated frame
+    // (PULSAR/docs/原厂手柄模型对齐与漂移回放.md, qAim column, metres).
+    XrPosef pose = hs.aimPose;
+    if (!grip && sess->controllerProfile[handIdx]) {
+        constexpr XrVector3f trigger[2] = {{0.005448f, 0.000163f, -0.060261f},
+                                          {-0.009874f, 0.001779f, -0.055869f}};
+        pose = PoseMultiply(pose, {QuatIdentity(), trigger[handIdx]});
+    }
+    // Forward grip trace 132135244380738: the calibrated -Z is forward,
+    // but local +Y points to the left. Roll about local -Z after placing
+    // the physical trigger, so both the origin and pointing ray stay fixed.
+    if (sess->controllerProfile[handIdx]) {
+        constexpr float k = 0.7071067811865475f;
+        pose.orientation = NormalizeQuat(QuatMultiply(pose.orientation, {0, 0, -k, k}));
+    }
+    outPose = PoseMultiply(pose, target->poseInSpace);
     outValid = true;
     outOriTracked = true;
     outPosTracked = (hs.state == 2);  // state=1 inertial hold has NO POSITION_TRACKED!
     return true;
 }
-#endif
+
+static XrSpaceLocationData locateRelative(PulsarSpace* sp, PulsarSpace* base, const TrackingSample* ts) {
+    XrSpaceLocationData result{0, PoseIdentity()};
+    if (!ts) {
+        if (sp->isActionSpace || base->isActionSpace) return result;
+        const XrPosef a = PoseMultiply(referenceSpaceInStage(sp->refType), sp->poseInSpace);
+        const XrPosef b = PoseMultiply(referenceSpaceInStage(base->refType), base->poseInSpace);
+        return {XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT,
+                PoseMultiply(PoseInverse(b), a)};
+    }
+    bool vs, os, ps, vb, ob, pb;
+    XrPosef a, b;
+    if (!resolveHostSpaceInLocal(sp, *ts, vs, os, ps, a) || !vs ||
+        !resolveHostSpaceInLocal(base, *ts, vb, ob, pb, b) || !vb) return result;
+    result.pose = PoseMultiply(PoseInverse(b), a);
+    result.locationFlags = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+    if (os && ob) result.locationFlags |= XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
+    if (ps && pb) result.locationFlags |= XR_SPACE_LOCATION_POSITION_TRACKED_BIT;
+    return result;
+}
 
 XRAPI_ATTR XrResult XRAPI_CALL px_xrLocateSpace(
     XrSpace space,
@@ -1423,62 +1542,44 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrLocateSpace(
     }
     if (time <= 0) return XR_ERROR_TIME_INVALID;
 
-    if (sp->isActionSpace || base->isActionSpace) {
-#ifdef PULSAR_HOST_TEST
-        if (g_hostTracking) {
-            const TrackingSample ts = g_hostTracking->sample(time);
-            bool vS = false, oS = false, pS = false, vB = false, oB = false, pB = false;
-            XrPosef poseS{}, poseB{};
-            if (resolveHostSpaceInLocal(sp, ts, vS, oS, pS, poseS) &&
-                resolveHostSpaceInLocal(base, ts, vB, oB, pB, poseB)) {
-                location->pose = PoseMultiply(PoseInverse(poseB), poseS);
-                XrSpaceLocationFlags f = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT |
-                                         XR_SPACE_LOCATION_POSITION_VALID_BIT;
-                if (oS && oB) f |= XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
-                if (pS && pB) f |= XR_SPACE_LOCATION_POSITION_TRACKED_BIT;
-                location->locationFlags = f;
-                return XR_SUCCESS;
-            }
-        }
-#endif
-        // Honest: no live controller tracking in XR-01/XR-02 prototype!
-        location->locationFlags = 0;
-        location->pose = PoseIdentity();
-        return XR_SUCCESS;
-    }
+    if (sp->session != base->session) return XR_ERROR_HANDLE_INVALID;
+    const auto ts = g_hostTracking ? g_hostTracking->sample(time) : TrackingSample{};
+    const auto pose = locateRelative(sp, base, g_hostTracking ? &ts : nullptr);
+    location->locationFlags = pose.locationFlags;
+    location->pose = pose.pose;
+    for (auto* next = static_cast<XrBaseOutStructure*>(location->next); next; next = next->next)
+        if (next->type == XR_TYPE_SPACE_VELOCITY)
+            reinterpret_cast<XrSpaceVelocity*>(next)->velocityFlags = 0;
+    return XR_SUCCESS;
+}
 
-#ifdef PULSAR_HOST_TEST
-    if (g_hostTracking) {
-        const TrackingSample ts = g_hostTracking->sample(time);
-        if (!ts.headLive && (sp->refType == XR_REFERENCE_SPACE_TYPE_VIEW ||
-                             base->refType == XR_REFERENCE_SPACE_TYPE_VIEW)) {
-            location->locationFlags = 0;
-            location->pose = PoseIdentity();
-            return XR_SUCCESS;
-        }
-        auto refInLocal = [&](PulsarSpace* s) -> XrPosef {
-            XrPosef origin = PoseIdentity();
-            if (s->refType == XR_REFERENCE_SPACE_TYPE_STAGE) {
-                origin = XrPosef{QuatIdentity(), XrVector3f{0.0f, -1.60f, 0.0f}};
-            } else if (s->refType == XR_REFERENCE_SPACE_TYPE_VIEW) {
-                origin = ts.headPose;
-            }
-            return PoseMultiply(origin, s->poseInSpace);
-        };
-        location->pose = PoseMultiply(PoseInverse(refInLocal(base)), refInLocal(sp));
-        location->locationFlags =
-            XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT |
-            XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT | XR_SPACE_LOCATION_POSITION_TRACKED_BIT;
-        return XR_SUCCESS;
+XRAPI_ATTR XrResult XRAPI_CALL px_xrLocateSpaces(
+    XrSession session, const XrSpacesLocateInfo* info, XrSpaceLocations* out) {
+    auto* sess = castHandle<PulsarSession>(session, kMagicSession);
+    if (!sess) return XR_ERROR_HANDLE_INVALID;
+    if (!info || info->type != XR_TYPE_SPACES_LOCATE_INFO || !out || out->type != XR_TYPE_SPACE_LOCATIONS ||
+        !info->spaceCount || !info->spaces || !out->locations || out->locationCount != info->spaceCount)
+        return XR_ERROR_VALIDATION_FAILURE;
+    if (info->time <= 0) return XR_ERROR_TIME_INVALID;
+    XrSpaceVelocities* velocities = nullptr;
+    for (auto* next = static_cast<XrBaseOutStructure*>(out->next); next; next = next->next)
+        if (next->type == XR_TYPE_SPACE_VELOCITIES) velocities = reinterpret_cast<XrSpaceVelocities*>(next);
+    if (velocities && (velocities->velocityCount != info->spaceCount || !velocities->velocities))
+        return XR_ERROR_VALIDATION_FAILURE;
+    auto* base = reinterpret_cast<PulsarSpace*>(info->baseSpace);
+    {
+        std::lock_guard<std::mutex> lk(sess->mu);
+        if (!containsSpace(sess, base)) return XR_ERROR_HANDLE_INVALID;
+        for (uint32_t i = 0; i < info->spaceCount; ++i)
+            if (!containsSpace(sess, reinterpret_cast<PulsarSpace*>(info->spaces[i]))) return XR_ERROR_HANDLE_INVALID;
     }
-#endif
-
-    const XrPosef spInStage = PoseMultiply(referenceSpaceInStage(sp->refType), sp->poseInSpace);
-    const XrPosef baseInStage = PoseMultiply(referenceSpaceInStage(base->refType), base->poseInSpace);
-    location->pose = PoseMultiply(PoseInverse(baseInStage), spInStage);
-    // TEST_POSE_ONLY: VALID bits set so hello_xr renders reference cubes; NO TRACKED bits!
-    location->locationFlags =
-        XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+    // Use a single tracking snapshot for all members of the batch.
+    const auto ts = g_hostTracking ? g_hostTracking->sample(info->time) : TrackingSample{};
+    for (uint32_t i = 0; i < info->spaceCount; ++i) {
+        auto* sp = reinterpret_cast<PulsarSpace*>(info->spaces[i]);
+        out->locations[i] = locateRelative(sp, base, g_hostTracking ? &ts : nullptr);
+        if (velocities) velocities->velocities[i].velocityFlags = 0;
+    }
     return XR_SUCCESS;
 }
 
@@ -1527,7 +1628,6 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrLocateViews(
         if (views[i].type != XR_TYPE_VIEW) return recordFailure(XR_ERROR_VALIDATION_FAILURE);
     }
 
-#ifdef PULSAR_HOST_TEST
     if (g_hostTracking) {
         const TrackingSample ts = g_hostTracking->sample(viewLocateInfo->displayTime);
         bool vBase = false, oBase = false, pBase = false;
@@ -1566,7 +1666,6 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrLocateViews(
         }
         return XR_SUCCESS;
     }
-#endif
 
     if (targetSpace->isActionSpace) {
         viewState->viewStateFlags = 0;
@@ -1642,11 +1741,16 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrCreateSwapchain(
         return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
     }
     if (createInfo->width == 0 || createInfo->height == 0 ||
-        createInfo->width > Cv10OpticalParams::kMaxEyeWidth ||
+        createInfo->width > Cv10OpticalParams::kMaxSwapchainWidth ||
         createInfo->height > Cv10OpticalParams::kMaxEyeHeight) {
+        PX_LOGE("[XR] Invalid swapchain size %ux%u, maximum %ux%u", createInfo->width, createInfo->height,
+                Cv10OpticalParams::kMaxSwapchainWidth, Cv10OpticalParams::kMaxEyeHeight);
         return XR_ERROR_LIMIT_REACHED;
     }
-    if (createInfo->arraySize != 1 || createInfo->faceCount != 1 || createInfo->sampleCount != 1) {
+    if ((createInfo->arraySize != 1 && createInfo->arraySize != 2) ||
+        createInfo->faceCount != 1 || createInfo->sampleCount != 1) {
+        PX_LOGE("[XR] Unsupported swapchain layers=%u faces=%u samples=%u",
+                createInfo->arraySize, createInfo->faceCount, createInfo->sampleCount);
         return XR_ERROR_FEATURE_UNSUPPORTED;
     }
 
@@ -1659,6 +1763,7 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrCreateSwapchain(
     sc->mipCount = std::max(1u, createInfo->mipCount);
     sc->faceCount = createInfo->faceCount;
     sc->arraySize = createInfo->arraySize;
+    PX_LOGI("[XR] Swapchain %ux%u layers=%u samples=%u", sc->width, sc->height, sc->arraySize, sc->sampleCount);
     sc->usageFlags = createInfo->usageFlags;
     sc->images.resize(kSwapchainImageCount);
 
@@ -1676,7 +1781,9 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrCreateSwapchain(
     GLint prevActive = GL_TEXTURE0;
     GLint prevBinding = 0;
     glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevBinding);
+    const bool layered = sc->arraySize == 2;
+    const GLenum target = layered ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
+    glGetIntegerv(layered ? GL_TEXTURE_BINDING_2D_ARRAY : GL_TEXTURE_BINDING_2D, &prevBinding);
 
     std::array<GLuint, kSwapchainImageCount> texIds{};
     glGenTextures(kSwapchainImageCount, texIds.data());
@@ -1690,26 +1797,27 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrCreateSwapchain(
             break;
         }
         createdCount++;
-        glBindTexture(GL_TEXTURE_2D, texIds[i]);
-        glTexStorage2D(GL_TEXTURE_2D, static_cast<GLsizei>(sc->mipCount),
-                       static_cast<GLenum>(sc->format),
-                       static_cast<GLsizei>(sc->width),
-                       static_cast<GLsizei>(sc->height));
+        glBindTexture(target, texIds[i]);
+        if (layered) {
+            glTexStorage3D(target, sc->mipCount, sc->format, sc->width, sc->height, sc->arraySize);
+        } else {
+            glTexStorage2D(target, sc->mipCount, sc->format, sc->width, sc->height);
+        }
         const GLenum texErr = glGetError();
         if (texErr != GL_NO_ERROR) {
             failErr = texErr;
-            PX_LOGE("[XR-02] glTexStorage2D failed at slot %u (%ux%u fmt=0x%llx glErr=0x%x)",
+            PX_LOGE("[XR-02] glTexStorage failed at slot %u (%ux%u fmt=0x%llx glErr=0x%x)",
                     i, sc->width, sc->height, static_cast<unsigned long long>(sc->format), texErr);
             break;
         }
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         sc->images[i].glTexture = texIds[i];
     }
 
-    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevBinding));
+    glBindTexture(target, static_cast<GLuint>(prevBinding));
     glActiveTexture(static_cast<GLenum>(prevActive));
 
     if (failErr != GL_NO_ERROR) {
@@ -1810,8 +1918,20 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrAcquireSwapchainImage(
     if (sc->acquiredQueue.size() + sc->waitedQueue.size() >= sc->images.size()) {
         return XR_ERROR_CALL_ORDER_INVALID;
     }
-    const uint32_t idx = sc->nextAcquireIndex % static_cast<uint32_t>(sc->images.size());
-    sc->nextAcquireIndex = (idx + 1) % static_cast<uint32_t>(sc->images.size());
+    // Keep the image under continuous reprojection available until the next
+    // submission. Never block acquire when the client needs every image.
+    const uint32_t count = static_cast<uint32_t>(sc->images.size());
+    const int displayed = sc->syncState->displayedIndex.load();
+    uint32_t idx = count;
+    for (uint32_t n = 0; n < count; ++n) {
+        const uint32_t candidate = (sc->nextAcquireIndex + n) % count;
+        if (std::find(sc->acquiredQueue.begin(),sc->acquiredQueue.end(),candidate) != sc->acquiredQueue.end() ||
+            std::find(sc->waitedQueue.begin(),sc->waitedQueue.end(),candidate) != sc->waitedQueue.end()) continue;
+        idx = candidate;
+        if (static_cast<int>(idx) != displayed) break;
+    }
+    if (idx == count) return XR_ERROR_CALL_ORDER_INVALID;
+    sc->nextAcquireIndex = (idx + 1) % count;
     sc->acquiredQueue.push_back(idx);
     // Monado oxr_swapchain.c:177-182: if client re-acquires the last released slot,
     // invalidate its submittability so compositor never reads a texture being rewritten.
@@ -1871,6 +1991,8 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrWaitSwapchainImage(
             PX_LOGE("[XR-02] xrWaitSwapchainImage slot=%u permanently faulted after wait", idx);
             return XR_ERROR_RUNTIME_FAILURE;
         }
+        // Invalidate any cached warp source before handing the image back to the app.
+        ++slot.writeGeneration;
         readFence = slot.readDoneFence;
         slot.readDoneFence = nullptr;
     }
@@ -2049,6 +2171,7 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrWaitFrame(
     DisplayModeSnapshot compMode{};
     XrSessionState curState = XR_SESSION_STATE_UNKNOWN;
     XrTime lastWake = 0;
+    CompositorStats feedback{};
     {
         std::lock_guard<std::mutex> lk(sess->mu);
         if (!sess->sessionRunning) {
@@ -2058,6 +2181,7 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrWaitFrame(
         lastWake = sess->lastWaitWakeTimeNs;
         if (sess->compositor) {
             compMode = sess->compositor->getObservedDisplayMode();
+            feedback = sess->compositor->getStats();
             if (!std::isfinite(compMode.refreshHz) || compMode.refreshHz < 1.0f || compMode.refreshHz > 500.0f) {
                 compMode.refreshHz = 0.0f;
             }
@@ -2100,9 +2224,18 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrWaitFrame(
         (!outputFailed && outputReady &&
          (curState == XR_SESSION_STATE_VISIBLE || curState == XR_SESSION_STATE_FOCUSED));
     const XrTime nowNs = nowMonotonicNs();
+    const bool timed = compSynced && bridgeHzValid &&
+        feedback.bridgeGeneration == bridgeMode.generation &&
+        feedback.scanout.current(nowNs, periodNs, chosenMode.modeId);
     XrTime targetWakeNs = nowNs;
     if (lastWake > 0) {
         targetWakeNs = lastWake + periodNs;
+        // Align only to a measured, matching VSync. A 120 Hz primary can report
+        // alternating 8/16 ms intervals while the headset runs at 90 Hz.
+        if (timed && std::abs(feedback.lastPresentDeltaUs - periodNs / 1000) <= 1) {
+            const int64_t phase = (targetWakeNs - feedback.lastPresentTimeNs) % periodNs;
+            targetWakeNs += phase > periodNs / 2 ? periodNs - phase : -phase;
+        }
         if (targetWakeNs > nowNs && (targetWakeNs - nowNs) <= periodNs * 2) {
             sleepUntilMonotonicNs(targetWakeNs);
         } else {
@@ -2111,6 +2244,9 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrWaitFrame(
     }
     const XrTime wakeNs = nowMonotonicNs();
     XrTime predictedDisplay = wakeNs + periodNs;
+    if (timed) {
+        predictedDisplay += periodNs / 2 + feedback.scanout.offsetNs;
+    }
 
     uint64_t frameId = 0;
     bool logTimingChange = false;
@@ -2125,7 +2261,7 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrWaitFrame(
             predictedDisplay = sess->lastPredictedDisplayTime + 1;
         }
         frameId = sess->nextFrameId++;
-        sess->lastWaitWakeTimeNs = wakeNs;
+        sess->lastWaitWakeTimeNs = targetWakeNs;
         sess->lastPredictedDisplayTime = predictedDisplay;
         sess->waitedFrameId = frameId;
         sess->waitedPredictedDisplayTime = predictedDisplay;
@@ -2285,7 +2421,8 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrEndFrame(
     if (frameEndInfo->environmentBlendMode != XR_ENVIRONMENT_BLEND_MODE_OPAQUE) {
         return XR_ERROR_ENVIRONMENT_BLEND_MODE_UNSUPPORTED;
     }
-    if (frameEndInfo->layerCount > 1) {
+    if (frameEndInfo->layerCount > kMaxPanels) {
+        PX_LOGE("[LAYERS] submitted=%u maximum=%d",frameEndInfo->layerCount,kMaxPanels);
         return XR_ERROR_LAYER_LIMIT_EXCEEDED;
     }
 
@@ -2377,45 +2514,92 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrEndFrame(
 
     // Phase 1: Complete read-only validation BEFORE mutating any swapchain state,
     // transferring any fence, or enqueueing anything to the compositor.
-    PulsarSwapchain* validatedSc[2] = {nullptr, nullptr};
-    uint32_t validatedIdx[2] = {0, 0};
+    PulsarSwapchain* validatedSc[kMaxFrameImages]{};
+    uint32_t validatedIdx[kMaxFrameImages]{};
     bool hasStereoLayer = false;
     const XrCompositionLayerProjection* projLayer = nullptr;
-
-    if (frameEndInfo->layerCount == 1) {
-        if (!frameEndInfo->layers || !frameEndInfo->layers[0]) {
-            return XR_ERROR_LAYER_INVALID;
-        }
-        const XrCompositionLayerBaseHeader* base = frameEndInfo->layers[0];
-        if (base->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
-            PX_LOGW("[FRAME] xrEndFrame rejected unsupported/unknown layer type=%d",
-                    static_cast<int>(base->type));
-            return XR_ERROR_LAYER_INVALID;
-        }
-
-        projLayer = reinterpret_cast<const XrCompositionLayerProjection*>(base);
-        auto* layerSpace = castHandle<PulsarSpace>(projLayer->space, kMagicSpace);
-        if (!layerSpace) return XR_ERROR_HANDLE_INVALID;
+    CompositorFrameSubmit submit{};
+    XrSwapchainSubImage panelImages[kMaxPanels]{};
+    int panelCount = 0;
+    const auto tracking = g_hostTracking ? g_hostTracking->sample(frameEndInfo->displayTime) : TrackingSample{};
+    submit.headLive = tracking.headLive;
+    submit.trackingEpoch = tracking.trackingSessionEpoch;
+    submit.recenterSeq = tracking.recenterSeq;
+    XrPosef projectionSpace = PoseIdentity();
+    for (uint32_t i = 0; i < frameEndInfo->layerCount; ++i) {
+        const auto* base = frameEndInfo->layers ? frameEndInfo->layers[i] : nullptr;
+        if (!base) return XR_ERROR_LAYER_INVALID;
+        const bool projection = base->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION;
+        const bool cylinder = base->type == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR;
+        if ((projection && projLayer) || (cylinder && !sess->instance->extCylinder) ||
+            (!projection && !cylinder && base->type != XR_TYPE_COMPOSITION_LAYER_QUAD) ||
+            (!projection && panelCount == kMaxPanels)) return XR_ERROR_LAYER_INVALID;
+        auto* space = reinterpret_cast<PulsarSpace*>(base->space);
         {
             std::lock_guard<std::mutex> lk(sess->mu);
-            if (!containsSpace(sess, layerSpace)) return XR_ERROR_HANDLE_INVALID;
+            if (!containsSpace(sess, space)) return XR_ERROR_HANDLE_INVALID;
         }
-        if (projLayer->viewCount != 2 || !projLayer->views) {
+        const bool viewSpace = !space->isActionSpace && space->refType == XR_REFERENCE_SPACE_TYPE_VIEW;
+        XrPosef spaceInLocal{};
+        bool valid, orientation, position;
+        if (viewSpace) {
+            // A view-locked layer is defined even before the first head packet.
+            spaceInLocal = space->poseInSpace;
+        } else if (!resolveHostSpaceInLocal(space, tracking, valid, orientation, position, spaceInLocal) || !valid) {
             return XR_ERROR_LAYER_INVALID;
         }
-
-        for (int e = 0; e < 2; ++e) {
-            const XrCompositionLayerProjectionView& v = projLayer->views[e];
-            if (v.type != XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW) {
-                return XR_ERROR_VALIDATION_FAILURE;
+        if (projection) {
+            submit.projectionIndex = i;
+            submit.projectionViewSpace = viewSpace;
+            projectionSpace = spaceInLocal;
+            projLayer = reinterpret_cast<const XrCompositionLayerProjection*>(base);
+            if (projLayer->viewCount != 2 || !projLayer->views) return XR_ERROR_LAYER_INVALID;
+            submit.projectionFlags = base->layerFlags;
+            continue;
+        }
+        auto& panel = submit.panels[panelCount];
+        XrPosef pose;
+        if (cylinder) {
+            const auto& cy = *reinterpret_cast<const XrCompositionLayerCylinderKHR*>(base);
+            if (!std::isfinite(cy.radius) || cy.radius < 0 || !std::isfinite(cy.centralAngle) ||
+                cy.centralAngle <= 0 || cy.centralAngle > 6.28318530718f ||
+                !std::isfinite(cy.aspectRatio) || cy.aspectRatio <= 0) return XR_ERROR_VALIDATION_FAILURE;
+            pose = cy.pose;
+            panel.visibility = cy.eyeVisibility;
+            panel.radius = cy.radius;
+            panel.centralAngle = cy.centralAngle;
+            // Radius zero denotes an infinitely distant cylinder. Use unit
+            // angular coordinates and remove eye translation in the shader.
+            const float arc = cy.centralAngle * (cy.radius == 0 ? 1.0f : cy.radius);
+            panel.size = {arc, arc / cy.aspectRatio};
+            panelImages[panelCount] = cy.subImage;
+        } else {
+            const auto& quad = *reinterpret_cast<const XrCompositionLayerQuad*>(base);
+            pose = quad.pose;
+            panel.visibility = quad.eyeVisibility;
+            panel.size = quad.size;
+            panelImages[panelCount] = quad.subImage;
+        }
+        if (!PoseIsValid(pose)) return XR_ERROR_POSE_INVALID;
+        if (!std::isfinite(panel.size.width) || !std::isfinite(panel.size.height) ||
+            panel.size.width <= 0 || panel.size.height <= 0 ||
+            (panel.visibility != XR_EYE_VISIBILITY_BOTH && panel.visibility != XR_EYE_VISIBILITY_LEFT &&
+             panel.visibility != XR_EYE_VISIBILITY_RIGHT)) return XR_ERROR_VALIDATION_FAILURE;
+        panel.flags = base->layerFlags;
+        panel.viewSpace = viewSpace;
+        panel.localToPanel = PoseInverse(PoseMultiply(spaceInLocal, pose));
+        ++panelCount;
+    }
+    if (frameEndInfo->layerCount) {
+        for (int e = projLayer ? 0 : 2; e < 2 + panelCount; ++e) {
+            if (e < 2) {
+                const auto& v = projLayer->views[e];
+                if (v.type != XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW) return XR_ERROR_VALIDATION_FAILURE;
+                if (!PoseIsValid(v.pose)) return XR_ERROR_POSE_INVALID;
+                if (!isValidFov(v.fov)) return XR_ERROR_VALIDATION_FAILURE;
             }
-            if (!PoseIsValid(v.pose)) {
-                return XR_ERROR_POSE_INVALID;
-            }
-            if (!isValidFov(v.fov)) {
-                return XR_ERROR_VALIDATION_FAILURE;
-            }
-            auto* sc = castHandle<PulsarSwapchain>(v.subImage.swapchain, kMagicSwapchain);
+            const auto& sub = e >= 2 ? panelImages[e-2] : projLayer->views[e].subImage;
+            auto* sc = castHandle<PulsarSwapchain>(sub.swapchain, kMagicSwapchain);
             if (!sc) {
                 return XR_ERROR_HANDLE_INVALID;
             }
@@ -2427,13 +2611,13 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrEndFrame(
                 PX_LOGW("[FRAME] xrEndFrame rejected eye=%d swapchain with no released image", e);
                 return XR_ERROR_LAYER_INVALID;
             }
-            if (v.subImage.imageArrayIndex >= sc->arraySize) {
+            if (sub.imageArrayIndex >= sc->arraySize) {
                 return XR_ERROR_VALIDATION_FAILURE;
             }
-            const int64_t rx = v.subImage.imageRect.offset.x;
-            const int64_t ry = v.subImage.imageRect.offset.y;
-            const int64_t rw = v.subImage.imageRect.extent.width;
-            const int64_t rh = v.subImage.imageRect.extent.height;
+            const int64_t rx = sub.imageRect.offset.x;
+            const int64_t ry = sub.imageRect.offset.y;
+            const int64_t rw = sub.imageRect.extent.width;
+            const int64_t rh = sub.imageRect.extent.height;
             if (rx < 0 || ry < 0 || rw <= 0 || rh <= 0 ||
                 rx + rw > static_cast<int64_t>(sc->width) ||
                 ry + rh > static_cast<int64_t>(sc->height)) {
@@ -2446,7 +2630,7 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrEndFrame(
             validatedSc[e] = sc;
             validatedIdx[e] = sc->lastReleasedIndex;
         }
-        hasStereoLayer = true;
+        hasStereoLayer = projLayer != nullptr;
     }
 
     // Phase 2: Atomic commit (all checks succeeded).
@@ -2454,10 +2638,9 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrEndFrame(
         std::lock_guard<std::mutex> lk(sess->mu);
         sess->frameCounter++;
         if (hasStereoLayer) sess->stereoFrameCount++;
-        else sess->emptyFrameCount++;
+        else if (!frameEndInfo->layerCount) sess->emptyFrameCount++;
     }
 
-    CompositorFrameSubmit submit{};
     submit.frameIndex = frameIdx;
     submit.displayTime = frameEndInfo->displayTime;
     submit.predictedDisplayTime = predictedDisplayTime;
@@ -2482,45 +2665,70 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrEndFrame(
     submit.viewLocateError = viewLocateError;
     submit.viewStateFlags = viewValidFlags;
 
-    if (hasStereoLayer) {
+    if (frameEndInfo->layerCount) {
         for (int e = 0; e < 2; ++e) {
-            const XrCompositionLayerProjectionView& v = projLayer->views[e];
+            XrPosef offset = PoseIdentity();
+            offset.position.x = (e ? 0.5f : -0.5f) * Cv10OpticalParams::kIpdMeters;
+            // A projection describes the camera used to render its own image.
+            // Other layers use the tracked eye, even with a rotated or offset camera.
+            const XrPosef eye = PoseMultiply(tracking.headPose, offset);
+            if (projLayer) {
+                submit.sourceEye[e] = PoseMultiply(projectionSpace, projLayer->views[e].pose).orientation;
+            }
+            for (int i = 0; i < panelCount; ++i) {
+                auto& panel = submit.panels[i];
+                panel.eyeInQuad[e] = PoseMultiply(panel.localToPanel, panel.viewSpace ? offset : eye);
+            }
+        }
+        for (int e = projLayer ? 0 : 2; e < 2 + panelCount; ++e) {
+            const auto& sub = e >= 2 ? panelImages[e-2] : projLayer->views[e].subImage;
+            auto& dst = submit.image(e);
+            if (e < 2) dst.fov = projLayer->views[e].fov;
             PulsarSwapchain* sc = validatedSc[e];
             const uint32_t idx = validatedIdx[e];
 
             if (sc->syncState && idx < sc->syncState->slots.size()) {
                 SlotSync& slot = sc->syncState->slots[idx];
                 std::lock_guard<std::mutex> slk(slot.mu);
+                dst.writeGeneration = slot.writeGeneration;
                 slot.pendingRefs++;
                 slot.inUseByCompositor = true;
             }
 
-            submit.eyes[e].glTexture = sc->images[idx].glTexture;
-            submit.eyes[e].format = sc->format;
-            submit.eyes[e].rectX = v.subImage.imageRect.offset.x;
-            submit.eyes[e].rectY = v.subImage.imageRect.offset.y;
-            submit.eyes[e].rectW = v.subImage.imageRect.extent.width;
-            submit.eyes[e].rectH = v.subImage.imageRect.extent.height;
-            submit.eyes[e].texW = static_cast<int32_t>(sc->width);
-            submit.eyes[e].texH = static_cast<int32_t>(sc->height);
-            submit.eyes[e].fov = v.fov;
-            submit.eyes[e].imageIndex = idx;
-            submit.eyes[e].writeDoneFence = sc->images[idx].writeDoneFence;
+            dst.glTexture = sc->images[idx].glTexture;
+            if (sc->arraySize == 2) dst.arrayLayer = static_cast<int32_t>(sub.imageArrayIndex);
+            dst.format = sc->format;
+            dst.rectX = sub.imageRect.offset.x;
+            dst.rectY = sub.imageRect.offset.y;
+            dst.rectW = sub.imageRect.extent.width;
+            dst.rectH = sub.imageRect.extent.height;
+            dst.texW = static_cast<int32_t>(sc->width);
+            dst.texH = static_cast<int32_t>(sc->height);
+            dst.imageIndex = idx;
+            dst.writeDoneFence = sc->images[idx].writeDoneFence;
             sc->images[idx].writeDoneFence = nullptr;
-            submit.eyes[e].syncState = sc->syncState;
+            dst.syncState = sc->syncState;
         }
     }
 
     if (frameIdx <= 5 || (frameIdx % 60 == 0)) {
+        for (int i = 0; i < panelCount; ++i) {
+            const auto& p = submit.panels[i];
+            PX_LOGI("[LAYERS] f=%llu panel=%d type=%s view=%d size=%.3fx%.3f radius=%.3f arc=%.3f rect=%dx%d eye=%d",
+                    static_cast<unsigned long long>(frameIdx),i,p.centralAngle>0?"cylinder":"quad",
+                    p.viewSpace,p.size.width,p.size.height,p.radius,p.centralAngle,
+                    p.image.rectW,p.image.rectH,p.visibility);
+        }
         PX_LOGI("[FRAME] END_FRAME f=%llu t=%lld viewLocated=%d viewStatus=%s viewValid=0x%llx layers=%u stereo=%d "
-                "imgL=%u imgR=%u poseSource=TEST_POSE_ONLY",
+                "imgL=%u imgR=%u poseSource=%s",
                 static_cast<unsigned long long>(frameIdx),
                 static_cast<long long>(frameEndInfo->displayTime),
                 viewLocated ? 1 : 0,
                 viewLocateStatusName(viewLocateStatus),
                 static_cast<unsigned long long>(viewValidFlags),
                 frameEndInfo->layerCount, submit.hasStereoLayer ? 1 : 0,
-                submit.eyes[0].imageIndex, submit.eyes[1].imageIndex);
+                submit.eyes[0].imageIndex, submit.eyes[1].imageIndex,
+                g_hostTracking?"PLSR":"TEST_POSE_ONLY");
     }
 
     if (sess->compositor) {
@@ -2686,24 +2894,20 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrSuggestInteractionProfileBindings(
     if (suggestedBindings->interactionProfile == XR_NULL_PATH) {
         return XR_ERROR_PATH_INVALID;
     }
-    // Accept syntactically valid suggestions; XR-01/XR-02 reports no active interaction profile.
+    // Keep the profile with each binding. Clients may suggest several for the same action.
     std::lock_guard<std::mutex> lk(inst->mu);
-    if (inst->idToPath.find(suggestedBindings->interactionProfile) == inst->idToPath.end()) {
-        return XR_ERROR_PATH_INVALID;
-    }
-    inst->suggestedBindingsAny = true;
-    inst->suggestedProfileCount++;
-#ifdef PULSAR_HOST_TEST
-    inst->lastSuggestedProfile = suggestedBindings->interactionProfile;
+    const auto profile = inst->idToPath.find(suggestedBindings->interactionProfile);
+    if (profile == inst->idToPath.end()) return XR_ERROR_PATH_INVALID;
+    if (profile->second == "/interaction_profiles/khr/generic_controller" && !inst->extGenericController)
+        return XR_ERROR_PATH_UNSUPPORTED;
     for (uint32_t i = 0; i < suggestedBindings->countSuggestedBindings; ++i) {
         const auto& sb = suggestedBindings->suggestedBindings[i];
         auto* act = castHandle<PulsarAction>(sb.action, kMagicAction);
         auto it = inst->idToPath.find(sb.binding);
         if (act && it != inst->idToPath.end()) {
-            inst->suggestedActionBindings[act].emplace_back(sb.binding, it->second);
+            inst->suggestedActionBindings[act].push_back({suggestedBindings->interactionProfile, it->second});
         }
     }
-#endif
     return XR_SUCCESS;
 }
 
@@ -2755,8 +2959,37 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrAttachSessionActionSets(
         sess->attachedActionSets.insert(as);
     }
     sess->actionSetsAttached = true;
-    PX_LOGI("[XR-02] xrAttachSessionActionSets count=%u (no active hardware input)",
-            attachInfo->countActionSets);
+    // The PLSR controller session selects the profile at attach time. Per-frame
+    // tracking loss invalidates poses, not the device type.
+    if (g_hostTracking) {
+        auto* inst = sess->instance;
+        std::lock_guard<std::mutex> ilk(inst->mu);
+        // Pick the most expressive profile actually bound for each hand.
+        // Suggestion order is arbitrary, and the two hands can differ.
+        for (const char* name : {"/interaction_profiles/khr/generic_controller",
+                                 "/interaction_profiles/khr/simple_controller"}) {
+            const auto profile = inst->pathToId.find(name);
+            if (profile == inst->pathToId.end()) continue;
+            for (const auto* set : sess->attachedActionSets) {
+                for (auto* action : set->actions) {
+                    const auto it = inst->suggestedActionBindings.find(action);
+                    if (it == inst->suggestedActionBindings.end()) continue;
+                    for (const auto& binding : it->second) {
+                        if (binding.profile != profile->second) continue;
+                        for (int h = 0; h < 2; ++h) {
+                            if (sess->controllerProfile[h]) continue;
+                            const char* prefix = h ? "/user/hand/right/input/" : "/user/hand/left/input/";
+                            if (binding.path.rfind(prefix, 0) != 0) continue;
+                            sess->controllerProfile[h] = binding.profile;
+                            PX_LOGI("[XR-02] controller hand=%d profile=%s", h, name);
+                        }
+                    }
+                }
+            }
+        }
+        sess->profileChangePending = sess->controllerProfile[0] || sess->controllerProfile[1];
+    }
+    PX_LOGI("[XR-02] xrAttachSessionActionSets count=%u", attachInfo->countActionSets);
     return XR_SUCCESS;
 }
 
@@ -2777,7 +3010,6 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrSyncActions(
         attached = sess->actionSetsAttached;
     }
     if (!attached) return XR_ERROR_ACTIONSET_NOT_ATTACHED;
-#ifdef PULSAR_HOST_TEST
     if (g_hostTracking) {
         if (curState != XR_SESSION_STATE_FOCUSED) {
             std::lock_guard<std::mutex> lk(sess->mu);
@@ -2802,7 +3034,7 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrSyncActions(
             filters.emplace_back(as, syncInfo->activeActionSets[i].subactionPath);
         }
 
-        const int64_t sampleNow = g_hostTrackingNowNs;
+        const int64_t sampleNow = trackingNowNs();
         const TrackingSample ts = g_hostTracking->sample(sampleNow);
         std::lock_guard<std::mutex> lk(sess->mu);
         // T2-R1: If PLSR tracking session epoch advanced (e.g. SESSION_END + restart between
@@ -2811,6 +3043,8 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrSyncActions(
         // Same-session recenter does NOT bump trackingSessionEpoch and preserves action history.
         if (sess->hasSyncedTrackingEpoch && ts.trackingSessionEpoch != sess->syncedTrackingEpoch) {
             sess->syncedBoolStates.clear();
+            sess->syncedFloatStates.clear();
+            sess->syncedCombinedFloatStates.clear();
             sess->syncedVec2States.clear();
             sess->syncedCombinedBoolStates.clear();
             sess->syncedCombinedVec2States.clear();
@@ -2854,8 +3088,7 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrSyncActions(
             }
         }
 
-        // Update per-action boolean & vec2 edge states strictly according to activeSyncFilters
-        // and explicit host-test bit bindings (no unverified non-zero-to-trigger mapping!).
+        // Only explicitly bound inputs in active action sets contribute to this sync.
         if (sess->instance) {
             std::lock_guard<std::mutex> ilk(sess->instance->mu);
             for (const auto& entry : sess->instance->suggestedActionBindings) {
@@ -2868,17 +3101,12 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrSyncActions(
 
                     if (act->type == XR_ACTION_TYPE_BOOLEAN_INPUT) {
                         uint32_t boundMask = 0;
-                        bool hasExplicitBinding = false;
                         for (const auto& kv : entry.second) {
-                            if (kv.second.rfind(prefix, 0) != 0) continue;
-                            auto bitIt = g_hostButtonBitBindings.find(kv.second);
-                            if (bitIt != g_hostButtonBitBindings.end() && bitIt->second != 0) {
-                                boundMask |= bitIt->second;
-                                hasExplicitBinding = true;
-                            }
+                            if (sess->controllerProfile[s] && kv.profile != sess->controllerProfile[s]) continue;
+                            if (kv.path.rfind(prefix, 0) == 0) boundMask |= buttonMask(kv.path, s);
                         }
                         auto& st = sess->syncedBoolStates[{act, s}];
-                        if (filterActive && hasExplicitBinding && hs.live && hs.hasInput) {
+                        if (filterActive && boundMask != 0 && hs.live && hs.hasInput) {
                             const bool wasActive = st.valid;
                             const bool cur = ((hs.buttons & boundMask) != 0);
                             const bool changed = wasActive && (cur != st.prev);
@@ -2894,11 +3122,28 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrSyncActions(
                             st.changed = false;
                             st.lastChangeTime = 0;
                         }
+                    } else if (act->type == XR_ACTION_TYPE_FLOAT_INPUT) {
+                        bool bound = false;
+                        float value = 0;
+                        for (const auto& kv : entry.second) {
+                            if (sess->controllerProfile[s] && kv.profile != sess->controllerProfile[s]) continue;
+                            if (kv.path.rfind(prefix, 0) != 0) continue;
+                            const uint32_t mask = buttonMask(kv.path, s);
+                            if (!mask) continue;
+                            bound = true;
+                            uint32_t raw = hs.buttons & mask;
+                            if (mask == 0x00ff0000u) raw >>= 16;
+                            const bool analog = mask == 0x0000ffffu || mask == 0x00ff0000u;
+                            value = std::max(value, analog ? std::min(1.0f, raw / 4.0f) : float(raw != 0));
+                        }
+                        sess->syncedFloatStates[{act, s}].update(
+                            filterActive && bound && hs.live && hs.hasInput, value, sampleNow);
                     } else if (act->type == XR_ACTION_TYPE_VECTOR2F_INPUT) {
                         const std::string stickPath = std::string(prefix) + "input/thumbstick";
                         bool hasStick = false;
                         for (const auto& kv : entry.second) {
-                            if (kv.second == stickPath) {
+                            if (sess->controllerProfile[s] && kv.profile != sess->controllerProfile[s]) continue;
+                            if (kv.path == stickPath) {
                                 hasStick = true;
                                 break;
                             }
@@ -2951,6 +3196,11 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrSyncActions(
                         cst.changed = false;
                         cst.lastChangeTime = 0;
                     }
+                } else if (act->type == XR_ACTION_TYPE_FLOAT_INPUT) {
+                    const auto& left = sess->syncedFloatStates.at({act, 0});
+                    const auto& right = sess->syncedFloatStates.at({act, 1});
+                    sess->syncedCombinedFloatStates[act].update(left.valid || right.valid,
+                        std::max(left.current, right.current), sampleNow);
                 } else if (act->type == XR_ACTION_TYPE_VECTOR2F_INPUT) {
                     bool anyActive = false;
                     float bestMag2 = -1.0f;
@@ -2988,7 +3238,6 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrSyncActions(
         }
         return XR_SUCCESS;
     }
-#endif
     return (curState == XR_SESSION_STATE_FOCUSED) ? XR_SUCCESS : XR_SESSION_NOT_FOCUSED;
 }
 
@@ -3015,7 +3264,6 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrGetActionStateBoolean(
     state->changedSinceLastSync = XR_FALSE;
     state->lastChangeTime = 0;
     state->isActive = XR_FALSE;
-#ifdef PULSAR_HOST_TEST
     if (g_hostTracking && sess->hasSyncedTracking && sess->syncedFocused && sess->instance) {
         auto* act = castHandle<PulsarAction>(getInfo->action, kMagicAction);
         std::string subStr;
@@ -3049,7 +3297,6 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrGetActionStateBoolean(
             }
         }
     }
-#endif
     return XR_SUCCESS;
 }
 
@@ -3068,10 +3315,30 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrGetActionStateFloat(
     state->changedSinceLastSync = XR_FALSE;
     state->lastChangeTime = 0;
     state->isActive = XR_FALSE;
-#ifdef PULSAR_HOST_TEST
-    // Unverified analog trigger/squeeze float semantics remain intentionally unmapped
-    // (always isActive = XR_FALSE, currentState = 0.0f) until hardware bit/axis mapping is confirmed.
-#endif
+    if (!g_hostTracking || !sess->instance) return XR_SUCCESS;
+    auto* act = castHandle<PulsarAction>(getInfo->action, kMagicAction);
+    std::lock_guard<std::mutex> lock(sess->mu);
+    if (!sess->hasSyncedTracking || !sess->syncedFocused) return XR_SUCCESS;
+    const PulsarSession::SyncedFloatState* synced = nullptr;
+    if (getInfo->subactionPath == XR_NULL_PATH) {
+        auto it = sess->syncedCombinedFloatStates.find(act);
+        if (it != sess->syncedCombinedFloatStates.end()) synced = &it->second;
+    } else {
+        std::lock_guard<std::mutex> ilock(sess->instance->mu);
+        auto path = sess->instance->idToPath.find(getInfo->subactionPath);
+        if (path == sess->instance->idToPath.end()) return XR_ERROR_PATH_INVALID;
+        for (int hand = 0; hand < 2; ++hand) {
+            if (path->second != (hand ? "/user/hand/right" : "/user/hand/left")) continue;
+            auto it = sess->syncedFloatStates.find({act, hand});
+            if (it != sess->syncedFloatStates.end()) synced = &it->second;
+        }
+    }
+    if (synced && synced->valid) {
+        state->isActive = XR_TRUE;
+        state->currentState = synced->current;
+        state->changedSinceLastSync = synced->changed;
+        state->lastChangeTime = synced->lastChangeTime;
+    }
     return XR_SUCCESS;
 }
 
@@ -3090,7 +3357,6 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrGetActionStateVector2f(
     state->changedSinceLastSync = XR_FALSE;
     state->lastChangeTime = 0;
     state->isActive = XR_FALSE;
-#ifdef PULSAR_HOST_TEST
     if (g_hostTracking && sess->hasSyncedTracking && sess->syncedFocused && sess->instance) {
         auto* act = castHandle<PulsarAction>(getInfo->action, kMagicAction);
         std::string subStr;
@@ -3124,7 +3390,6 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrGetActionStateVector2f(
             }
         }
     }
-#endif
     return XR_SUCCESS;
 }
 
@@ -3138,44 +3403,18 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrGetActionStatePose(
     if (!validateActionQuery(session, getInfo, XR_ACTION_TYPE_POSE_INPUT)) {
         return XR_ERROR_ACTION_TYPE_MISMATCH;
     }
+    std::lock_guard<std::mutex> slk(sess->mu);
     if (!sess->actionSetsAttached) return XR_ERROR_ACTIONSET_NOT_ATTACHED;
     state->isActive = XR_FALSE;
-#ifdef PULSAR_HOST_TEST
     if (g_hostTracking && sess->hasSyncedTracking && sess->syncedFocused && sess->instance) {
         auto* act = castHandle<PulsarAction>(getInfo->action, kMagicAction);
-        int handIdx = -1;
-        std::string subStr;
-        {
-            std::lock_guard<std::mutex> lk(sess->instance->mu);
-            if (getInfo->subactionPath != XR_NULL_PATH && sess->instance->idToPath.count(getInfo->subactionPath)) {
-                subStr = sess->instance->idToPath.at(getInfo->subactionPath);
-            }
-            auto it = sess->instance->suggestedActionBindings.find(act);
-            if (it != sess->instance->suggestedActionBindings.end()) {
-                for (const auto& kv : it->second) {
-                    const std::string& p = kv.second;
-                    if (p == "/user/hand/left/input/aim/pose" &&
-                        (subStr.empty() || subStr == "/user/hand/left")) {
-                        handIdx = 0;
-                        break;
-                    }
-                    if (p == "/user/hand/right/input/aim/pose" &&
-                        (subStr.empty() || subStr == "/user/hand/right")) {
-                        handIdx = 1;
-                        break;
-                    }
-                }
-            }
-        }
-        if (handIdx >= 0 && sess->syncedHands[handIdx].live && sess->syncedHands[handIdx].state >= 1) {
-            std::lock_guard<std::mutex> slk(sess->mu);
-            std::lock_guard<std::mutex> ilk(sess->instance->mu);
-            if (isActionActiveInSyncLocked(sess, sess->instance, act, handIdx)) {
-                state->isActive = XR_TRUE;
-            }
+        std::lock_guard<std::mutex> ilk(sess->instance->mu);
+        bool grip = false;
+        const int hand = boundPoseHandLocked(sess, act, getInfo->subactionPath, grip);
+        if (hand >= 0 && sess->syncedHands[hand].live && sess->syncedHands[hand].state > 0) {
+            state->isActive = XR_TRUE;
         }
     }
-#endif
     return XR_SUCCESS;
 }
 
@@ -3189,7 +3428,14 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrGetCurrentInteractionProfile(
         return XR_ERROR_VALIDATION_FAILURE;
     }
     if (topLevelUserPath == XR_NULL_PATH) return XR_ERROR_PATH_INVALID;
+    std::lock_guard<std::mutex> slk(sess->mu);
+    if (!sess->actionSetsAttached) return XR_ERROR_ACTIONSET_NOT_ATTACHED;
+    std::lock_guard<std::mutex> ilk(sess->instance->mu);
+    const auto path = sess->instance->idToPath.find(topLevelUserPath);
+    if (path == sess->instance->idToPath.end()) return XR_ERROR_PATH_INVALID;
     interactionProfile->interactionProfile = XR_NULL_PATH;
+    if (path->second == "/user/hand/left") interactionProfile->interactionProfile = sess->controllerProfile[0];
+    if (path->second == "/user/hand/right") interactionProfile->interactionProfile = sess->controllerProfile[1];
     return XR_SUCCESS;
 }
 
@@ -3339,6 +3585,7 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrGetInstanceProcAddr(
     RETURN_FN(xrGetReferenceSpaceBoundsRect)
     RETURN_FN(xrDestroySpace)
     RETURN_FN(xrLocateSpace)
+    if (XR_VERSION_MINOR(inst->requestedApiVersion) >= 1) { RETURN_FN(xrLocateSpaces) }
     RETURN_FN(xrLocateViews)
     RETURN_FN(xrEnumerateSwapchainFormats)
     RETURN_FN(xrCreateSwapchain)
@@ -3453,7 +3700,7 @@ XRAPI_ATTR XrResult XRAPI_CALL xrNegotiateLoaderRuntimeInterface(
     }
 
     runtimeRequest->runtimeInterfaceVersion = XR_CURRENT_LOADER_RUNTIME_VERSION;
-    runtimeRequest->runtimeApiVersion = XR_MAKE_VERSION(1, 0, 34);
+    runtimeRequest->runtimeApiVersion = std::min(loaderInfo->maxApiVersion, pulsar_xr::kSupportedApiMax);
     runtimeRequest->getInstanceProcAddr = pulsar_xr::px_xrGetInstanceProcAddr;
 
 #if defined(__ANDROID__) && !defined(PULSAR_HOST_TEST)
@@ -3468,22 +3715,26 @@ XRAPI_ATTR XrResult XRAPI_CALL xrNegotiateLoaderRuntimeInterface(
         std::fclose(f);
         if (n > 0) procName[n] = '\0';
     }
-    PX_LOGI("[XR-01] xrNegotiateLoaderRuntimeInterface SUCCESS mode=%s pid=%d uid=%d proc=%s lib=%s loaderIf=[%u..%u] runtimeApi=1.0.34",
+    PX_LOGI("[XR-01] xrNegotiateLoaderRuntimeInterface SUCCESS mode=%s pid=%d uid=%d proc=%s lib=%s loaderIf=[%u..%u] runtimeApi=%u.%u.%u",
 #ifdef PULSAR_XR01_ONLY
             "XR01_ONLY",
 #else
             "XR01_XR02",
 #endif
             static_cast<int>(getpid()), static_cast<int>(getuid()), procName, libPath,
-            loaderInfo->minInterfaceVersion, loaderInfo->maxInterfaceVersion);
+            loaderInfo->minInterfaceVersion, loaderInfo->maxInterfaceVersion,
+            XR_VERSION_MAJOR(runtimeRequest->runtimeApiVersion), XR_VERSION_MINOR(runtimeRequest->runtimeApiVersion),
+            XR_VERSION_PATCH(runtimeRequest->runtimeApiVersion));
 #else
-    PX_LOGI("[XR-01] xrNegotiateLoaderRuntimeInterface SUCCESS mode=%s loaderIf=[%u..%u] runtimeApi=1.0.34",
+    PX_LOGI("[XR-01] xrNegotiateLoaderRuntimeInterface SUCCESS mode=%s loaderIf=[%u..%u] runtimeApi=%u.%u.%u",
 #ifdef PULSAR_XR01_ONLY
             "XR01_ONLY",
 #else
             "XR01_XR02",
 #endif
-            loaderInfo->minInterfaceVersion, loaderInfo->maxInterfaceVersion);
+            loaderInfo->minInterfaceVersion, loaderInfo->maxInterfaceVersion,
+            XR_VERSION_MAJOR(runtimeRequest->runtimeApiVersion), XR_VERSION_MINOR(runtimeRequest->runtimeApiVersion),
+            XR_VERSION_PATCH(runtimeRequest->runtimeApiVersion));
 #endif
     return XR_SUCCESS;
 }

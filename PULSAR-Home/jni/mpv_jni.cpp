@@ -261,8 +261,10 @@ Java_dev_pulsar_home_MpvNative_nativeCreate(JNIEnv* env, jclass, jobject surface
     gApi.mpv_set_option_string(mpv, "hwdec-codecs", "all");
     gApi.mpv_set_option_string(mpv, "scale", "bilinear");
     gApi.mpv_set_option_string(mpv, "dscale", "bilinear");
-    gApi.mpv_set_option_string(mpv, "cscale", "bilinear");
-    gApi.mpv_set_option_string(mpv, "dither-depth", "no");
+    // Mitchell chroma upsampling sharpens 4:2:0 Half-SBS/OU color edges (480x540/eye) cleanly,
+    // and auto dithering eliminates 10-bit HEVC -> 8-bit quantization banding.
+    gApi.mpv_set_option_string(mpv, "cscale", "mitchell");
+    gApi.mpv_set_option_string(mpv, "dither-depth", "auto");
     // Always fill the SurfaceTexture edge-to-edge; SpatialWindow owns the exact display aspect ratio.
     // Prevents double-pillarboxing/double-letterboxing on portrait 9:16 gallery videos, 21:9 movies, and 2:1 VR180/360.
     gApi.mpv_set_option_string(mpv, "keepaspect", "no");

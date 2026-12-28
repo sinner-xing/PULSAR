@@ -7,10 +7,14 @@
 !/*/README.md
 !/*/AndroidManifest.xml
 !/*/build.sh
+!/PULSAR-OpenXR/build-runtime.sh
 !/PULSAR/build-weight.sh
 !/PULSAR/weight.py
 !/PULSAR-Home/tools/
 !/PULSAR-Home/tools/export_controller_fbx.py
+!/PULSAR-Home/tools/pack_artcnn.py
+!/PULSAR-Home/tools/pack_fsrcnnx.py
+!/PULSAR-Home/tools/pack_anime4k.py
 !/*/src/
 !/*/src/**/
 !/*/src/**/*.java

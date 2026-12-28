@@ -13,7 +13,8 @@ public final class VrEngineNative {
     public static final int SLOT_SUBTITLE   = 3;
     public static final int SLOT_RESERVED   = SLOT_SUBTITLE;
     public static final int SLOT_HUD        = 4;
-    public static final int MAX_WINDOWS     = 5;
+    public static final int SLOT_PERF       = 5;
+    public static final int MAX_WINDOWS     = 6;
 
     public static final int STEREO_2D              = 0;
     public static final int STEREO_HALF_SBS        = 1;
@@ -131,26 +132,32 @@ public final class VrEngineNative {
     public static native boolean initSurface(Surface surface, int width, int height, android.content.res.AssetManager assets);
     public static native void releaseSurface();
     public static native int getWindowTexture(int slot);
+    public static native int pollTrim(int slot, int epoch, boolean once, float x, float y, float w, float h, int[] edges);
     static native byte[] readStereoProbe(int slot);
     static native String inspectSampling();
     static native boolean drawPanelChart();
-    public static native void setWindowTexMatrix(int slot, float[] matrix16, boolean hasFrame);
+    public static native void setWindowTexMatrix(int slot, float[] matrix16, boolean hasFrame,
+                                                 long timestamp, int revision, boolean hdr);
+    public static native void setVideoEffects(int fi, float fps);
+    public static native int videoStatus();
     public static native void configureWindow(
         int slot, boolean visible, float yawDeg, float pitchDeg,
-        float distance, float width, float aspect, float curvature,
+        float distance, float width, float aspect, float curvature, float frameWidth,
         int stereoMode, boolean swapEyes, boolean followHead);
-    public static native void setWindowUvCrop(int slot, float offX, float offY, float scaleX, float scaleY);
+    public static native void setWindowUvCrop(int slot, float offX, float offY, float scaleX, float scaleY, int mode, int[] margins);
     public static native void setWindowTexSize(int slot, int texW, int texH);
     public static final int UPSCALE_FSR1     = 0; // FSR 1.0 (EASU + RCAS)
     public static final int UPSCALE_SGSR1    = 1; // Snapdragon Game Super Resolution 1.0 (1-pass directional)
     public static final int UPSCALE_LOCAL_SR = 2; // LocalSR 24-ReLU subpixel MLP + EASU/RCAS
     public static final int UPSCALE_OFF      = 3; // Raw direct layer (bilinear/RGSS + Mipmap)
+    public static final int UPSCALE_AI_SR    = 4; // FSRCNNX 8-0-4-1 CNN (1080p 3D Half-SBS/OU & 2D Cinema AI SR)
 
     public static String upscaleShortName(int mode) {
         switch (mode) {
             case UPSCALE_SGSR1:    return "SGSR 1.0";
             case UPSCALE_LOCAL_SR: return "局部轻AI";
             case UPSCALE_OFF:      return "关闭";
+            case UPSCALE_AI_SR:    return "AI 超分";
             default:               return "FSR 1.0";
         }
     }
@@ -158,6 +165,7 @@ public final class VrEngineNative {
     public static native void setSharpness(float sharpness);
     public static native void setLocalSr(boolean enabled);
     public static native void setUpscaleMode(int mode);
+    public static native void setSubpixelDirection(int direction); // 0 off, ±1 X, ±2 Y
     public static native void setHardwareMipmap(boolean enabled);
     public static native void setOptics(float ipdMm, boolean enableDistort, float cinemaDim,
                                         float centerShift, boolean cv10Rotate);
@@ -182,11 +190,16 @@ public final class VrEngineNative {
     /** Syncs normalized [u0,v0,u1,v1,...] rects of interactive HUD buttons so buttons never trigger window drag. */
     public static native void setHudButtonRects(float[] rects);
     /** Resets 4-corner resize multipliers back to 1.0 (used on factory reset / explicit width change). */
-    public static native void resetWindowScales();
+    public static native void resetWindowScales(int slot);
     /** Resets ray-drag distance offsets back to 0.0 (used on factory reset / explicit distance change). */
-    public static native void resetWindowDistanceOffsets();
+    public static native void resetWindowDistanceOffsets(int slot);
+    /** Returns [dragWidthScale, dragDistOffset, dragYawDeg, dragPitchDeg] for a SpatialWindow slot. */
+    public static native float[] getWindowTransform(int slot);
+    /** Restores persisted [dragWidthScale, dragDistOffset, dragYawDeg, dragPitchDeg] for a SpatialWindow slot. */
+    public static native void setWindowTransform(int slot, float widthScale, float distOffset, float yawDeg, float pitchDeg);
     public static native void notifyPointerActivity();
     public static native void endExternalSession();
+    public static native void resetHandInteraction();
     public static native void endExternalGestureSession();
     public static final int CLICK_NONE  = -1;
     public static final int CLICK_OK    = 0;
@@ -207,13 +220,12 @@ public final class VrEngineNative {
     public static native void setControllerStick(int handIdx, float stickX, float stickY);
     public static native void feedExternalHead6Dof(long ns, float qx, float qy, float qz, float qw,
                                                    float px, float py, float pz);
-    public static native void feedExternalHand6Dof(int handIdx, boolean valid,
-                                                   float qx, float qy, float qz, float qw,
-                                                   float px, float py, float pz);
-    public static native void setExternalHandStates(int h0State, int h1State);
+    public static native void feedExternalHands(int seq,
+            int s0, float qx0, float qy0, float qz0, float qw0, float x0, float y0, float z0,
+            int s1, float qx1, float qy1, float qz1, float qw1, float x1, float y1, float z1);
     /**
      * Feeds one bare-hand update from PLSH v1 (CTRL_GESTURE mode only).
-     * Returns +1 on pinch press edge, -1 on pinch release edge, 0 otherwise.
+     * Returns +1/-1 for index press/release, 2 for back, 3 for recenter, 0 otherwise.
      */
     public static native int feedExternalBareHand(int handIdx, boolean valid, long deviceNs,
                                                   int gestureFlags, float pinchStrength, float confidence,
@@ -245,8 +257,11 @@ public final class VrEngineNative {
     public static native boolean feedCv10Hid(byte[] data, int len);
     public static native float[] getImuDebug();
     public static native int[] consumeRenderStats();
-    public static native void recenter();
+    /** Non-interfering rolling render telemetry snapshot for the in-VR Performance Monitor HUD. */
+    public static native int[] consumePerfMonitorStats();
+    public static native void recenter(boolean centerScreens);
     public static native int renderFrame(float dtSec, int depthMode, int strength, int position);
+    public static native long controllerPacingNs();
     static native float getDepthInset(int slot);
     public static native float[] getHoveredHit();
     /** Returns float[3]: [hovered(1/0), u, v] specifically for the given window slot. */
@@ -262,6 +277,72 @@ public final class VrEngineNative {
         float fbxToModelTx, float fbxToModelTy, float fbxToModelTz,
         float aimToModelQx, float aimToModelQy, float aimToModelQz, float aimToModelQw);
     public static native String getControllerModelStatus();
+
+    public static final int DEPTH_INTERP_OFF    = 0;
+    public static final int DEPTH_INTERP_MOTION = 1;
+    public static final int DEPTH_INTERP_EDGE   = 2;
+    public static final int DEPTH_INTERP_BLEND  = 3;
+
+    public static final int DEPTH_FILL_STRETCH  = 0;
+    public static final int DEPTH_FILL_LAYERED  = 1;
+
+    public static final int COLOR_ORIGINAL      = 0;
+    public static final int COLOR_WARM          = 1;
+    public static final int COLOR_COOL          = 2;
+    public static final int COLOR_CUSTOM        = 3;
+
+    public static final int VIEW_EYE_BOTH       = 0;
+    public static final int VIEW_EYE_LEFT       = 1;
+    public static final int VIEW_EYE_RIGHT      = 2;
+
+    public static String depthInterpLabel(int mode) {
+        switch (mode) {
+            case DEPTH_INTERP_MOTION: return "运动跟随";
+            case DEPTH_INTERP_EDGE:   return "轮廓贴边";
+            case DEPTH_INTERP_BLEND:  return "融合";
+            default:                  return "关闭";
+        }
+    }
+
+    public static String depthFillLabel(int mode) {
+        return mode == DEPTH_FILL_LAYERED ? "分层补洞" : "边缘拉伸";
+    }
+
+    public static String colorPresetLabel(int preset) {
+        switch (preset) {
+            case COLOR_WARM:   return "暖色";
+            case COLOR_COOL:   return "冷色";
+            case COLOR_CUSTOM: return "自定义";
+            default:           return "原色";
+        }
+    }
+
+    public static String viewEyeLabel(int eye) {
+        switch (eye) {
+            case VIEW_EYE_LEFT:  return "仅左眼";
+            case VIEW_EYE_RIGHT: return "仅右眼";
+            default:             return "双眼";
+        }
+    }
+
+    // Custom 360-deg panorama skybox & 3D glTF (.glb) Home environment renderer
+    public static native void clearEnvPanorama();
+    public static native boolean setEnvPanorama(int width, int height, byte[] rgbaBytes, float yawOffsetTurns);
+    public static native void setEnvPanoYaw(float yawOffsetTurns);
+    public static native void setDepthCacheDir(String dir);
+    public static native void setDepthConfig(int mode, int strength, int position, int foreground,
+                                             boolean flatEdges, boolean steadyEdges, int interpMode, int fillMode);
+    public static native void setColorGrade(int preset, float exposure, float contrast, float saturation,
+                                            float gamma, float temperature, float tint);
+    public static native void setStereoViewing(int viewEye, float offsetX, float offsetY, float sphereZoom,
+                                               boolean flipH, boolean flipV, int rotateQuarter);
+    public static native void setScreenStyle(float cornerRadius, boolean editLocked, float hudOpacity);
+    public static native void setSubtitle3d(float popOutPercent, int eyeMode);
+    public static native void clearEnvMesh();
+    public static native boolean setEnvMeshTexture(int texIdx, int width, int height, byte[] rgbaBytes);
+    public static native boolean addEnvMeshPart(float[] verts8, int[] indices, int texIdx,
+                                                float r, float g, float b, float a, boolean unlit);
+    public static native void commitEnvMesh(float yOffset);
 
     // 6DoF .82 ARM64 runtime bridge
     public static native String load6DofRuntime(String runtimeDir);

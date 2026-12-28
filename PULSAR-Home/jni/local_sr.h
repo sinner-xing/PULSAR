@@ -126,6 +126,10 @@ float srTap(mat4 transform, vec2 pixel, vec2 size,
     if (wrapX) pixel.x = lo.x + mod(pixel.x - lo.x, hi.x - lo.x);
     vec2 uv = clamp(pixel, lo + 0.5, hi - 0.5) / size;
     vec2 st = (transform * vec4(uv.x, 1.0-uv.y, 0.0, 1.0)).xy;
+#ifdef WARP_VIDEO
+    if (uEasuActive != 0)
+        return dot(texture(uEasuTex, (uv-uDirectUvCrop.xy)/uDirectUvCrop.zw).rgb, vec3(.299,.587,.114));
+#endif
     return dot(texture(SR_SOURCE, st).rgb, vec3(0.299, 0.587, 0.114));
 }
 
@@ -138,7 +142,10 @@ float srDetail(mat4 transform, vec2 size, vec2 uv,
     float weight = 1.0 - smoothstep(0.40403, 0.57735, length(ray));
     vec2 gain = 1.0 - smoothstep(vec2(0.80), vec2(1.0), footprint);
     float enlarge = max(gain.x, gain.y);
-    bool softCinema = !isCast && enlarge <= 0.0 && max(footprint.x, footprint.y) < 2.4;
+    float maxFoot = max(footprint.x, footprint.y);
+    // Avoid running raw un-mipped 2-texel cinema boosting when strongly minifying (>1.35 texels/px),
+    // which otherwise beats against the mipmap/display grid and produces moire on repeating textures.
+    bool softCinema = !isCast && enlarge <= 0.0 && maxFoot < 1.35;
     if (weight <= 0.0 || (!isCast && !softCinema && enlarge <= 0.0)) return 0.0;
     vec2 lo = lower * size, hi = upper * size;
     vec2 q = uv * size;
@@ -147,6 +154,17 @@ float srDetail(mat4 transform, vec2 size, vec2 uv,
     float w = srTap(transform,q+vec2(-1,0),size,lo,hi,wrapX);
     float e = srTap(transform,q+vec2(1,0),size,lo,hi,wrapX);
     float s = srTap(transform,q+vec2(0,1),size,lo,hi,wrapX);
+    // Moire / periodic-stripe suppressor when either axis is minifying (e.g. Half-SBS 960x1080 vertical minification):
+    // Repeating fine patterns have high Laplacian relative to monotone gradient and beat against the display grid.
+    float minFactor = smoothstep(1.10, 1.85, maxFoot);
+    if (minFactor > 0.0) {
+        float lap2d = abs(c - 0.25 * (n + s + w + e));
+        float grad2d = 0.5 * (abs(e - w) + abs(s - n));
+        float oscRatio = lap2d / max(grad2d, 1e-4);
+        float moireMask = smoothstep(0.60, 1.10, oscRatio);
+        weight *= (1.0 - 0.90 * minFactor * moireMask);
+        if (weight <= 0.001) return 0.0;
+    }
     // Half-SBS / OU can enlarge one dimension while reducing the other.
     // Collapse the shrinking direction to the centre row or column.
     vec2 scale = 1.0 - (vec2(enlarge) - gain);
@@ -216,11 +234,12 @@ float srDetail(mat4 transform, vec2 size, vec2 uv,
         float cap = softCinema ? (20.0 / 255.0) : (24.0 / 255.0);
         detail = clamp(2.0 * (detail + broadDetail), -cap, cap);
     } else if (enlarge > 0.0) {
-        // Add subtle neural edge reinforcement (bounded by headroom) so magnification SR
-        // delivers visibly tighter subpixel edges than plain EASU.
+        // Add subtle neural edge reinforcement (bounded by headroom), tapering off when the
+        // orthogonal axis is minifying so anisotropic Half-SBS/OU never triggers vertical moire.
+        float orthoDamp = 1.0 - smoothstep(1.15, 1.80, maxFoot);
         float headroom = min(low, 1.0 - high);
-        float extraCap = min(0.06, headroom * 0.45);
-        detail += clamp(y * 0.35, -extraCap, extraCap);
+        float extraCap = min(0.05, headroom * 0.40) * orthoDamp;
+        detail += clamp(y * 0.30, -extraCap, extraCap);
     }
     return weight * detail;
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
@@ -16,6 +17,7 @@
 
 #include "android_display_bridge.h"
 #include "present_tracker.h"
+#include "xr_math.h"
 
 namespace pulsar_xr {
 
@@ -48,14 +50,18 @@ struct SlotSync {
     bool inUseByCompositor = false;
     bool gpuReadFaulted = false;
     uint64_t pendingRefs = 0;
+    uint64_t writeGeneration = 0;
     void* readDoneFence = nullptr;  // GLsync created after compositor draw; waited & deleted once on client thread
 };
 
 struct SwapchainSyncState {
     std::array<SlotSync, 3> slots;
+    // Preference only. The slot lock and fences govern actual read/write access.
+    std::atomic<int> displayedIndex{-1};
 };
 
 struct CompositorViewSubmit {
+    int32_t arrayLayer = -1;  // -1 for GL_TEXTURE_2D
     uint32_t glTexture = 0;
     int64_t format = 0;
     int32_t rectX = 0;
@@ -66,10 +72,15 @@ struct CompositorViewSubmit {
     int32_t texH = 0;
     XrFovf fov{};
     uint32_t imageIndex = 0;
+    uint64_t writeGeneration = 0;
     void* writeDoneFence = nullptr;  // GLsync owned by compositor after submission
     std::shared_ptr<SwapchainSyncState> syncState;
 };
 
+// Optional stereo projection and independently positioned quad/cylinder layers.
+constexpr int kMaxPanels = XR_MIN_COMPOSITION_LAYERS_SUPPORTED;
+constexpr int kPanelsPerPass = 4; // GLES 3.0 shader sampler array size
+constexpr int kMaxFrameImages = 2 + kMaxPanels;
 struct CompositorFrameSubmit {
     uint64_t frameIndex = 0;
     XrTime displayTime = 0;            // App-submitted displayTime in xrEndFrame
@@ -95,6 +106,25 @@ struct CompositorFrameSubmit {
     XrResult viewLocateError = XR_SUCCESS;
     XrViewStateFlags viewStateFlags = 0;
     CompositorViewSubmit eyes[2]{};
+    bool headLive = false;
+    uint64_t trackingEpoch = 0;
+    uint32_t recenterSeq = 0;
+    XrQuaternionf sourceEye[2]{QuatIdentity(), QuatIdentity()};
+    bool projectionViewSpace = false;
+    struct Panel {
+        CompositorViewSubmit image{};
+        XrPosef eyeInQuad[2]{};
+        XrExtent2Df size{};
+        bool viewSpace = false;
+        float radius = 0.0f;
+        float centralAngle = 0.0f;
+        XrPosef localToPanel = PoseIdentity();
+        XrEyeVisibility visibility{};
+        XrCompositionLayerFlags flags = 0;
+    } panels[kMaxPanels]{};
+    uint32_t projectionIndex = 0;
+    CompositorViewSubmit& image(int i) { return i < 2 ? eyes[i] : panels[i-2].image; }
+    XrCompositionLayerFlags projectionFlags = 0;
 };
 
 struct CompositorStats {
@@ -109,6 +139,7 @@ struct CompositorStats {
     uint64_t swapFailCount = 0;
     int64_t lastSwapDurationUs = 0;
     int64_t lastPresentTimeNs = -1;
+    ScanoutTiming scanout{};
     int64_t lastPresentDeltaUs = -1;
     uint64_t lastHistPresentFrame = 0;
     uint64_t prevHistPresentFrame = 0;
@@ -126,6 +157,7 @@ public:
     virtual ~ICompositor() = default;
     virtual bool initialize(IDisplayBridge* bridge) = 0;
     virtual void shutdown() = 0;
+    virtual void stopReprojection() {}
     virtual void submitFrame(const CompositorFrameSubmit& frame) = 0;
     virtual void onSwapchainDestroying(const std::shared_ptr<SwapchainSyncState>& syncState) = 0;
     virtual OutputStatus getOutputStatus(std::string* outError = nullptr) const = 0;

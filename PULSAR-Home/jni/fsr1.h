@@ -123,8 +123,9 @@ out vec4 fragColor;
 uniform highp samplerExternalOES uTex;
 uniform mat4 uTexMat;
 uniform vec4 uCrop;
+uniform vec2 uEyeGap;
 void main() {
-    vec2 s = uCrop.xy + vUv * uCrop.zw;
+    vec2 s = uCrop.xy + vUv * uCrop.zw + step(vec2(0.5), vUv) * uEyeGap;
     vec2 t = (uTexMat * vec4(s.x, 1.0 - s.y, 0.0, 1.0)).xy;
     fragColor = vec4(texture(uTex, t).rgb, 1.0);
 }
@@ -158,12 +159,13 @@ static constexpr const char* kDirectEasu = R"GLSL(
 in vec2 vUv;
 out vec4 fragColor;
 uniform vec4 uCrop;
+uniform vec2 uEyeGap;
 uniform vec2 uGrid;
 void main() {
     vec2 cell = floor(vUv * uGrid);
     vec2 extent = uCrop.zw / uGrid;
-    vec2 lo = uCrop.xy + cell * extent;
-    fragColor = vec4(easu(uCrop.xy + vUv * uCrop.zw, lo, lo + extent), 1.0);
+    vec2 lo = uCrop.xy + cell * (extent + uEyeGap);
+    fragColor = vec4(easu(uCrop.xy + vUv * uCrop.zw + cell * uEyeGap, lo, lo + extent), 1.0);
 }
 )GLSL";
 

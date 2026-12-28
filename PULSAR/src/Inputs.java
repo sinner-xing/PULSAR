@@ -32,10 +32,12 @@ final class Inputs {
 
     static final class Imu {
         final long headNs;
+        long arrivalNs; // Live HID receipt, the same monotonic clock as a B frame.
         final float[] head = new float[6];
         final float[][] hands;
         final float[] handSeconds;
         final long[] handUs;
+        int aheadMask; // Per-slot bridge clock discontinuities. Preserve raw handUs.
 
         // .82 bc360, c09e8, c0a80. Keep the float rounding before widening.
         double headSeconds() { return headNs / 1e9f; }
@@ -76,6 +78,13 @@ final class Inputs {
                 if(k==6)return true;
             }
             throw new IOException("手柄 IMU 时间无效 "+slot+" "+handUs[slot]+" 上次 "+lastUs);
+        }
+
+        // SDK .82 CreateVControlInfo (bc218): battery level for each 36-byte slot.
+        static int battery(byte[] raw,int slot) {
+            if(raw[0x30]!=0x20)return -1;
+            int level=raw[0x49+0x24*slot]&255;
+            return level<=100?level:-1;
         }
 
         Imu(byte[] raw) {

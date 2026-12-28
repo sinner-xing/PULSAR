@@ -1,4 +1,6 @@
 #pragma once
+#include <algorithm>
+#include <cmath>
 
 namespace ph {
 
@@ -7,6 +9,7 @@ enum UpscaleMode : int {
     UPSCALE_SGSR1    = 1, // Qualcomm Snapdragon GSR 1.0 (1-pass directional upscale + edge-normal sharpen)
     UPSCALE_LOCAL_SR = 2, // Built-in 24-ReLU subpixel MLP (local_sr.h) + EASU/RCAS base
     UPSCALE_OFF      = 3, // Pure Direct Layer + Mipmap/AF/RGSS baseline (clean A/B reference)
+    UPSCALE_AI_SR    = 4, // Fused MRT FSRCNNX 8-0-4-1 CNN (1080p 3D Half-SBS/OU & 2D Cinema AI SR)
 };
 
 // Exact Huawei VR Glass (CV10) Pancake optical distortion & chromatic aberration model.
@@ -23,6 +26,7 @@ struct Cv10Optics {
     float manualShiftX = 0.0f;    // User fine-tune horizontal fusion shift (-0.20..+0.20)
     float sharpness = 0.65f;      // FSR/SGSR sharpness (0.0=off, 0.35=soft, 0.65=standard, 1.0=crisp)
     int upscaleMode = UPSCALE_FSR1;
+    int subpixelDirection = 0;  // 0 off, ±1 output X, ±2 output Y
     bool localSr = false;
     bool hardwareMipmap = true;   // OES->2D GL_LINEAR_MIPMAP_LINEAR + 4x AF for minification anti-shimmer
     bool distortionEnabled = true;
@@ -32,8 +36,11 @@ struct Cv10Optics {
         if (mm < 55.0f) mm = 55.0f;
         if (mm > 80.0f) mm = 80.0f;
         ipdMeters = mm * 0.001f;
-        // CV10 physical lens center ~64 mm; shift UV center slightly to match software IPD
-        centerShiftX = (mm - 64.0f) * 0.0045f;
+        // CV10 Pancake lenses have fixed physical optical centers (~64 mm).
+        // Shifting the distortion center with IPD introduces artificial prism vergence
+        // that pulls distant screens close; apply IPD strictly via eyePosL/R
+        // (matching PULSAR-OpenXR) and reserve uCenterShift for explicit manualShiftX.
+        centerShiftX = 0.0f;
     }
 
     void setSharpness(float s) {
@@ -43,13 +50,101 @@ struct Cv10Optics {
     }
 
     void setUpscaleMode(int mode) {
-        if (mode < UPSCALE_FSR1 || mode > UPSCALE_OFF) mode = UPSCALE_FSR1;
+        if (mode < UPSCALE_FSR1 || mode > UPSCALE_AI_SR) mode = UPSCALE_FSR1;
         upscaleMode = mode;
         localSr = (mode == UPSCALE_LOCAL_SR);
     }
 
     float totalCenterShift() const {
         return centerShiftX + manualShiftX;
+    }
+};
+
+// Unified real-time viewing & picture tuning parameters (Pass 4 Direct Compositor + Subtitle + Lock).
+struct ViewingTuning {
+    // Color grading (0=Original, 1=Warm 4000K, 2=Cool 8000K, 3=Custom)
+    int colorPreset = 0;
+    float exposure = 0.0f;       // -2.0 .. +2.0 EV
+    float contrast = 1.0f;       // 0.5 .. 1.5
+    float saturation = 1.0f;     // 0.0 .. 2.0
+    float gamma = 1.0f;          // 0.7 .. 1.4 (<1 brightens shadows)
+    float temperature = 6500.0f; // 2700 .. 9000 K
+    float tint = 0.0f;           // -50 .. +50
+
+    // Native 3D / immersive viewing controls
+    int stereoViewEye = 0;       // 0=Both, 1=Left only, 2=Right only
+    float stereoOffsetX = 0.0f;  // -0.10 .. +0.10 eye width fraction
+    float stereoOffsetY = 0.0f;  // -0.05 .. +0.05 eye height fraction
+    float sphereZoom = 1.0f;     // 0.50 .. 1.50 (VR180/360 scale)
+    bool flipH = false;          // Horizontal flip (auto-swaps stereo eyes)
+    bool flipV = false;          // Vertical flip
+    int rotateQuarter = 0;       // 0..3 clockwise 90-deg turns (planar)
+
+    // 3D subtitle depth & eye mode
+    float subtitlePopOut = 30.0f; // 0 .. 60 % toward viewer on flat 3D / 2D->3D
+    int subtitleEyeMode = 0;      // 0=Both, 1=Left only, 2=Right only
+
+    // Screen appearance
+    float cornerRadius = 0.022f;  // 0.0 .. 0.12
+
+    // Geometry lock & HUD opacity
+    bool editLocked = false;
+    float hudOpacity = 1.0f;      // 0.15 .. 1.0
+
+    static void kelvinRgb(float k, float out[3]) {
+        float t = std::max(1000.0f, std::min(20000.0f, k)) * 0.01f;
+        float r = (t <= 66.0f) ? 255.0f : 329.698727446f * std::pow(t - 60.0f, -0.1332047592f);
+        float g = (t <= 66.0f)
+            ? (99.4708025861f * std::log(t) - 161.1195681661f)
+            : (288.1221695283f * std::pow(t - 60.0f, -0.0755148492f));
+        float b = (t >= 66.0f) ? 255.0f
+            : ((t <= 19.0f) ? 0.0f : 138.5177312231f * std::log(t - 10.0f) - 305.0447927307f);
+        out[0] = std::max(0.0f, std::min(255.0f, r)) / 255.0f;
+        out[1] = std::max(0.0f, std::min(255.0f, g)) / 255.0f;
+        out[2] = std::max(0.0f, std::min(255.0f, b)) / 255.0f;
+    }
+
+    bool isColorGraded() const {
+        if (colorPreset == 0) return false;
+        if (colorPreset == 1 || colorPreset == 2) return true;
+        return std::fabs(exposure) > 1e-3f || std::fabs(contrast - 1.0f) > 1e-3f ||
+               std::fabs(saturation - 1.0f) > 1e-3f || std::fabs(gamma - 1.0f) > 1e-3f ||
+               std::fabs(temperature - 6500.0f) > 10.0f || std::fabs(tint) > 0.5f;
+    }
+
+    void computeGradeUniforms(float gainOut[3], float paramsOut[4]) const {
+        if (!isColorGraded()) {
+            gainOut[0] = gainOut[1] = gainOut[2] = 1.0f;
+            paramsOut[0] = 1.0f; paramsOut[1] = 1.0f; paramsOut[2] = 1.0f; paramsOut[3] = 0.0f;
+            return;
+        }
+        float tempK = (colorPreset == 1) ? 4000.0f : (colorPreset == 2) ? 8000.0f : temperature;
+        float tnt = (colorPreset == 3) ? tint : 0.0f;
+        float expEv = (colorPreset == 3) ? exposure : 0.0f;
+        float con = (colorPreset == 3) ? contrast : 1.0f;
+        float gam = (colorPreset == 3) ? gamma : 1.0f;
+        float sat = (colorPreset == 3) ? saturation : 1.0f;
+
+        float kCur[3], kRef[3];
+        kelvinRgb(tempK, kCur);
+        kelvinRgb(6500.0f, kRef);
+        float gr = kCur[0] / std::max(1e-4f, kRef[0]);
+        float gg = kCur[1] / std::max(1e-4f, kRef[1]);
+        float gb = kCur[2] / std::max(1e-4f, kRef[2]);
+        float mag = std::max(0.0f, tnt) / 50.0f;
+        float grn = std::max(0.0f, -tnt) / 50.0f;
+        gr *= (1.0f + 0.12f * mag);
+        gg *= (1.0f + 0.12f * grn - 0.08f * mag);
+        gb *= (1.0f + 0.12f * mag);
+        float luma = std::max(1e-4f, 0.2126f * gr + 0.7152f * gg + 0.0722f * gb);
+        float expScale = std::exp2(std::max(-2.0f, std::min(2.0f, expEv)));
+        gainOut[0] = (gr / luma) * expScale;
+        gainOut[1] = (gg / luma) * expScale;
+        gainOut[2] = (gb / luma) * expScale;
+        paramsOut[0] = std::max(0.5f, std::min(1.5f, con));
+        paramsOut[1] = std::max(0.7f, std::min(1.4f, gam));
+        paramsOut[2] = std::max(0.0f, std::min(2.0f, sat));
+        paramsOut[3] = 0.0f;
     }
 };
 
@@ -92,10 +187,12 @@ uniform int uEye;
 uniform vec4 uDist;            // reserved
 uniform vec4 uDisp;            // reserved
 uniform float uCenterShift;    // IPD + manual optical center shift
+uniform float uVideoSharpness;
 uniform float uSharpness;      // 0.0..1.0 FSR/SGSR sharpness
 uniform int uUpscaleMode;      // 0=FSR1, 1=SGSR1, 2=LocalSR, 3=Off
 uniform float uDim;            // 1.0 = starry home (lights on), 0.14 = dark cinema (lights off)
 uniform int uEnableDistort;
+uniform vec2 uSubpixelShift;
 uniform int uCv10Rotate;       // 1 = CV10 dual-panel hardware rotation (driver_huaweiVR.dll 0x6164/0x617e)
 uniform int uHasSecondaryWin;  // 1 when a non-direct secondary window is rendered in Eye FBO
 uniform int uHasEyeFg;         // 1 when secondary window, 3D controller model, or laser ray is drawn in Eye FBO
@@ -103,20 +200,33 @@ uniform mat3 uTimewarpMat;     // Late-latch ATW rotation matrix: headQ_render^-
 
 // Direct Single-Pass Compositor Layer 1: Primary Content Screen (Phone Cast / 3D Cinema / PC)
 uniform int uDirectSlot; // -1 = inactive, 0 = phone, 1 = cinema, 2 = PC
-uniform highp sampler2D uEasuTex;
-uniform int uEasuActive;
+
 uniform highp sampler2D uScreenDepth;
 uniform vec4 uDepthParams; // half disparity, convergence, model content scale.xy
 uniform float uDepthInset;
+uniform int uDepthFillMode;    // 0=Stretch edges, 1=Layered fill
+uniform int uColorGradeEnabled;
+uniform vec3 uColorGain;
+uniform vec4 uColorParams;     // (contrast, gamma, saturation, 0)
+uniform int uStereoViewEye;    // 0=Both, 1=Left only, 2=Right only
+uniform vec2 uStereoAlign;     // (offsetX, offsetY) inter-eye alignment in eye UV fraction
+uniform vec4 uVideoTransform;  // (flipH, flipV, rotQuarter, 0)
+uniform float uSphereZoom;     // 0.5..1.5 spherical zoom
+uniform vec4 uScreenStyle;     // (cornerRadius, 0, 0, 0)
+uniform int uSubEyeMode;       // 0=Both, 1=Left only, 2=Right only
+uniform float uHudOpacity;     // 0.15..1.0 HUD opacity (dims briefly when tuning 3D depth)
 uniform mat4 uDirectTexMat;
 uniform vec2 uDirectTexSize;   // Actual source texture dimensions (e.g. 3040x1904, 1920x1080)
 uniform vec3 uDirectEyeOrigL;  // Left eye origin in window local space
 uniform vec3 uDirectEyeOrigR;  // Right eye origin in window local space
 uniform mat3 uDirectRayRot;    // View-space ray (at headQ_warp) -> window local space
+uniform mat3 uPrevRayRot;
+uniform vec3 uPrevEyeOrig[2];
+uniform bool uTemporalAA;
 uniform vec4 uDirectGeom;      // (width, height, curvature, radiusR)
 uniform int uDirectStereoMode; // 0=2D, 1=HalfSBS, 2=FullSBS, 3=HalfOU, 4=FullOU
 uniform int uDirectSwapEyes;
-uniform vec4 uDirectUvCrop;    // (offX, offY, scaleX, scaleY)
+
 uniform vec3 uDirectHover;     // (reticleAlpha 0..1, hitU, hitV)
 uniform float uDirectGrabbed;  // 1.0 when grabbed/dragged by 6DoF controller ray
 uniform int uCinemaOverlayState; // Cinema-only (uDirectSlot==1): 0=none, 1=paused play icon, 2=buffering spinner
@@ -209,7 +319,6 @@ vec2 intersectLayerRay(vec3 viewRay, vec3 eyeOrig, mat3 rayRot, vec4 geom, vec2 
         float sq = sqrt(disc);
         float t0 = (-b - sq) / (2.0 * a);
         float t1 = (-b + sq) / (2.0 * a);
-        float bestT = -1.0;
         for (int k = 0; k < 2; ++k) {
             float tk = (k == 0) ? t0 : t1;
             if (tk <= 0.05) continue;
@@ -217,11 +326,11 @@ vec2 intersectLayerRay(vec3 viewRay, vec3 eyeOrig, mat3 rayRot, vec4 geom, vec2 
             float theta = atan(p.x, R - p.z);
             vec2 cand = vec2((theta * R) / w + 0.5, 0.5 - p.y / h);
             if (cand.x >= -pad.x && cand.x <= 1.0 + pad.x && cand.y >= -pad.y && cand.y <= 1.0 + pad.y) {
-                if (bestT < 0.0 || tk < bestT) {
-                    bestT = tk;
-                    uv = cand;
-                    hit = true;
-                }
+                // Same root priority as SpatialWindow. Picture pixels precede padded handles.
+                bool inside = cand.x >= 0.0 && cand.x <= 1.0 && cand.y >= 0.0 && cand.y <= 1.0;
+                if (inside || !hit) uv = cand;
+                hit = true;
+                if (inside) break;
             }
         }
         return uv;
@@ -232,43 +341,129 @@ vec2 depthFrameUv(vec2 uv) {
     return uv * (1.0 - 2.0 * uDepthInset) + uDepthInset;
 }
 
-float screenNearness(float x, float y) {
-    vec2 coord = (vec2(x, y) - 0.5) * uDepthParams.zw + 0.5;
-    return textureLod(uScreenDepth, coord, 0.0).r;
+vec4 depthSample(vec2 uv) {
+    vec2 halfCell = .5 / (vec2(textureSize(uScreenDepth,0))*uDepthParams.zw);
+    vec2 p = clamp(uv,halfCell,1.0-halfCell);
+    return textureLod(uScreenDepth,(p-.5)*uDepthParams.zw+.5,0.0);
 }
 
-// Invert the horizontal projection on the main screen. Keep the reticle,
-// HUD, geometry and chromatic ray separation in display space.
+float screenNearness(float x, float y, int eye) {
+    return depthSample(vec2(x,y))[eye];
+}
+
+// Walk model columns in projection order. R/G locate a crossing; only A
+// identifies which surface is in front when stretched bands overlap.
+vec3 layerHit(float base, float row, int eye, float side, float dx) {
+    float k = uDepthParams.x;
+    float x = base-side*k;
+    vec4 a = depthSample(vec2(x,row));
+    float error = (a[eye]-1.0)*k;
+    vec3 hit = vec3(base,-1.0,0.0);
+    if (error >= 0.0) hit = vec3(x,a.a,a.b);
+    float column = floor(x*side/dx-.5)+1.5;
+    // 384 columns at maximum 2.1875% displacement span under nine cells.
+    for (int i = 0; i < 11; ++i) {
+        float next = side*min(base*side,(column+float(i))*dx);
+        if ((base-next)*side < k*(hit.y-.004)) break;
+        vec4 b = depthSample(vec2(next,row));
+        float e = (next-base)*side+k*b[eye];
+        if ((a[eye]-b[eye])*k > 1.5*dx && a.a-b.a > .03) {
+            // A broken surface has two independent intervals, no sloping bridge.
+            float boundary = (x+next)*.5;
+            float front = base-side*k*a[eye], back = base-side*k*b[eye];
+            if (error <= 0.0 && (boundary-front)*side >= 0.0 && a.a > hit.y)
+                hit = vec3(front,a.a,a.b);
+            else if (e >= 0.0 && (back-boundary)*side >= 0.0 && b.a > hit.y)
+                hit = vec3(back,b.a,b.b);
+        } else if (error < 0.0 && e >= 0.0) {
+            float t = -error/(e-error);
+            float surface = mix(a.a,b.a,t);
+            if (surface > hit.y) hit = vec3(mix(x,next,t),surface,max(a.b,b.b));
+        }
+        if (next == base) break;
+        x = next;
+        a = b;
+        error = e;
+    }
+    return hit;
+}
+
 float screenShift(vec2 uv, int eye) {
-    float shift = (eye == 0 ? 1.0 : -1.0) * uDepthParams.x;
+    float side = (eye == 0) ? 1.0 : -1.0;
+    float shift = side * uDepthParams.x;
     float base = uv.x + shift * uDepthParams.y;
+    if (uDepthFillMode != 0) {
+        vec2 grid = vec2(textureSize(uScreenDepth,0))*uDepthParams.zw;
+        float row = (floor(uv.y*grid.y)+.5)/grid.y;
+        vec3 hit = layerHit(base,row,eye,side,1.0/grid.x);
+        if (hit.z > .3) {
+            float other = row + sign(uv.y-row)/grid.y;
+            vec3 alt = layerHit(base,other,eye,side,1.0/grid.x);
+            float err = abs(hit.y-depthSample(vec2(hit.x,uv.y)).a);
+            if (abs(alt.y-depthSample(vec2(alt.x,uv.y)).a)+.02 < err) hit = alt;
+        }
+        return hit.x-uv.x;
+    }
     float lo = min(base, base - shift), hi = max(base, base - shift);
     for (int i = 0; i < 6; ++i) {
         float x = 0.5 * (lo + hi);
-        if (x + shift * screenNearness(x, uv.y) < base) lo = x;
+        if (x + shift * screenNearness(x, uv.y, eye) <= base) lo = x;
         else hi = x;
     }
-    return base - shift * screenNearness(0.5 * (lo + hi), uv.y) - uv.x;
+    return base - shift * screenNearness(0.5 * (lo + hi), uv.y, eye) - uv.x;
+}
+
+vec2 applyPlanarTransform(vec2 uv) {
+    vec2 p = uv;
+    if (uVideoTransform.x > 0.5) p.x = 1.0 - p.x;
+    if (uVideoTransform.y > 0.5) p.y = 1.0 - p.y;
+    int rq = int(uVideoTransform.z + 0.5);
+    if (rq == 1) p = vec2(p.y, 1.0 - p.x);
+    else if (rq == 2) p = vec2(1.0) - p;
+    else if (rq == 3) p = vec2(1.0 - p.y, p.x);
+    return p;
+}
+
+vec3 applyColorGrade(vec3 rgb) {
+    if (uColorGradeEnabled == 0) return rgb;
+    vec3 c = max((rgb * uColorGain - vec3(0.5)) * uColorParams.x + vec3(0.5), vec3(0.0));
+    if (abs(uColorParams.y - 1.0) > 0.002) {
+        c = pow(c, vec3(uColorParams.y));
+    }
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    return clamp(mix(vec3(luma), c, uColorParams.z), vec3(0.0), vec3(1.0));
 }
 
 vec2 directStereoUv(vec2 uv, int eyeIdx) {
-    int effEye = (uDirectSwapEyes != 0) ? (1 - eyeIdx) : eyeIdx;
-    vec2 s = uv;
+    int effEye = eyeIdx;
+    if (uStereoViewEye == 1) effEye = 0;
+    else if (uStereoViewEye == 2) effEye = 1;
+    bool flipSwap = (uVideoTransform.x > 0.5) && (uDirectStereoMode >= 1 && uDirectStereoMode <= 4);
+    if ((uDirectSwapEyes != 0) != flipSwap) effEye = 1 - effEye;
+    vec2 s = applyPlanarTransform(uv);
+    if (uDirectStereoMode >= 1 && uDirectStereoMode <= 4 && uStereoViewEye == 0) {
+        float alignSign = (eyeIdx == 0) ? -0.5 : 0.5;
+        s = clamp(s + alignSign * uStereoAlign, 0.0, 1.0);
+    }
     if (uDirectStereoMode == 1 || uDirectStereoMode == 2) {
         float trim = 2.0 / (uDirectTexSize.x * uDirectUvCrop.z);
-        s.x = mix(trim, 0.5-trim, uv.x) + 0.5 * float(effEye);
+        s.x = mix(trim, 0.5-trim, s.x) + 0.5 * float(effEye);
     } else if (uDirectStereoMode == 3 || uDirectStereoMode == 4) {
         float trim = 2.0 / (uDirectTexSize.y * uDirectUvCrop.w);
-        s.y = mix(trim, 0.5-trim, uv.y) + 0.5 * float(effEye);
+        s.y = mix(trim, 0.5-trim, s.y) + 0.5 * float(effEye);
     }
     return s;
+}
+
+vec2 croppedSource(vec2 packedUv) {
+    return uDirectUvCrop.xy + packedUv * uDirectUvCrop.zw + step(vec2(0.5), packedUv) * uEyeGap;
 }
 
 vec2 directStereoTransform(vec2 uv, int eyeIdx) {
     vec2 s = directStereoUv(uv, eyeIdx);
     if (uEasuActive != 0) return s; // EASU already applied crop and SurfaceTexture matrix.
     // Crop into active video rect (e.g., 16:9 inside 16:10 Y700 or 20:9 phone) BEFORE sampling OES!
-    s = uDirectUvCrop.xy + s * uDirectUvCrop.zw;
+    s = croppedSource(s);
     vec4 t = uDirectTexMat * vec4(s.x, 1.0 - s.y, 0.0, 1.0);
     return t.xy;
 }
@@ -315,7 +510,10 @@ vec3 directOesLogical(vec2 uv, vec2 lower, vec2 upper, bool wrapX) {
 vec2 sphereRayToUv(vec3 viewRay, int stereoMode, float vFov,
                    out vec2 cellMin, out vec2 cellMax, out float rimAA, out bool hit) {
     const float kPi = 3.14159265359;
-    vec3 dir = normalize(uDirectRayRot * viewRay);
+    vec3 zoomedRay = vec3(viewRay.xy / max(0.5, uSphereZoom), viewRay.z);
+    vec3 dir = normalize(uDirectRayRot * zoomedRay);
+    if (uVideoTransform.x > 0.5) dir.x = -dir.x;
+    if (uVideoTransform.y > 0.5) dir.y = -dir.y;
     cellMin = vec2(0.0);
     cellMax = vec2(1.0);
     rimAA = 1.0;
@@ -392,7 +590,17 @@ vec2 sphereRayToUv(vec3 viewRay, int stereoMode, float vFov,
 // Map spherical UV in [0..1] into sub-eye cropped source UV + safe lower/upper bounds
 vec2 sphereApplyStereo(vec2 uv, vec2 cellMin, vec2 cellMax, int stereoMode, int eyeIdx,
                        out vec2 lower, out vec2 upper) {
-    int effEye = (uDirectSwapEyes != 0) ? (1 - eyeIdx) : eyeIdx;
+    int effEye = eyeIdx;
+    if (uStereoViewEye == 1) effEye = 0;
+    else if (uStereoViewEye == 2) effEye = 1;
+    bool isStereoSphere = (stereoMode == 5 || stereoMode == 7 || stereoMode == 9 || stereoMode == 10
+        || stereoMode == 12 || stereoMode == 13 || stereoMode == 15 || stereoMode == 16);
+    bool flipSwap = (uVideoTransform.x > 0.5) && isStereoSphere;
+    if ((uDirectSwapEyes != 0) != flipSwap) effEye = 1 - effEye;
+    if (isStereoSphere && uStereoViewEye == 0 && stereoMode < 14) {
+        float alignSign = (eyeIdx == 0) ? -0.5 : 0.5;
+        uv = clamp(uv + alignSign * uStereoAlign, 0.0, 1.0);
+    }
     vec2 region = vec2(1.0);
     if (stereoMode == 5 || stereoMode == 10 || stereoMode == 12 || stereoMode == 15) {
         region.x = 0.5;
@@ -406,6 +614,37 @@ vec2 sphereApplyStereo(vec2 uv, vec2 cellMin, vec2 cellMax, int stereoMode, int 
     upper = origin + cellMax * extent - inset;
     if (stereoMode >= 14) return clamp(origin + uv * extent, lower, upper);
     return mix(lower, upper, uv);
+}
+#endif
+
+#if !WARP_ENABLE_SPHERE
+// Re-evaluate both temporal sample positions on the current source. Reflect the
+// previous tap around the late pose to keep the perceived center on that pose.
+vec3 temporalMip(vec2 uv, vec2 stepUv, vec2 lo, vec2 hi, vec2 gx, vec2 gy) {
+    vec3 a = textureGrad(uEasuTex, clamp(uv - stepUv, lo, hi), gx, gy).rgb;
+    vec3 b = textureGrad(uEasuTex, clamp(uv + stepUv, lo, hi), gx, gy).rgb;
+    return toSrgb(0.5 * (toLin(a) + toLin(b)));
+}
+
+// Restrict overshoot at neutral, high-contrast strokes with a flat side.
+// Leave the interior of the local luma range and colored detail alone.
+vec3 protectStroke(vec3 rgb, vec3 enhanced, vec3 c, vec3 n, vec3 w, vec3 e, vec3 s) {
+    const vec3 y = vec3(0.299, 0.587, 0.114);
+    float l = dot(c, y);
+    vec4 d = vec4(dot(w, y), dot(n, y), dot(e, y), dot(s, y)) - l;
+    float lo = min(0.0, min(min(d.x, d.y), min(d.z, d.w)));
+    float hi = max(0.0, max(max(d.x, d.y), max(d.z, d.w)));
+    vec4 a = abs(d);
+    // A step has a plateau on the same axis as its steep side. A periodic
+    // peak can be flat along the other axis and must not be mistaken for type.
+    vec2 edge = max(a.xy, a.zw);
+    vec2 plateau = min(a.xy, a.zw);
+    vec2 axis = smoothstep(vec2(0.18), vec2(0.38), edge)
+              * (1.0 - smoothstep(vec2(0.03), vec2(0.10), plateau));
+    float chroma = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+    float stroke = max(axis.x, axis.y) * (1.0 - smoothstep(0.03, 0.10, chroma));
+    float amount = dot(enhanced - rgb, y);
+    return clamp(enhanced + stroke * (clamp(amount, lo, hi) - amount), 0.0, 1.0);
 }
 #endif
 
@@ -438,6 +677,11 @@ vec3 applyLumaRcas(vec3 rgb, vec3 base, vec3 n, vec3 w, vec3 e, vec3 s,
     return clamp(rgb + vec3(detail), 0.0, 1.0);
 }
 
+float screenDistance(vec2 uv, float aspect, vec2 halfSize, float radius) {
+    vec2 q = abs((uv - 0.5) * vec2(aspect, 1.0)) - (halfSize - vec2(radius));
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+}
+
 vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
     // Huawei CV10 physical LCD mounting (verified from driver_huaweiVR.dll ComputeDistortion @0x6130):
     // Left eye panel:  texUv = (eyeUv.y, 1.0 - eyeUv.x)
@@ -464,7 +708,7 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
         float px = (logicalUv.x - 0.5 + sideSign * uCenterShift * 0.5) * kPanelW
                  + (sideSign < 0.0 ? 0.000024 : 0.0);
         float py = (logicalUv.y - 0.5) * kPanelW
-                 + (sideSign > 0.0 ? -0.000024 : 0.0);
+                 + (sideSign > 0.0 ? 0.000024 : 0.0);
         float r2 = px * px + py * py;
 
         // Outside physical circular lens aperture (r > ~21.0mm): clip cleanly before high-order poly diverges
@@ -495,7 +739,7 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
     //    (dFdx/dFdy remain strictly in uniform control flow inside if (uDirectSlot >= 0).)
     bool hitG = false;
     vec2 dUvG = vec2(-1.0);
-    float directEdgeAA = 0.0;
+    vec3 coverage = vec3(0.0);
     vec3 directRgb = vec3(0.0);
     float aspect = 1.0;
     vec2 sp = vec2(0.0);
@@ -541,7 +785,7 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
         float texelsPerPx = max(srcFootprint.x, srcFootprint.y);
 
         if (hitG) {
-            directEdgeAA = rimG;
+            coverage = vec3(rimG);
             vec2 cMinR, cMaxR, cMinB, cMaxB;
             float rimR = 1.0, rimB = 1.0;
             bool hitR = false, hitB = false;
@@ -564,7 +808,7 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
                 usedSgsr = true;
             }
 #else
-            if (anyMagnifying && (uUpscaleMode == 0 || uUpscaleMode == 2) && uSharpness > 0.0) {
+            if (anyMagnifying && (uUpscaleMode == 0 || uUpscaleMode == 2 || uUpscaleMode == 4) && uSharpness > 0.0) {
                 // Single-pass FSR 1.0 EASU directly on native full-res OES texture
                 base = easuDirect(sUvG, sLower, sUpper, uDirectTexSize, uDirectTexMat, wrapX);
             }
@@ -620,9 +864,10 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
                 }
 #else
                 float rcasCap = (uUpscaleMode == 2 && srApplied > 0.004) ? 0.72 : 1.0;
-                directRgb = applyLumaRcas(directRgb, preSrBase, n, w, e, s, uSharpness * rcasCap, texelsPerPx, false);
+                directRgb = applyLumaRcas(directRgb, preSrBase, n, w, e, s, uVideoSharpness * rcasCap, texelsPerPx, false);
 #endif
             }
+            directRgb = applyColorGrade(directRgb);
         }
     }
 #else
@@ -643,16 +888,75 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
         vec2 srFootprint = max(abs(dFdx(logicalG * uDirectUvCrop.zw * uDirectTexSize)),
                                abs(dFdy(logicalG * uDirectUvCrop.zw * uDirectTexSize)));
 
+        // The unclipped silhouette supplies the pixel footprint even outside the video UVs.
+        aspect = directAspect;
+        sp = (dUvG - 0.5) * vec2(aspect, 1.0);
+        hb = vec2(aspect * 0.5, 0.5);
+        float cr = min(uScreenStyle.x, min(hb.x, hb.y) * 0.35);
+        sd = screenDistance(dUvG, aspect, hb, cr);
+        float aa = clamp(0.75 * fwidth(sd), 0.0001, 0.015);
         if (hitG) {
-            bool hitR = false, hitB = false;
-            vec2 dUvR = intersectLayerRay(rayR, eyeOrig, uDirectRayRot, uDirectGeom, kDirectPad, hitR);
-            vec2 dUvB = intersectLayerRay(rayB, eyeOrig, uDirectRayRot, uDirectGeom, kDirectPad, hitB);
+            // Proximity-revealed external 4-corner & bottom drag-handle states
+            float anyGrab = (uDirectGrabbed > 0.5) ? 1.0 : 0.0;
+            isResizeGrab = (uDirectGrabbed > 1.5) ? 1.0 : 0.0;
+            float safeAsp = clamp(aspect, 0.45, 2.5);
+            float hbx = safeAsp * 0.5;
+            float hby = 0.5;
+            float armLen = min(0.15, min(hbx, hby) * 0.48);
+            if (uDirectHover.x > 0.04) {
+                vec2 hsp = (uDirectHover.yz - 0.5) * vec2(safeAsp, 1.0);
+                vec2 hin = vec2(hbx, hby) - abs(hsp);
+                vec2 hout = max(abs(hsp) - vec2(hbx, hby), vec2(0.0));
+                float houtDist = length(hout);
+                if (hin.x <= armLen && hin.y <= armLen && houtDist <= 0.11) {
+                    if (houtDist >= 0.002) {
+                        hovCorner = (hsp.x >= 0.0 ? 1 : 0) + (hsp.y >= 0.0 ? 2 : 0);
+                        hovCornerDirect = true;
+                    } else if (min(hin.x, hin.y) <= 0.075) {
+                        hovCorner = (hsp.x >= 0.0 ? 1 : 0) + (hsp.y >= 0.0 ? 2 : 0);
+                    }
+                }
+            }
+            float barHalfU = clamp(0.24 / safeAsp, 0.12, 0.24);
+            hovBottomBarDirect = (uDirectHover.x > 0.04) && (hovCorner < 0)
+                && (abs(uDirectHover.y - 0.5) <= barHalfU)
+                && (uDirectHover.z >= 1.005 && uDirectHover.z <= 1.105);
+            hovBottomBar = hovBottomBarDirect || ((uDirectHover.x > 0.04) && (hovCorner < 0)
+                && (abs(uDirectHover.y - 0.5) <= barHalfU)
+                && (uDirectHover.z >= 0.94 && uDirectHover.z <= 1.11));
+            hovTopBarDirect = (uDirectHover.x > 0.04) && (hovCorner < 0)
+                && (abs(uDirectHover.y - 0.5) <= barHalfU)
+                && (uDirectHover.z >= -0.105 && uDirectHover.z <= -0.005);
+            hovTopBar = hovTopBarDirect || ((uDirectHover.x > 0.04) && (hovCorner < 0)
+                && (abs(uDirectHover.y - 0.5) <= barHalfU)
+                && (uDirectHover.z >= -0.11 && uDirectHover.z <= 0.06));
+            isMoveGrab = (uDirectGrabbed > 0.5 && uDirectGrabbed < 1.5);
 
             vec2 uvMin, uvMax;
             directSubEyeBounds(eyeIdx, uvMin, uvMax);
+
+            // CV10 dispersion reaches ~6 panel pixels near the lens edge.
+            // Reuse the content rays for the silhouette, including its outer fringe.
+            vec3 edgeDistance = vec3(sd);
+            vec2 dUvR = dUvG, dUvB = dUvG;
+            if (sd < 10.0 * aa) {
+                bool hitR, hitB;
+                dUvR = intersectLayerRay(rayR, eyeOrig, uDirectRayRot, uDirectGeom, kDirectPad, hitR);
+                dUvB = intersectLayerRay(rayB, eyeOrig, uDirectRayRot, uDirectGeom, kDirectPad, hitB);
+                if (sd > -0.0028 - 10.0 * aa) {
+                    edgeDistance.r = hitR ? screenDistance(dUvR, aspect, hb, cr) : 1.0;
+                    edgeDistance.b = hitB ? screenDistance(dUvB, aspect, hb, cr) : 1.0;
+                    coverage = 1.0 - smoothstep(-aa, aa, edgeDistance);
+                } else {
+                    coverage = vec3(1.0);
+                }
+            }
+            if (!all(equal(coverage, vec3(0.0)))) {
             vec2 offset = vec2(0.0);
             if (uDepthParams.x > 0.0) {
-                offset.x = screenShift(framedG, eyeIdx);
+                int depthEye = (uStereoViewEye == 1) ? 0 : ((uStereoViewEye == 2) ? 1 : eyeIdx);
+                if (uDirectSwapEyes != 0) depthEye = 1 - depthEye;
+                offset.x = screenShift(framedG, depthEye);
                 tG = directStereoTransform(clamp(framedG + offset, 0.0, 1.0), eyeIdx);
             }
 
@@ -674,13 +978,29 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
             }
 
             vec2 tGc = clamp(tG, uvMin, uvMax);
-            vec2 tR = clamp(directStereoTransform(clamp(depthFrameUv(hitR ? dUvR : dUvG) + offset, 0.0, 1.0), eyeIdx), uvMin, uvMax);
-            vec2 tB = clamp(directStereoTransform(clamp(depthFrameUv(hitB ? dUvB : dUvG) + offset, 0.0, 1.0), eyeIdx), uvMin, uvMax);
+            vec2 tR = clamp(directStereoTransform(clamp(depthFrameUv(dUvR) + offset, 0.0, 1.0), eyeIdx), uvMin, uvMax);
+            vec2 tB = clamp(directStereoTransform(clamp(depthFrameUv(dUvB) + offset, 0.0, 1.0), eyeIdx), uvMin, uvMax);
+
+            // dx/dy already map output pixels to the rotated, cropped eye texture.
+            if (any(notEqual(uSubpixelShift, vec2(0.0)))) {
+                vec2 shift = dx * uSubpixelShift.x + dy * uSubpixelShift.y;
+                tR = clamp(tR + shift, uvMin, uvMax);
+                tB = clamp(tB - shift, uvMin, uvMax);
+            }
 
             bool useHardwareMip = (uEasuActive == 2);
-            // -0.62 LOD bias (0.65x gradient) with linear-light mip levels keeps edges bright & fringe-free
-            vec2 mipDx = dx * 0.65;
-            vec2 mipDy = dy * 0.65;
+            // Preserve near-native detail; widen the footprint only on reduced axes.
+            vec2 mipScale = mix(vec2(0.65), vec2(0.80),
+                                smoothstep(vec2(1.8), vec2(2.7), srcFootprint));
+            if (useHardwareMip && uDirectSlot == 1 && uUpscaleMode == 4) {
+                // SR doubles texel density only on reconstructed axes. Balance
+                // the source and output filter widths without disabling mip AA.
+                vec2 nativeScale = mix(vec2(0.65), vec2(0.80),
+                                       smoothstep(vec2(1.8), vec2(2.7), srFootprint));
+                mipScale = mix(mipScale, nativeScale, 0.5);
+            }
+            vec2 mipDx = dx * mipScale;
+            vec2 mipDy = dy * mipScale;
 
             // Fade in the fallback RGSS filter near 1:1 when not using hardware mipmaps
             float rgssBlend = smoothstep(0.95, 1.75, texelsPerPx);
@@ -692,13 +1012,13 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
             vec3 base;
             float r, b;
 
-            vec2 logicalSample = uDirectUvCrop.xy + directStereoUv(clamp(framedG + offset, 0.0, 1.0), eyeIdx) * uDirectUvCrop.zw;
-            vec2 eyeLo = uDirectUvCrop.xy + directStereoUv(vec2(0.0), eyeIdx) * uDirectUvCrop.zw;
-            vec2 eyeHi = uDirectUvCrop.xy + directStereoUv(vec2(1.0), eyeIdx) * uDirectUvCrop.zw;
+            vec2 logicalSample = croppedSource(directStereoUv(clamp(framedG + offset, 0.0, 1.0), eyeIdx));
+            vec2 eyeLo = croppedSource(directStereoUv(vec2(0.0), eyeIdx));
+            vec2 eyeHi = croppedSource(directStereoUv(vec2(1.0), eyeIdx));
 
 #if WARP_ENABLE_SGSR
             // Single-pass SGSR 1.0 whenever ANY axis magnifies (720p, Half-SBS/OU 1080p, zoomed 1080p)
-            if (uUpscaleMode == 1 && anyMagnifying && uEasuActive == 0) {
+            if (uUpscaleMode == 1 && anyMagnifying && (uEasuActive == 0 || uEasuActive == 3)) {
                 base = sgsr1Direct(logicalSample, eyeLo, eyeHi, uDirectTexSize, uDirectTexMat, false, uSharpness);
                 vec3 rawG = directLoad(tGc);
                 r = clamp(base.r + (directLoad(tR).r - rawG.r), 0.0, 1.0);
@@ -708,9 +1028,30 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
             else
 #endif
             if (useHardwareMip) {
-                base = textureGrad(uEasuTex, tGc, mipDx, mipDy).rgb;
-                r = textureGrad(uEasuTex, tR, mipDx, mipDy).r;
-                b = textureGrad(uEasuTex, tB, mipDx, mipDy).b;
+                vec2 stepUv = vec2(0.0);
+                if (uTemporalAA) {
+                    bool prevHit;
+                    vec2 prev = intersectLayerRay(rayG, uPrevEyeOrig[eyeIdx], uPrevRayRot, uDirectGeom,
+                                                  vec2(0.0), prevHit);
+                    if (prevHit) {
+                        vec2 delta = directStereoUv(prev, eyeIdx) - logicalG;
+                        // Bound the temporal radius to 1/3 panel pixel, including during fast turns.
+                        mat2 uvPerPixel = mat2(dx, dy);
+                        if (abs(determinant(uvPerPixel)) > 1e-10) {
+                            vec2 pixels = inverse(uvPerPixel) * delta;
+                            stepUv = delta / max(1.0, 3.0 * length(pixels));
+                        }
+                    }
+                }
+                if (any(notEqual(stepUv, vec2(0.0)))) {
+                    base = temporalMip(tGc, stepUv, uvMin, uvMax, mipDx, mipDy);
+                    r = temporalMip(tR, stepUv, uvMin, uvMax, mipDx, mipDy).r;
+                    b = temporalMip(tB, stepUv, uvMin, uvMax, mipDx, mipDy).b;
+                } else {
+                    base = textureGrad(uEasuTex, tGc, mipDx, mipDy).rgb;
+                    r = textureGrad(uEasuTex, tR, mipDx, mipDy).r;
+                    b = textureGrad(uEasuTex, tB, mipDx, mipDy).b;
+                }
             } else if (phone && needRgss) {
                 // Fallback 4-tap RGSS if hardware mipmap FBO is unavailable
                 vec2 span = smoothstep(vec2(0.95), vec2(1.75), srcFootprint)
@@ -795,20 +1136,18 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
                     e = toSrgb(mix(ne, se, k));
                     s = toSrgb(mix(se, sw, k));
                 }
+                vec3 beforeSharpen = directRgb;
 #if WARP_ENABLE_SGSR
                 if (uUpscaleMode == 1) {
                     directRgb = applySgsrMinifySharpen(directRgb, preSrBase, n, w, e, s, uSharpness, origTexelsPerPx, uDirectSlot == 0);
                 }
 #else
                 float rcasCap = (uUpscaleMode == 2 && srApplied > 0.004) ? 0.72 : 1.0;
-                directRgb = applyLumaRcas(directRgb, preSrBase, n, w, e, s, uSharpness * rcasCap, origTexelsPerPx, uDirectSlot == 0);
+                directRgb = applyLumaRcas(directRgb, preSrBase, n, w, e, s, uVideoSharpness * rcasCap, origTexelsPerPx, uDirectSlot == 0);
 #endif
+                directRgb = protectStroke(beforeSharpen, directRgb, preSrBase, n, w, e, s);
             }
-
-            // Ultra-thin machined glass hairline bezel (stealth-fades when lights are off for pure OLED immersion)
-            aspect = uDirectGeom.x / max(0.001, uDirectGeom.y);
-            sp = (dUvG - 0.5) * vec2(aspect, 1.0);
-            hb = vec2(aspect * 0.5, 0.5);
+            directRgb = applyColorGrade(directRgb);
 
             // Cinema-only (uDirectSlot == 1) center overlay: 1 = paused play icon (matches idle style), 2 = buffering spinner
             if (uDirectSlot == 1 && uCinemaOverlayState != 0) {
@@ -866,56 +1205,17 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
                     directRgb = mix(directRgb, arcCol, ringMask * arc * 0.96);
                 }
             }
-            float cr = min(0.022, min(hb.x, hb.y) * 0.16);
-            vec2 q = abs(sp) - (hb - vec2(cr));
-            sd = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - cr;
-
-            float anyGrab = (uDirectGrabbed > 0.5) ? 1.0 : 0.0;
-            isResizeGrab = (uDirectGrabbed > 1.5) ? 1.0 : 0.0;
-            float rimWidth = mix(0.0018, 0.0028, anyGrab);
-            float rimMask = smoothstep(-rimWidth, -0.0005, sd) * smoothstep(0.0010, -0.0002, sd);
-            float topSpec = smoothstep(0.35, 0.0, dUvG.y) * 0.22;
-            vec3 idleRim = vec3(0.46, 0.54, 0.64) + vec3(0.24, 0.28, 0.34) * topSpec;
-            vec3 grabRim = mix(vec3(0.55, 0.96, 0.92), vec3(0.98, 0.88, 0.52), isResizeGrab);
-            float idleRimBase = mix(0.0, 0.025, smoothstep(0.01, 0.08, uDim));
-            float rimStrength = mix(mix(idleRimBase, 0.24, roomLight), 0.78, anyGrab);
-            directRgb = mix(directRgb, mix(idleRim, grabRim, anyGrab), rimMask * rimStrength);
-
-            // Proximity-revealed external 4-corner & bottom drag-handle states
-            float safeAsp = clamp(aspect, 0.45, 2.5);
-            float hbx = safeAsp * 0.5;
-            float hby = 0.5;
-            float armLen = min(0.15, min(hbx, hby) * 0.48);
-            if (uDirectHover.x > 0.04) {
-                vec2 hsp = (uDirectHover.yz - 0.5) * vec2(safeAsp, 1.0);
-                vec2 hin = vec2(hbx, hby) - abs(hsp);
-                vec2 hout = max(abs(hsp) - vec2(hbx, hby), vec2(0.0));
-                float houtDist = length(hout);
-                if (hin.x <= armLen && hin.y <= armLen && houtDist <= 0.11) {
-                    if (houtDist >= 0.002) {
-                        hovCorner = (hsp.x >= 0.0 ? 1 : 0) + (hsp.y >= 0.0 ? 2 : 0);
-                        hovCornerDirect = true;
-                    } else if (min(hin.x, hin.y) <= 0.075) {
-                        hovCorner = (hsp.x >= 0.0 ? 1 : 0) + (hsp.y >= 0.0 ? 2 : 0);
-                    }
-                }
+            {
+                float rimWidth = max(aa, mix(0.0012, 0.0028, anyGrab));
+                vec3 rimMask = smoothstep(-rimWidth - aa, -rimWidth + aa, edgeDistance);
+                float topSpec = (1.0 - smoothstep(0.0, 0.35, dUvG.y)) * 0.22;
+                vec3 idleRim = vec3(0.54 + 0.28 * topSpec);
+                vec3 grabRim = mix(vec3(0.55, 0.96, 0.92), vec3(0.98, 0.88, 0.52), isResizeGrab);
+                float idleRimBase = mix(0.0, 0.025, smoothstep(0.01, 0.08, uDim));
+                float rimStrength = mix(mix(idleRimBase, 0.14, roomLight), 0.78, anyGrab);
+                directRgb = mix(directRgb, mix(idleRim, grabRim, anyGrab), rimMask * rimStrength);
             }
-            float barHalfU = clamp(0.24 / safeAsp, 0.12, 0.24);
-            hovBottomBarDirect = (uDirectHover.x > 0.04) && (hovCorner < 0)
-                && (abs(uDirectHover.y - 0.5) <= barHalfU)
-                && (uDirectHover.z >= 1.005 && uDirectHover.z <= 1.105);
-            hovBottomBar = hovBottomBarDirect || ((uDirectHover.x > 0.04) && (hovCorner < 0)
-                && (abs(uDirectHover.y - 0.5) <= barHalfU)
-                && (uDirectHover.z >= 0.94 && uDirectHover.z <= 1.11));
-            hovTopBarDirect = (uDirectHover.x > 0.04) && (hovCorner < 0)
-                && (abs(uDirectHover.y - 0.5) <= barHalfU)
-                && (uDirectHover.z >= -0.105 && uDirectHover.z <= -0.005);
-            hovTopBar = hovTopBarDirect || ((uDirectHover.x > 0.04) && (hovCorner < 0)
-                && (abs(uDirectHover.y - 0.5) <= barHalfU)
-                && (uDirectHover.z >= -0.11 && uDirectHover.z <= 0.06));
-            isMoveGrab = (uDirectGrabbed > 0.5 && uDirectGrabbed < 1.5);
-
-            directEdgeAA = smoothstep(0.0018, -0.0018, sd);
+            } // end covered screen
         }
     }
 #endif
@@ -923,44 +1223,34 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
     // 2. Sample Eye FBO ONLY when needed (skipped entirely under opaque cinema screen with no Eye foreground!)
     vec3 homeRgb = vec3(0.0);
     float fgTag = 0.0;
-    bool needEyeFbo = (uHasEyeFg != 0) || (uDirectSlot < 0) || !hitG || (directEdgeAA < 0.999);
+    bool opaque = all(greaterThanEqual(coverage, vec3(0.999)));
+    bool needEyeFbo = (uHasEyeFg != 0) || (uDirectSlot < 0) || !hitG || !opaque;
     if (needEyeFbo) {
         vec4 eyeSampleG = texture(tex, uvG);
-        float eyeR = texture(tex, clamp(uvR, 0.0, 1.0)).r;
-        float eyeB = texture(tex, clamp(uvB, 0.0, 1.0)).b;
-        homeRgb = vec3(eyeR, eyeSampleG.g, eyeB);
         fgTag = eyeSampleG.a; // 0 = sky/floor; (0..0.55] = secondary window; >0.65 (or >0 if no secondary) = laser ray
+        bool onlyOverlayFg = (uDirectSlot >= 0) && hitG && opaque;
+        if (!onlyOverlayFg || fgTag > 0.005) {
+            float eyeR = texture(tex, clamp(uvR, 0.0, 1.0)).r;
+            float eyeB = texture(tex, clamp(uvB, 0.0, 1.0)).b;
+            homeRgb = vec3(eyeR, eyeSampleG.g, eyeB);
 
-        // RCAS on the resolved eye image, including projected VR180/360.
-        // Keep the backdrop and foreground controllers outside this pass.
-        if (uHasSecondaryWin != 0 && uSharpness > 0.0 && fgTag > 0.0 && fgTag <= 0.55) {
-            vec2 px = 1.0 / vec2(textureSize(tex,0));
-            vec2 dx = vec2(px.x,0.0), dy = vec2(0.0,px.y);
-            vec3 sharp = rcas(eyeSampleG.rgb,
-                texture(tex,uvG-dy).rgb, texture(tex,uvG-dx).rgb,
-                texture(tex,uvG+dx).rgb, texture(tex,uvG+dy).rgb, uSharpness);
-            homeRgb = clamp(homeRgb + (sharp-eyeSampleG.rgb), 0.0, 1.0);
+            // Eye FBO only holds backdrop, secondary non-primary windows, performance monitor,
+            // and laser/controller foreground — never apply main-screen RCAS sharpening here.
         }
     }
 
-    vec3 outRgb = (uDirectSlot >= 0 && hitG && directEdgeAA >= 0.999) ? directRgb : homeRgb;
+    vec3 outRgb = (uDirectSlot >= 0 && hitG && opaque) ? directRgb : homeRgb;
     if (uDirectSlot >= 0 && hitG) {
-        if (directEdgeAA < 0.999) {
-            outRgb = mix(homeRgb, directRgb, directEdgeAA);
+        if (!opaque) {
+            outRgb = mix(homeRgb, directRgb, coverage);
         }
         // If a non-direct secondary window exists in Eye FBO (tagged in alpha 0..0.55), keep it visible
         if (uHasSecondaryWin != 0 && fgTag > 0.01 && fgTag <= 0.62) {
             outRgb = mix(outRgb, homeRgb, clamp(fgTag * 2.0, 0.0, 1.0));
         }
 
-        // Planar screen frame shadow, external resize/drag handles, and reticle (skipped for spherical VR180/360)
+        // Planar screen external resize/drag handles, and reticle (skipped for spherical VR180/360)
 #if !WARP_ENABLE_SPHERE
-        // Subtle outer ambient frame shadow (lights-on home only; disappears completely in dark cinema)
-        if (roomLight > 0.02 && sd > 0.0) {
-            float sh = exp(-sd * 32.0) * 0.22 * roomLight;
-            outRgb *= (1.0 - sh);
-        }
-
         // External 4-corner curved resize/depth arc strictly OUTSIDE the screen border (sd = 0.022).
         // Revealed only on corner proximity (frosted silver) -> direct hover (cyan) -> active resize (champagne gold).
         int arcCorner = (isResizeGrab > 0.5) ? int(uDirectGrabbed - 1.5) : hovCorner;
@@ -1056,62 +1346,30 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
     }
 
     // 2.5. Direct Single-Pass Compositor Layer 1.5: Cinema-Following Independent Subtitle Layer
-    // Anchored directly below the Cinema big screen; follows move/resize/distance/gimbal/0DoF with 2x Retina sharpness!
-    if (uSubActive != 0) {
+    // Zero texture math outside sHitG so non-subtitle pixels stay fast at 90Hz!
+    if (uSubActive != 0 && (uSubEyeMode == 0 || (uSubEyeMode - 1) == eyeIdx)) {
         vec3 sEyeOrig = (eyeIdx == 0) ? uSubEyeOrigL : uSubEyeOrigR;
         bool sHitG = false;
         vec2 sUvG = intersectLayerRay(rayG, sEyeOrig, uSubRayRot, uSubGeom, vec2(0.0), sHitG);
-
-        // Compute screen-space derivative in uniform control flow before branching
-        vec2 stG = (uSubTexMat * vec4(clamp(sUvG.x, 0.0, 1.0), 1.0 - clamp(sUvG.y, 0.0, 1.0), 0.0, 1.0)).xy;
-        vec2 sdx = clamp(dFdx(stG), vec2(-0.004), vec2(0.004));
-        vec2 sdy = clamp(dFdy(stG), vec2(-0.004), vec2(0.004));
-
         if (sHitG) {
-            bool sHitR = false, sHitB = false;
-            vec2 sUvR = intersectLayerRay(rayR, sEyeOrig, uSubRayRot, uSubGeom, vec2(0.0), sHitR);
-            vec2 sUvB = intersectLayerRay(rayB, sEyeOrig, uSubRayRot, uSubGeom, vec2(0.0), sHitB);
-
             vec2 sMin = 0.5 / max(uSubTexSize, vec2(1024.0, 192.0));
             vec2 sMax = 1.0 - sMin;
-            vec2 stGc = clamp(stG, sMin, sMax);
-            vec2 stR = clamp((uSubTexMat * vec4(clamp(sHitR ? sUvR.x : sUvG.x, 0.0, 1.0),
-                                                1.0 - clamp(sHitR ? sUvR.y : sUvG.y, 0.0, 1.0), 0.0, 1.0)).xy, sMin, sMax);
-            vec2 stB = clamp((uSubTexMat * vec4(clamp(sHitB ? sUvB.x : sUvG.x, 0.0, 1.0),
-                                                1.0 - clamp(sHitB ? sUvB.y : sUvG.y, 0.0, 1.0), 0.0, 1.0)).xy, sMin, sMax);
-
-            vec2 so1 =  0.375 * sdx + 0.125 * sdy;
-            vec2 so2 = -0.125 * sdx + 0.375 * sdy;
-            vec2 so3 = -0.375 * sdx - 0.125 * sdy;
-            vec2 so4 =  0.125 * sdx - 0.375 * sdy;
-
-            vec4 ss1 = texture(uSubTex, clamp(stGc + so1, sMin, sMax));
-            vec4 ss2 = texture(uSubTex, clamp(stGc + so2, sMin, sMax));
-            vec4 ss3 = texture(uSubTex, clamp(stGc + so3, sMin, sMax));
-            vec4 ss4 = texture(uSubTex, clamp(stGc + so4, sMin, sMax));
-            float saSum = ss1.a + ss2.a + ss3.a + ss4.a;
-            float subAlpha = saSum * 0.25;
-            if (subAlpha > 0.002) {
-                vec3 sgLin = (toLin(ss1.rgb) * ss1.a + toLin(ss2.rgb) * ss2.a +
-                              toLin(ss3.rgb) * ss3.a + toLin(ss4.rgb) * ss4.a) / max(saSum, 1e-4);
-                vec3 subG = toSrgb(sgLin);
-
-                vec4 sr1 = texture(uSubTex, clamp(stR + so1 * 0.65, sMin, sMax));
-                vec4 sr2 = texture(uSubTex, clamp(stR + so3 * 0.65, sMin, sMax));
-                float srSum = sr1.a + sr2.a;
-                float srCh = (srSum > 1e-4)
-                    ? sqrt((sr1.r * sr1.r * sr1.a + sr2.r * sr2.r * sr2.a) / srSum)
-                    : subG.r;
-
-                vec4 sb1 = texture(uSubTex, clamp(stB + so2 * 0.65, sMin, sMax));
-                vec4 sb2 = texture(uSubTex, clamp(stB + so4 * 0.65, sMin, sMax));
-                float sbSum = sb1.a + sb2.a;
-                float sbCh = (sbSum > 1e-4)
-                    ? sqrt((sb1.b * sb1.b * sb1.a + sb2.b * sb2.b * sb2.a) / sbSum)
-                    : subG.b;
-
-                vec3 subCol = vec3(srCh, subG.g, sbCh);
-                outRgb = mix(outRgb, subCol, clamp(subAlpha, 0.0, 1.0));
+            vec2 stG = clamp((uSubTexMat * vec4(clamp(sUvG.x, 0.0, 1.0),
+                                                1.0 - clamp(sUvG.y, 0.0, 1.0), 0.0, 1.0)).xy, sMin, sMax);
+            vec4 sg = texture(uSubTex, stG);
+            if (sg.a > 0.004) {
+                bool sHitR = false, sHitB = false;
+                vec2 sUvR = intersectLayerRay(rayR, sEyeOrig, uSubRayRot, uSubGeom, vec2(0.0), sHitR);
+                vec2 sUvB = intersectLayerRay(rayB, sEyeOrig, uSubRayRot, uSubGeom, vec2(0.0), sHitB);
+                vec2 stR = clamp((uSubTexMat * vec4(clamp(sHitR ? sUvR.x : sUvG.x, 0.0, 1.0),
+                                                    1.0 - clamp(sHitR ? sUvR.y : sUvG.y, 0.0, 1.0), 0.0, 1.0)).xy, sMin, sMax);
+                vec2 stB = clamp((uSubTexMat * vec4(clamp(sHitB ? sUvB.x : sUvG.x, 0.0, 1.0),
+                                                    1.0 - clamp(sHitB ? sUvB.y : sUvG.y, 0.0, 1.0), 0.0, 1.0)).xy, sMin, sMax);
+                vec4 sr = texture(uSubTex, stR);
+                vec4 sb = texture(uSubTex, stB);
+                float rCh = sr.a > 0.01 ? sr.r : sg.r;
+                float bCh = sb.a > 0.01 ? sb.b : sg.b;
+                outRgb = mix(outRgb, vec3(rCh, sg.g, bCh), clamp(sg.a, 0.0, 1.0));
             }
         }
     }
@@ -1180,19 +1438,7 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
                     : hudG.b;
 
                 hudCol = vec3(rCh, hudG.g, bCh);
-
-                // Subtle anti-ringing RCAS boost on opaque HUD interior for crisp printed-ink Chinese text
-                if (uSharpness > 0.01 && hudAlpha > 0.45) {
-                    const vec3 kL = vec3(0.299, 0.587, 0.114);
-                    float lc = dot(hudCol, kL);
-                    float l1 = dot(s1.rgb, kL), l2 = dot(s2.rgb, kL), l3 = dot(s3.rgb, kL), l4 = dot(s4.rgb, kL);
-                    float lMin = min(lc, min(min(l1, l2), min(l3, l4)));
-                    float lMax = max(lc, max(max(l1, l2), max(l3, l4)));
-                    float amp = sqrt(clamp(min(lMin, 1.0 - lMax) / max(lMax, 1e-4), 0.0, 1.0));
-                    float w = -amp * (0.16 * uSharpness);
-                    float lOut = (lc + w * (l1 + l2 + l3 + l4)) / (1.0 + 4.0 * w);
-                    hudCol = clamp(hudCol + vec3(clamp(lOut - lc, (lMin - lc) * 0.5, (lMax - lc) * 0.5)), 0.0, 1.0);
-                }
+                // Keep Floating VR HUD strictly free of video sharpening (enhancements apply only to main screen / VR180/360).
             }
 
             float hAspect = uHudGeom.x / max(0.001, uHudGeom.y);
@@ -1221,7 +1467,7 @@ vec3 sampleEye(sampler2D tex, vec2 eyeUv, float sideSign, int eyeIdx) {
             }
 
             if (hudAlpha > 0.005) {
-                outRgb = mix(outRgb, hudCol, clamp(hudAlpha, 0.0, 1.0));
+                outRgb = mix(outRgb, hudCol, clamp(hudAlpha * uHudOpacity, 0.0, 1.0));
             }
         }
     }

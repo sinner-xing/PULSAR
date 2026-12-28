@@ -44,10 +44,32 @@ public:
     float biasLearnedSec = 0.0f;
     bool initialized = false;
 
+    // 9-axis CV10 Magnetometer horizontal yaw anchor (bytes 44..59: tag2=2, acc=raw[45], M[3] in uT)
+    bool hasMagRef = false;
+    Vec3 magRefHoriz{0, 0, -1}; // Unit horizontal world-frame magnetic direction
+    float magRefNorm = 0.0f;    // Reference Earth field magnitude (uT) for interference rejection
+    float lastRawM[3] = {0, 0, 0};
+    int lastMagAcc = 0;
+    float magYawErrDeg = 0.0f;
+
     // Gentle VR-tuned Mahony gains (prevents linear acceleration from wobbling the horizon)
     float kp = 0.06f;
     float ki = 0.002f;
-    float predictLeadSec = 0.020f; // ~20ms default motion-to-photon compensation (user-tunable 0..32ms)
+    static constexpr float kCinemaBaseSec = 0.020f;
+    float predictLeadSec = kCinemaBaseSec; // ~20ms default motion-to-photon compensation (user-tunable 0..32ms)
+
+    // Snapshot under mu. Device time is only comparable with other CV10 timestamps.
+    struct RenderTiming {
+        int64_t sampleNs, hostNs, deviceNs;
+        uint64_t sequence;
+        int hostDtCount;
+        float leadMs, appliedMs;
+        Vec3 rateDps;
+        Quat fused;
+    };
+    int64_t acceptedDeviceNs = 0, acceptedHostNs = 0;
+    uint64_t acceptedSequence = 0;
+    bool acceptedCv10 = false;
 
     // Live diagnostic telemetry (read via VrEngineNative.getImuDebug)
     int32_t pktTotal = 0;
@@ -80,10 +102,15 @@ public:
         smoothGyroRad = {0, 0, 0};
         lastNs = 0;
         lastHostNs = 0;
+        acceptedCv10 = false;
+        acceptedSequence = 0;
         staticSamples = 0;
         staticSec = 0.0f;
         steadyBiasSec = 0.0f;
         initialized = false;
+        hasMagRef = false;
+        magRefNorm = 0.0f;
+        magYawErrDeg = 0.0f;
     }
 
     // Recenter current heading so user faces -Z cleanly while keeping horizon level
@@ -128,10 +155,19 @@ public:
 
     // acc: m/s^2 in HMD frame (+X right, +Y up, +Z backward)
     // gyro: rad/s in HMD frame
-    void update(int64_t timestampNs, const Vec3& acc, const Vec3& gyro) {
+    // mag: optional calibrated magnetometer in uT in HMD frame (pass hasMag=true when valid)
+    void update(int64_t timestampNs, const Vec3& acc, const Vec3& gyro, bool cv10 = false,
+                const Vec3& mag = {0, 0, 0}, bool hasMag = false, int magAcc = 0) {
         std::lock_guard<std::mutex> lk(mu);
         int64_t hostNow = monotonicNs();
+        auto recordInput = [&] {
+            acceptedCv10 = cv10;
+            acceptedDeviceNs = timestampNs;
+            acceptedHostNs = hostNow;
+            ++acceptedSequence;
+        };
         if (!initialized) {
+            recordInput();
             lastNs = timestampNs;
             lastHostNs = hostNow;
             prevAcc = acc;
@@ -170,6 +206,7 @@ public:
             }
         }
         lastHostNs = hostNow;
+        recordInput();
         lastDtMs = dt * 1000.0f;
 
         // 1. Separate low-speed rotation from a sustained gyro offset.
@@ -302,9 +339,48 @@ public:
             0.5f * (-q.x * g.x - q.y * g.y - q.z * g.z)
         };
         q = Quat{q.x + dq.x * dt, q.y + dq.y * dt, q.z + dq.z * dt, q.w + dq.w * dt}.normalized();
+
+        // 4. 9-axis Magnetometer horizontal yaw anchor (strictly world +Y only; never disturbs Pitch/Roll!)
+        //    Guards against indoor magnetic interference via Earth-field range & magnitude consistency check.
+        if (hasMag && magAcc >= 2) {
+            float mNorm = mag.len();
+            if (mNorm >= 20.0f && mNorm <= 80.0f) {
+                Vec3 mWorld = q.rotate(mag);
+                Vec3 mHoriz{mWorld.x, 0.0f, mWorld.z};
+                float hLen = mHoriz.len();
+                if (hLen >= 8.0f) {
+                    Vec3 mDir = mHoriz * (1.0f / hLen);
+                    if (!hasMagRef) {
+                        magRefHoriz = mDir;
+                        magRefNorm = mNorm;
+                        hasMagRef = true;
+                        magYawErrDeg = 0.0f;
+                    } else if (std::fabs(mNorm - magRefNorm) <= 0.20f * magRefNorm) {
+                        // Signed yaw error: positive when q has drifted CCW (+Y) relative to magnetic North
+                        float crossY = magRefHoriz.z * mDir.x - magRefHoriz.x * mDir.z;
+                        float dotXZ  = magRefHoriz.x * mDir.x + magRefHoriz.z * mDir.z;
+                        float errRad = std::atan2(crossY, dotXZ);
+                        magYawErrDeg = errRad / DEG2RAD;
+                        // Gentle smooth pull (kp=0.22/s, capped at 3.5 deg/s) -> zero compass jitter during fast turns,
+                        // yet eliminates all gyro scale-factor & thermal yaw drift within seconds!
+                        float corrRate = std::clamp(errRad * 0.22f, -3.5f * DEG2RAD, 3.5f * DEG2RAD);
+                        float yawStep = -corrRate * dt;
+                        if (std::fabs(yawStep) > 1e-7f) {
+                            q = (Quat::fromAxisAngle({0, 1, 0}, yawStep) * q).normalized();
+                        }
+                        // Slowly track gentle ambient field strength drift
+                        magRefNorm += (mNorm - magRefNorm) * (1.0f - std::exp(-dt / 30.0f));
+                    }
+                }
+            }
+        }
     }
 
-    // Decode exact 60-byte CV10 HID packet(s) verified from Hmd.dll 0x2bd0 & Monado Cv10UsbReader
+    // Decode exact 60-byte CV10 HID packet(s) verified from Hmd.dll 0x2bd0 & live CV10 hardware:
+    //   [0..11]  reportId=1 + 64-bit timestamp (ns)
+    //   [12..27] tag0=0 + float rawA[3] (g)
+    //   [28..43] tag1=1 + float rawG[3] (deg/s)
+    //   [44..59] tag2 (byte44=2, byte45=accuracy 0..3) + float rawM[3] (uT, 9-axis magnetometer)
     bool feedCv10Hid60(const uint8_t* pkt, int len) {
         if (!pkt || len < 60) return false;
         bool any = false;
@@ -318,18 +394,27 @@ public:
             std::memcpy(&tag0, p + 12, 4);
             std::memcpy(&tag1, p + 28, 4);
             if (tag0 != 0 || tag1 != 1) continue;
-            float rawA[3], rawG[3];
+            float rawA[3], rawG[3], rawM[3];
             std::memcpy(rawA, p + 16, 12);
             std::memcpy(rawG, p + 32, 12);
+            std::memcpy(rawM, p + 48, 12);
+            bool hasMag = (p[44] == 2);
+            int magAcc = hasMag ? static_cast<int>(p[45]) : 0;
             lastHi = hi; lastLo = lo;
-            for (int i = 0; i < 3; ++i) { lastRawA[i] = rawA[i]; lastRawG[i] = rawG[i]; }
+            for (int i = 0; i < 3; ++i) {
+                lastRawA[i] = rawA[i];
+                lastRawG[i] = rawG[i];
+                if (hasMag) lastRawM[i] = rawM[i];
+            }
+            if (hasMag) lastMagAcc = magAcc;
             pktValid++;
 
             constexpr float G_TO_MS2 = 9.8f;
             int64_t ns = (int64_t)(((uint64_t)hi << 32) | (uint64_t)lo);
             Vec3 acc{ rawA[0] * G_TO_MS2, rawA[1] * G_TO_MS2, rawA[2] * G_TO_MS2 };
             Vec3 gyro{ rawG[0] * DEG2RAD, rawG[1] * DEG2RAD,  rawG[2] * DEG2RAD };
-            update(ns, acc, gyro);
+            Vec3 mag{ rawM[0], rawM[1], rawM[2] };
+            update(ns, acc, gyro, true, mag, hasMag, magAcc);
             any = true;
         }
         return any;
@@ -341,10 +426,28 @@ public:
         return (yawZero * q).normalized();
     }
 
+    // Only the measured 90 Hz cinema path supplies a target. Keep manual settings
+    // and the original low-speed ramp intact. Never feed prediction back into q.
+    static float cinemaLeadSec(float base, float target, const Vec3& rate) {
+        if (std::abs(base - kCinemaBaseSec) > 1e-6f || target <= base) return base;
+        const float speed = std::hypot(rate.x, rate.y) / DEG2RAD;
+        if (speed <= 3.f) return base;
+        return base + (std::min(target, 0.032f) - base) * (1.f - 3.f / speed);
+    }
+
     // Render-ready orientation: ZERO phase-lag HMD tracking + tight-ramp motion-to-photon prediction.
     // Crucial VR optics law: never low-pass filter HMD head orientation (filter lag fights eye VOR and causes shaking!).
-    Quat sampleForRender(float /*frameDtSec*/) {
+    Quat sampleForRender(float /*frameDtSec*/, RenderTiming* timing = nullptr, float cinemaTargetSec = 0.f) {
         std::lock_guard<std::mutex> lk(mu);
+        if (timing) {
+            if (acceptedCv10) {
+                *timing = {monotonicNs(), acceptedHostNs, acceptedDeviceNs, acceptedSequence,
+                           pktHostFallbackDt, predictLeadSec * 1000.f, 0.f,
+                           smoothGyroRad * (1.f / DEG2RAD), q};
+            } else {
+                *timing = {};
+            }
+        }
         Quat target = q;
 
         if (stabilizationEnabled && predictLeadSec > 0.0001f) {
@@ -355,10 +458,13 @@ public:
             float ramp = (omegaDeg - 0.15f) / 0.70f;
             if (ramp < 0.0f) ramp = 0.0f;
             if (ramp > 1.0f) ramp = 1.0f;
-            float predAngle = omega * predictLeadSec * ramp;
+            const float lead = acceptedCv10 ? cinemaLeadSec(predictLeadSec, cinemaTargetSec, smoothGyroRad)
+                                            : predictLeadSec;
+            float predAngle = omega * lead * ramp;
             if (predAngle > 1e-5f) {
                 if (predAngle > 0.14f) predAngle = 0.14f;
                 Quat delta = Quat::fromAxisAngle(smoothGyroRad * (1.0f / omega), predAngle);
+                if (timing && acceptedCv10) timing->appliedMs = predAngle * 1000.f / omega;
                 target = (q * delta).normalized();
             }
         }

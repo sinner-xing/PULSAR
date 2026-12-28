@@ -1,8 +1,16 @@
 #include "plsr_tracker.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace pulsar_xr {
+
+// Room +Y is gravity-up. Project the optical axis, independent of head roll.
+static XrQuaternionf inverseHeading(XrQuaternionf q) {
+    const auto f = QuatRotateVec(q, {0,0,-1});
+    const float half = .5f * std::atan2(f.x, -f.z);
+    return {0, std::sin(half), 0, std::cos(half)};
+}
 
 bool PlsrTracker::isFresh(int64_t lastHostNs, int64_t nowNs) const {
     if (lastHostNs <= 0 || nowNs < lastHostNs) return false;
@@ -30,6 +38,10 @@ void PlsrTracker::recordSnapshot(int64_t hostNs) {
         history_.back() = snap;
     } else if (history_.empty() || hostNs > history_.back().hostNs) {
         history_.push_back(snap);
+#ifdef __ANDROID__
+        while(history_.size()>1 && hostNs-history_.front().hostNs>expiryNs_ && expiryNs_>0)
+            history_.pop_front();
+#endif
     } else {
         auto it = history_.begin();
         while (it != history_.end() && it->hostNs <= hostNs) {
@@ -152,6 +164,18 @@ PlsrDecodeError PlsrTracker::feedPacket(const PlsrPacket& pkt, int64_t hostNs) {
 
     if ((pkt.flags & kPlsrFlagImuFresh) != 0) {
         stats_.imuPackets++;
+        // PoseBridge rotates gyro samples into the calibrated eye frame.
+        eyeAngularVelocity_ = {pkt.imu[3], pkt.imu[4], pkt.imu[5]};
+        lastImuDeviceNs_ = pkt.deviceNs;
+        // Only HID/IMU updates advance a press. Head and optical packets
+        // repeat the cached buttons and cannot prove Home is still held.
+        constexpr uint32_t home = 0x02000000u;
+        for (int s = 0; s < 2; ++s) {
+            if (!(pkt.ctrl[s].buttons & home)) homeDownNs_[s] = 0;
+            else if (!homeDownNs_[s] || !isFresh(lastImuHostNs_, hostNs)) homeDownNs_[s] = hostNs;
+        }
+        if (!homeDownNs_[0] && !homeDownNs_[1]) homeFired_ = false;
+        lastImuHostNs_ = hostNs;
     }
 
     if ((pkt.flags & kPlsrFlagSessionEnd) != 0) {
@@ -173,8 +197,7 @@ PlsrDecodeError PlsrTracker::feedPacket(const PlsrPacket& pkt, int64_t hostNs) {
         headRaw_.position = pkt.headPose.position;
         if (!headEver_) {
             // Establish room origin once per active session.
-            // Do NOT apply orientBodyHead() again; sender already applied it.
-            originQ_ = QuatConjugate(headRaw_.orientation);
+            originQ_ = inverseHeading(headRaw_.orientation);
             originP_ = headRaw_.position;
             headEver_ = true;
             recenterSeq_++;
@@ -219,7 +242,7 @@ PlsrDecodeError PlsrTracker::feedPacket(const PlsrPacket& pkt, int64_t hostNs) {
         hands_[s].hasInput = true;
         hands_[s].buttons = pkt.ctrl[s].buttons;
         hands_[s].stickX = NormalizePlsrStickAxis(pkt.ctrl[s].stickX);
-        hands_[s].stickY = NormalizePlsrStickAxis(pkt.ctrl[s].stickY);
+        hands_[s].stickY = -NormalizePlsrStickAxis(pkt.ctrl[s].stickY);
     }
 
     recordSnapshot(hostNs);
@@ -231,6 +254,10 @@ void PlsrTracker::endSession() {
 }
 
 void PlsrTracker::endSessionAt(int64_t hostNs) {
+    homeDownNs_[0] = homeDownNs_[1] = lastImuHostNs_ = 0;
+    homeFired_ = false;
+    lastImuDeviceNs_ = 0;
+    eyeAngularVelocity_ = {};
     headEver_ = false;
     headPredicted_ = false;
     headLastHostNs_ = 0;
@@ -255,16 +282,55 @@ void PlsrTracker::endSessionAt(int64_t hostNs) {
     recordSnapshot(hostNs);
 }
 
-void PlsrTracker::recenter() {
-    recenterAt(lastEventHostNs_);
+bool PlsrTracker::tryHomeRecenter(int64_t nowNs, int64_t focusedSinceNs, XrPosef& previous) {
+    constexpr int64_t longPressNs = 650000000LL;
+    if (homeFired_ || lastEventHostNs_ > nowNs || !isFresh(headLastHostNs_, nowNs) ||
+        !isFresh(lastImuHostNs_, nowNs)) return false;
+    for (int64_t down : homeDownNs_) {
+        if (!down || down < focusedSinceNs || lastImuHostNs_ - down < longPressNs ||
+            headLastHostNs_ < down + longPressNs) continue;
+        const XrPosef before = sample(nowNs).headPose;
+        recenterAt(nowNs);
+        // The event describes the new origin in the old space, not the tilted head.
+        previous = PoseMultiply(before, PoseInverse(sample(nowNs).headPose));
+        homeFired_ = true;
+        return true;
+    }
+    return false;
 }
 
 void PlsrTracker::recenterAt(int64_t hostNs) {
     if (!headEver_) return;
-    originQ_ = QuatConjugate(headRaw_.orientation);
-    originP_ = headRaw_.position;
+    originQ_ = inverseHeading(headRaw_.orientation);
+    originP_.x = headRaw_.position.x;
+    originP_.z = headRaw_.position.z;
     recenterSeq_++;
     recordSnapshot(hostNs);
+}
+
+TrackingSample PlsrTracker::sampleDisplay(int64_t displayNs, int64_t nowNs) const {
+    // Age is measured at lookup, not at future scanout. A longer display
+    // queue must not make fresh tracking disappear or toggle prediction off.
+    TrackingSample ts = sample(std::min(displayNs, nowNs));
+    constexpr int64_t maxLead = 1000000000LL / 30;
+    constexpr int64_t imuWindow = 2 * 8000000LL;
+    if (!ts.headLive || displayNs < lastEventHostNs_ || !lastImuHostNs_ ||
+        nowNs - ts.headLastHostNs > maxLead || nowNs - lastImuHostNs_ > maxLead ||
+        std::abs(lastImuDeviceNs_ - ts.headLastDeviceNs) > imuWindow) return ts;
+    // The bridge has already integrated through headLastDeviceNs. Bound
+    // only the remaining rotation to one camera interval.
+    const int64_t integrated = ts.headLastDeviceNs - lastImuDeviceNs_;
+    const int64_t lead = std::min(maxLead, displayNs - lastImuHostNs_ - integrated);
+    if (lead <= 0) return ts;
+    const auto& v = eyeAngularVelocity_;
+    const double speed = std::hypot(v.x, v.y, v.z);
+    if (speed == 0.0) return ts;
+    const double half = speed * (0.5e-9 * lead);
+    const float k = static_cast<float>(std::sin(half) / speed);
+    const XrQuaternionf dq{v.x*k, v.y*k, v.z*k, static_cast<float>(std::cos(half))};
+    ts.headPose.orientation = NormalizeQuat(QuatMultiply(ts.headPose.orientation, dq));
+    ts.headPredicted = true;
+    return ts;
 }
 
 TrackingSample PlsrTracker::sample(int64_t nowNs) const {

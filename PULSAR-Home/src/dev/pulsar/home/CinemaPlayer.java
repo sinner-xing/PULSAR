@@ -65,6 +65,8 @@ public final class CinemaPlayer {
 
     public static final float[] SPEED_PRESETS = { 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 2.5f, 3.0f };
     public static final float[] SUB_SCALE_PRESETS = { 0.8f, 1.0f, 1.25f, 1.5f };
+    public static final int[] SUB_BG_ALPHA_PRESETS = { 0x00, 0x66, 0xB8, 0xE6 };
+    public static final String[] SUB_BG_ALPHA_NAMES = { "透明 0%", "轻柔 40%", "标准 72%", "深黑 90%" };
 
     public interface Callback {
         void onVideoAspect(float aspect);
@@ -98,9 +100,15 @@ public final class CinemaPlayer {
     private volatile int hwdecMode = HWDEC_AUTO;
     private volatile int hdrToneMapMode = HDR_BT2390;
     private volatile int eqPreset = EQ_STANDARD;
+    volatile int videoRevision;
+    volatile float containerFps;
+    volatile boolean videoHdr;
     private volatile float playbackSpeed = 1.0f;
+    private volatile float volumeGain = 1.0f; // 0.2x .. 3.0x per-video gain (independent of system volume)
+    private volatile boolean voiceBoost = false; // Quiet dialogue boost (dynaudnorm)
     private volatile int audioDelayMs = 0;
     private volatile boolean loopSingle = false;
+    private volatile boolean aiDebandEnabled = false;
 
     // Android AudioFX attached to MediaPlayer fallback
     private Equalizer fxEqualizer;
@@ -130,7 +138,9 @@ public final class CinemaPlayer {
     private volatile int subtitleBilingualMode = CinemaSubtitleHelper.BILINGUAL_ALL;
     private volatile int subtitleSizeIdx = 1; // 1.0x
     private volatile int subtitleColorIdx = 0; // white
-    private volatile int subtitleOffsetY = 0;  // px offset (-120..+80)
+    private volatile int subtitleBgAlphaIdx = 2; // 72% standard translucent pill
+    private static final int MIN_SUBTITLE_OFFSET_Y = -200, MAX_SUBTITLE_OFFSET_Y = 80;
+    private volatile int subtitleOffsetY = 0;
 
     private volatile AudioDeviceInfo preferredAudioDevice = null;
     private volatile AudioDeviceInfo actualRoutedDevice = null;
@@ -154,13 +164,17 @@ public final class CinemaPlayer {
             hdrToneMapMode = Math.max(0, Math.min(HDR_NAMES.length - 1, sp.getInt("hdrToneMapMode", HDR_BT2390)));
             eqPreset = Math.max(0, Math.min(EQ_NAMES.length - 1, sp.getInt("eqPreset", EQ_STANDARD)));
             playbackSpeed = Math.max(0.25f, Math.min(4.0f, sp.getFloat("playbackSpeed", 1.0f)));
+            volumeGain = Math.max(0.2f, Math.min(3.0f, sp.getFloat("volumeGain", 1.0f)));
+            voiceBoost = sp.getBoolean("voiceBoost", false);
             audioDelayMs = Math.max(-5000, Math.min(5000, sp.getInt("audioDelayMs", 0)));
             subtitlesEnabled = sp.getBoolean("subtitlesEnabled", true);
             subtitleDelayMs = Math.max(-30_000, Math.min(30_000, sp.getInt("subtitleDelayMs", 0)));
             subtitleBilingualMode = Math.max(0, Math.min(2, sp.getInt("subtitleBilingualMode", CinemaSubtitleHelper.BILINGUAL_ALL)));
             subtitleSizeIdx = Math.max(0, Math.min(SUB_SCALE_PRESETS.length - 1, sp.getInt("subtitleSizeIdx", 1)));
             subtitleColorIdx = Math.max(0, Math.min(CinemaSubtitleHelper.COLOR_PRESETS.length - 1, sp.getInt("subtitleColorIdx", 0)));
-            subtitleOffsetY = Math.max(-140, Math.min(80, sp.getInt("subtitleOffsetY", 0)));
+            subtitleBgAlphaIdx = Math.max(0, Math.min(SUB_BG_ALPHA_PRESETS.length - 1, sp.getInt("subtitleBgAlphaIdx", 2)));
+            subtitleOffsetY = Math.max(MIN_SUBTITLE_OFFSET_Y,
+                    Math.min(MAX_SUBTITLE_OFFSET_Y, sp.getInt("subtitleOffsetY", 0)));
         } catch (Throwable ignored) {}
     }
 
@@ -172,12 +186,15 @@ public final class CinemaPlayer {
                 .putInt("hdrToneMapMode", hdrToneMapMode)
                 .putInt("eqPreset", eqPreset)
                 .putFloat("playbackSpeed", playbackSpeed)
+                .putFloat("volumeGain", volumeGain)
+                .putBoolean("voiceBoost", voiceBoost)
                 .putInt("audioDelayMs", audioDelayMs)
                 .putBoolean("subtitlesEnabled", subtitlesEnabled)
                 .putInt("subtitleDelayMs", subtitleDelayMs)
                 .putInt("subtitleBilingualMode", subtitleBilingualMode)
                 .putInt("subtitleSizeIdx", subtitleSizeIdx)
                 .putInt("subtitleColorIdx", subtitleColorIdx)
+                .putInt("subtitleBgAlphaIdx", subtitleBgAlphaIdx)
                 .putInt("subtitleOffsetY", subtitleOffsetY)
                 .apply();
         } catch (Throwable ignored) {}
@@ -208,6 +225,26 @@ public final class CinemaPlayer {
         if (isUsingMpv()) return "libmpv (" + (hwdecMode == HWDEC_SW ? "软解" : "硬解/自动") + ")";
         if (player != null) return "系统硬解 (MediaPlayer)";
         return (preferredBackend == BACKEND_MPV && MpvNative.isAvailable()) ? "libmpv 就绪" : "系统硬解就绪";
+    }
+
+    public synchronized void setAiDebandEnabled(boolean enabled) {
+        this.aiDebandEnabled = enabled;
+        if (isUsingMpv()) {
+            applyMpvDebandLocked(mpvHandle);
+        }
+    }
+
+    private void applyMpvDebandLocked(long handle) {
+        if (handle == 0L) return;
+        if (aiDebandEnabled) {
+            MpvNative.setString(handle, "deband", "yes");
+            MpvNative.setString(handle, "deband-iterations", "2");
+            MpvNative.setString(handle, "deband-threshold", "32");
+            MpvNative.setString(handle, "deband-range", "16");
+            MpvNative.setString(handle, "deband-grain", "8");
+        } else {
+            MpvNative.setString(handle, "deband", "no");
+        }
     }
 
     public synchronized void setLoopSingle(boolean loop) {
@@ -276,6 +313,49 @@ public final class CinemaPlayer {
 
     public String getEqPresetName() {
         return EQ_NAMES[Math.max(0, Math.min(eqPreset, EQ_NAMES.length - 1))];
+    }
+
+    public String getCurrentMediaKey() { return currentMediaKey; }
+
+    public float getVolumeGain() { return volumeGain; }
+
+    public synchronized float setVolumeGain(float gain) {
+        this.volumeGain = Math.max(0.2f, Math.min(3.0f, gain));
+        saveCinemaPrefs();
+        if (isUsingMpv()) {
+            MpvNative.setDouble(mpvHandle, "volume", this.volumeGain * 100.0);
+        } else if (player != null) {
+            float v = Math.min(1.0f, this.volumeGain);
+            try { player.setVolume(v, v); } catch (Throwable ignored) {}
+        }
+        return this.volumeGain;
+    }
+
+    public synchronized float cycleVolumeGain() {
+        float[] steps = {0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f};
+        int next = 1;
+        for (int i = 0; i < steps.length; i++) {
+            if (Math.abs(steps[i] - volumeGain) < 0.12f) {
+                next = (i + 1) % steps.length;
+                break;
+            }
+        }
+        return setVolumeGain(steps[next]);
+    }
+
+    public boolean isVoiceBoostEnabled() { return voiceBoost; }
+
+    public synchronized boolean setVoiceBoostEnabled(boolean enabled) {
+        this.voiceBoost = enabled;
+        saveCinemaPrefs();
+        if (isUsingMpv()) {
+            applyMpvEqLocked();
+        }
+        return this.voiceBoost;
+    }
+
+    public synchronized boolean toggleVoiceBoost() {
+        return setVoiceBoostEnabled(!voiceBoost);
     }
 
     public int getHwdecMode() { return hwdecMode; }
@@ -374,12 +454,32 @@ public final class CinemaPlayer {
         return getSubtitleColorName();
     }
 
+    public int getSubtitleBgAlpha() {
+        return SUB_BG_ALPHA_PRESETS[Math.max(0, Math.min(subtitleBgAlphaIdx, SUB_BG_ALPHA_PRESETS.length - 1))];
+    }
+
+    public String getSubtitleBgAlphaName() {
+        return SUB_BG_ALPHA_NAMES[Math.max(0, Math.min(subtitleBgAlphaIdx, SUB_BG_ALPHA_NAMES.length - 1))];
+    }
+
+    public synchronized String cycleSubtitleBgAlpha() {
+        subtitleBgAlphaIdx = (subtitleBgAlphaIdx + 1) % SUB_BG_ALPHA_PRESETS.length;
+        saveCinemaPrefs();
+        return getSubtitleBgAlphaName();
+    }
+
     public int getSubtitleOffsetY() { return subtitleOffsetY; }
 
     public synchronized int adjustSubtitleOffsetY(int deltaPx) {
-        subtitleOffsetY = Math.max(-140, Math.min(80, subtitleOffsetY + deltaPx));
+        subtitleOffsetY = Math.max(MIN_SUBTITLE_OFFSET_Y,
+                Math.min(MAX_SUBTITLE_OFFSET_Y, subtitleOffsetY + deltaPx));
         saveCinemaPrefs();
         return subtitleOffsetY;
+    }
+
+    public synchronized void resetSubtitleOffsetY() {
+        subtitleOffsetY = 0;
+        saveCinemaPrefs();
     }
 
     /** Detailed media diagnostics panel text (codec, resolution, fps, audio, HDR, hwdec). */
@@ -581,10 +681,13 @@ public final class CinemaPlayer {
         MpvNative.setString(handle, "tone-mapping", HDR_MPV_VALUES[hdrToneMapMode]);
         MpvNative.setString(handle, "loop-file", loopSingle ? "inf" : "no");
         MpvNative.setDouble(handle, "speed", playbackSpeed);
+        MpvNative.setDouble(handle, "volume-max", 300.0);
+        MpvNative.setDouble(handle, "volume", volumeGain * 100.0);
         MpvNative.setDouble(handle, "audio-delay", audioDelayMs / 1000.0);
         MpvNative.setDouble(handle, "sub-delay", subtitleDelayMs / 1000.0);
         // Hide mpv's own bitmap/text OSD when external HUD subtitle is used; keep visible for embedded PGS/ASS
         MpvNative.setFlag(handle, "sub-visibility", subtitlesEnabled);
+        applyMpvDebandLocked(handle);
         applyMpvEqLocked();
 
         int rc = MpvNative.command(handle, "loadfile", mpvTarget, "replace");
@@ -603,7 +706,9 @@ public final class CinemaPlayer {
         synchronized (this) {
             if (!usingMpv || mpvHandle == 0L) return;
             cb = activeCallback;
-            if (eventId == MpvNative.EVENT_FILE_LOADED) {
+            if (eventId == MpvNative.EVENT_PLAYBACK_RESTART || eventId == MpvNative.EVENT_START_FILE) {
+                ++videoRevision;
+            } else if (eventId == MpvNative.EVENT_FILE_LOADED) {
                 prepared = true;
                 double durSec = MpvNative.getDouble(mpvHandle, "duration", 0.0);
                 cachedDurationMs = (durSec > 0.0) ? (int) Math.round(durSec * 1000.0) : 0;
@@ -647,6 +752,9 @@ public final class CinemaPlayer {
 
     private void refreshMpvVideoDimsLocked(Callback cb) {
         if (mpvHandle == 0L) return;
+        containerFps = (float)MpvNative.getDouble(mpvHandle, "container-fps", 0.0);
+        String transfer = safeMpvStr("video-params/gamma");
+        videoHdr = "pq".equals(transfer) || "hlg".equals(transfer);
         long w = MpvNative.getLong(mpvHandle, "dwidth", 0);
         long h = MpvNative.getLong(mpvHandle, "dheight", 0);
         if (w <= 0 || h <= 0) {
@@ -725,26 +833,29 @@ public final class CinemaPlayer {
 
     private void applyMpvEqLocked() {
         if (mpvHandle == 0L) return;
-        String af;
+        StringBuilder af = new StringBuilder();
         switch (eqPreset) {
             case EQ_CINEMA_BASS:
-                af = "lavfi=[bass=g=6:f=100:w=0.6,treble=g=2:f=4000]";
+                af.append("lavfi=[bass=g=6:f=100:w=0.6,treble=g=2:f=4000]");
                 break;
             case EQ_VOICE_CLEAR:
-                af = "lavfi=[equalizer=f=1800:t=q:w=1.2:g=5,highpass=f=80]";
+                af.append("lavfi=[equalizer=f=1800:t=q:w=1.2:g=5,highpass=f=80]");
                 break;
             case EQ_HALL_SURROUND:
-                af = "lavfi=[extrastereo=m=1.5,aecho=0.8:0.88:35:0.22]";
+                af.append("lavfi=[extrastereo=m=1.5,aecho=0.8:0.88:35:0.22]");
                 break;
             case EQ_SOFT_NIGHT:
-                af = "lavfi=[acompressor=threshold=-20dB:ratio=4:attack=10:release=150]";
+                af.append("lavfi=[acompressor=threshold=-20dB:ratio=4:attack=10:release=150]");
                 break;
             case EQ_STANDARD:
             default:
-                af = "";
                 break;
         }
-        MpvNative.setString(mpvHandle, "af", af);
+        if (voiceBoost) {
+            if (af.length() > 0) af.append(",");
+            af.append("lavfi=[dynaudnorm=f=150:g=15:p=0.9:m=6]");
+        }
+        MpvNative.setString(mpvHandle, "af", af.toString());
     }
 
     private void openMediaPlayerLocked(Uri uri, String url, Map<String, String> headers,
@@ -785,6 +896,11 @@ public final class CinemaPlayer {
                         saveResumePosition(currentMediaKey, cachedDurationMs, cachedDurationMs);
                     }
                     if (cb != null) cb.onCompleted();
+                }
+            });
+            player.setOnSeekCompleteListener(mp -> {
+                synchronized (CinemaPlayer.this) {
+                    if (mp == player) ++videoRevision;
                 }
             });
             player.setOnPreparedListener(mp -> {
@@ -1147,6 +1263,7 @@ public final class CinemaPlayer {
 
     public synchronized void seekDeltaMs(int deltaMs) {
         if (!prepared) return;
+        ++videoRevision;
         if (isUsingMpv()) {
             MpvNative.command(mpvHandle, "seek", String.format(Locale.ROOT, "%.3f", deltaMs / 1000.0), "relative");
             return;
@@ -1164,6 +1281,7 @@ public final class CinemaPlayer {
         if (dur <= 0) return 0;
         float f = Math.max(0f, Math.min(1f, fraction));
         int target = Math.round(dur * f);
+        ++videoRevision;
         if (isUsingMpv()) {
             MpvNative.command(mpvHandle, "seek", String.format(Locale.ROOT, "%.3f", target / 1000.0), "absolute");
         } else if (player != null) {
@@ -1203,6 +1321,9 @@ public final class CinemaPlayer {
     }
 
     public synchronized void stop() {
+        ++videoRevision;
+        containerFps = 0;
+        videoHdr = false;
         if (prepared && currentMediaKey != null) {
             saveResumePosition(currentMediaKey, getPositionMsLocked(), cachedDurationMs);
         }

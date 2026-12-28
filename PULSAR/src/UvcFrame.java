@@ -11,6 +11,26 @@ final class UvcFrame {
 
     UvcFrame(boolean bridge){this.bridge=bridge;}
 
+    static boolean frameBoundary(byte[] packet,int n){
+        return n>=12 && packet[0]==12 && (packet[1]==14 || packet[1]==15);
+    }
+
+    static int header(byte[] packet,int n,boolean continuous)throws IOException{
+        if(n<2)throw new IOException("UVC 头过短 "+n);
+        int offset=packet[0]&255,flags=packet[1]&255;
+        // This kit sends PTS and SCR in a 12-byte header, with FID and EOF in bits 0..1.
+        if(offset<2 || offset>n || (flags&64)!=0 ||
+           (continuous && (offset!=12 || (flags&0xfc)!=12)))
+            throw new IOException("UVC 头异常 "+offset+" flags="+flags+" bytes="+n);
+        return offset;
+    }
+
+    void discard(){
+        fid=-1;
+        used=0;
+        dropped++;
+    }
+
     boolean append(byte[] packet,int offset,int n,int flags)throws IOException{
         int next=flags&1;
         boolean changed=fid>=0&&next!=fid&&used!=0;
@@ -26,8 +46,14 @@ final class UvcFrame {
         return changed;
     }
 
-    void end()throws IOException{
-        if(used!=data.length)throw new IOException("帧长 "+used);
+    boolean end()throws IOException{
+        if(used!=data.length){
+            if(!bridge)throw new IOException("帧长 "+used);
+            dropped++;
+            used=0;
+            return false;
+        }
         used=0;
+        return true;
     }
 }

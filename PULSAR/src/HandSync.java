@@ -19,6 +19,9 @@ final class HandSync {
             if(!(Math.abs(x*x+y*y+z*z+w*w-1)<=.001&&Double.isFinite(tx)&&Double.isFinite(ty)&&Double.isFinite(tz)))
                 throw new IOException("首相机外参无效");
         }
+        PoseFrame.Pose cameraInBody(){
+            return new PoseFrame.Pose((float)-x,(float)-y,(float)-z,(float)w,(float)tx,(float)ty,(float)tz);
+        }
         // Rwb = Rwc Rbc^T, pwb = pwc - Rwb tbc. Never modify a queued SLAM pose.
         float[] body(float[] camera){
             double a=camera[0],b=camera[1],c=camera[2],d=camera[3];
@@ -67,7 +70,20 @@ final class HandSync {
     final float[] head=new float[7];
     void pose(long ns,float[] v,long targetNs,float[] future){poses.add(new Head(ns,v,targetNs,future));}
     Head closingHead(){return b;}
-    void imu(Inputs.Imu m){reports.add(m);}
+    private boolean ended;
+    synchronized void imu(Inputs.Imu m){
+        reports.add(m);
+        notifyAll();
+    }
+    synchronized boolean awaitReport(long deadline)throws InterruptedException{
+        while(reports.isEmpty()&&!ended){
+            long remaining=deadline-System.nanoTime();
+            if(remaining<=0)return false;
+            wait(remaining/1_000_000L,(int)(remaining%1_000_000L));
+        }
+        return !reports.isEmpty() && System.nanoTime()<deadline;
+    }
+    synchronized void endReports(){ended=true;notifyAll();}
 
     // -1 before the first valid A pose, 0 awaiting a bracket, 1 interpolated.
     int bracket(long ns)throws IOException{

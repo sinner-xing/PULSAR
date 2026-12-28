@@ -102,9 +102,48 @@ struct PresentFeedbackResult {
     int displayW = 0;
     int displayH = 0;
     PeriodSource periodSource = PeriodSource::WAITING_POLL;
+    int64_t poseBaseNs = 0;
     int64_t presentTimeNs = -1;
     int64_t deltaUs = -1;
     int32_t eglError = 0;
+};
+
+// Measure the residual against the uncorrected GL sampling target. Feeding
+// corrected targets back here would count the same correction twice.
+struct ScanoutTiming {
+    int64_t periodNs = 0;
+    int64_t lastNs = 0;
+    int64_t offsetNs = 0;
+    int mode = -1;
+    std::array<int64_t, 5> errors{};
+    size_t used = 0, next = 0;
+
+    bool current(int64_t now, int64_t period, int modeId) const {
+        return used == errors.size() && periodNs == period && mode == modeId &&
+               now >= lastNs && now - lastNs <= 8 * period;
+    }
+
+    void observe(const PresentFeedbackResult& fb, int64_t now) {
+        const int64_t period = fb.predictedDisplayPeriod;
+        if (fb.periodSource != PeriodSource::MEASURED_MODE || period <= 0 ||
+            fb.poseBaseNs <= 0 || fb.presentTimeNs <= fb.poseBaseNs - period ||
+            fb.presentTimeNs > now || now - fb.presentTimeNs > 8 * period) return;
+        if (periodNs != period || mode != fb.displayModeId || fb.presentTimeNs - lastNs > 8 * period) {
+            *this = {};
+            periodNs = period;
+            mode = fb.displayModeId;
+        }
+        if (fb.presentTimeNs <= lastNs) return;
+        lastNs = fb.presentTimeNs;
+        errors[next] = lastNs - fb.poseBaseNs;
+        next = (next + 1) % errors.size();
+        if (used < errors.size()) ++used;
+        if (used == errors.size()) {
+            auto samples = errors;
+            std::sort(samples.begin(), samples.end());
+            offsetNs = samples[samples.size()/2];
+        }
+    }
 };
 
 struct PresentTrackerCounters {
@@ -125,7 +164,8 @@ struct PresentTrackerCounters {
 // Strictly scoped to a single Surface generation so intervals NEVER cross displays/surfaces.
 class PresentTracker {
 public:
-    static constexpr size_t kRingSize = 16;
+    // AOSP FrameEventHistory retains eight swaps by default, including reprojected frames.
+    static constexpr size_t kRingSize = 8;
     static constexpr uint64_t kQueryLagSubmits = 3;
 
     void setSupported(bool supported) { supported_ = supported; }
@@ -156,7 +196,8 @@ public:
                       int displayModeId = -1,
                       int displayW = 0,
                       int displayH = 0,
-                      PeriodSource periodSource = PeriodSource::WAITING_POLL) {
+                      PeriodSource periodSource = PeriodSource::WAITING_POLL,
+                      int64_t poseBaseNs = 0) {
         if (!supported_) return;
         submitSeq_++;
         Record& dst = ring_[head_];
@@ -174,6 +215,7 @@ public:
         dst.predictedDisplayPeriod = predictedDisplayPeriod;
         dst.appDisplayTime = appDisplayTime;
         dst.submitMonoNs = submitMonoNs;
+        dst.poseBaseNs = poseBaseNs;
         dst.displayRefreshHz = displayRefreshHz;
         dst.displayModeId = displayModeId;
         dst.displayW = displayW;
@@ -260,6 +302,7 @@ private:
         int64_t predictedDisplayPeriod = 0;
         int64_t appDisplayTime = 0;
         int64_t submitMonoNs = 0;
+        int64_t poseBaseNs = 0;
         float displayRefreshHz = 0.0f;
         int displayModeId = -1;
         int displayW = 0;
@@ -277,6 +320,7 @@ private:
         out.predictedDisplayPeriod = r.predictedDisplayPeriod;
         out.appDisplayTime = r.appDisplayTime;
         out.submitMonoNs = r.submitMonoNs;
+        out.poseBaseNs = r.poseBaseNs;
         out.displayRefreshHz = r.displayRefreshHz;
         out.displayModeId = r.displayModeId;
         out.displayW = r.displayW;
@@ -311,7 +355,8 @@ private:
         out.presentTimeNs = q.timestampNs;
 
         if (hasLastValid_ &&
-            (r.xrFrameIndex <= lastValidXrFrame_ || q.timestampNs <= lastValidPresentNs_)) {
+            (r.eglFrameId <= lastValidEglId_ || r.xrFrameIndex < lastValidXrFrame_ ||
+             q.timestampNs <= lastValidPresentNs_)) {
             counters_.outOfOrderCount++;
             out.status = PresentQueryStatus::OUT_OF_ORDER_OR_DUP;
             out.prevXrFrameIndex = lastValidXrFrame_;

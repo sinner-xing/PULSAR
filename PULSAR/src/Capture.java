@@ -7,7 +7,7 @@ import java.nio.ByteBuffer;
 import java.util.concurrent.TimeoutException;
 import java.util.zip.*;
 
-/** One user-selected interrupt IN endpoint. Does not send report data. */
+/** The daily stream owns camera mode commands on the same claimed HID interface. */
 final class Capture {
     static final int COUNT=256;
     final UsbDevice device;
@@ -67,7 +67,8 @@ final class Capture {
             if (!conn.claimInterface(face,true)) throw new IOException("无法接管 HID 接口 2");
             try (Closeable claim=() -> {
                 if (!conn.releaseInterface(face)) throw new IOException("释放 USB 接口失败");
-            }) {
+            }; CameraCadence cadence=live!=null&&live.continuous?live.cadence:null) {
+                if(cadence!=null)cadence.attach(conn,live.bare!=null);
                 UsbRequest req=new UsbRequest();
                 try {
                     if (!req.initialize(conn,endpoint)) throw new IOException("初始化 USB 请求失败");
@@ -89,12 +90,13 @@ final class Capture {
                         byte[] data=report;
                         buffer.flip();
                         buffer.get(data,0,length);
-                        if(trace!=null)trace.report(System.nanoTime(),data,length);
+                        long arrival=System.nanoTime();
+                        if(trace!=null)trace.report(arrival,data,length);
                         if(live!=null){
                             if(length!=128)throw new IOException("HID 包长 "+length);
                             // First report belongs to the previous USB session on Par-CG012.
                             if(i==0)android.util.Log.i("Pulsar","HID 首包隔离 "+ByteBuffer.wrap(data).getLong(12));
-                            else live.imu(data);
+                            else live.imu(data,arrival);
                         } else bytes.write(data,0,length);
                     }
                 } finally {

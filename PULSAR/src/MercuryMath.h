@@ -23,6 +23,12 @@ struct Crop {
     Ray look;
     double radius;
     int hand;
+    double cosine=1, sine=0;
+
+    void orient(double angle) {
+        cosine=std::cos(angle);
+        sine=std::sin(angle);
+    }
 
     Crop(const float *box, int h, int shift) : hand(h) {
         double x = (320.f + box[2+h]*320.f) - double(320+shift);
@@ -39,8 +45,21 @@ struct Crop {
         radius = .65*std::tan(angle/2);
     }
 
+    // Inverse of unit(ray()) for a unit direction. In this virtual stereo
+    // frame +Z is forward and +Y points down, like the model input tile.
+    std::array<double,2> project(Ray dir) const {
+        double z=dot(look,dir);
+        double k=(dir.z+z)/(1+look.z);
+        double scale=(1+z)*radius;
+        double u=(dir.x-k*look.x)/scale, v=(dir.y-k*look.y)/scale;
+        if (!std::isfinite(u) || !std::isfinite(v)) throw std::runtime_error("invalid history projection");
+        double x=cosine*u+sine*v, y=cosine*v-sine*u;
+        return {hand?-x:x,y};
+    }
+
     Ray ray(double u, double v) const {
-        double a = (hand ? -u : u)*radius, b = v*radius;
+        double x = (hand ? -u : u)*radius, y = v*radius;
+        double a=cosine*x-sine*y, b=sine*x+cosine*y;
         double z = 1-a*a-b*b;
         double t = 2*(a*look.x+b*look.y);
         double k = z - t/(1+look.z);
@@ -49,12 +68,19 @@ struct Crop {
 };
 
 struct Pixel { double u, v; };
+struct BehindCamera : std::runtime_error {
+    BehindCamera() : std::runtime_error("behind camera") {}
+};
+static double sensorDepth(const Camera &cam, Ray ray) {
+    return ray.x*cam.r[2]+ray.y*cam.r[5]+ray.z*cam.r[8];
+}
 static Pixel sensor(const Camera &cam, Ray ray) {
     auto component = [&](int j) {
         return ray.x*cam.r[j] + ray.y*cam.r[j+3] + ray.z*cam.r[j+6];
     };
-    double z = component(2);
-    if (!(z > 0)) throw std::runtime_error("behind camera");
+    double z = sensorDepth(cam,ray);
+    if (!std::isfinite(z)) throw std::runtime_error("nonfinite projection depth");
+    if (z <= 0) throw BehindCamera();
     double x = component(0)/z, y = component(1)/z;
     double r = std::hypot(x,y), theta = std::atan(r), s = theta*theta;
     double scale = r == 0 ? 1 : theta*(1+s*(cam.a+s*(cam.b+s*(cam.c+s*cam.d))))/r;
@@ -67,6 +93,9 @@ static Pixel sensor(const Camera &cam, Ray ray) {
 static int interpolate(const Frame &image, Pixel uv) {
     auto [u,v] = uv;
     // INTER_LINEAR and BORDER_CONSTANT(0), matching joint_crop.
+    // Near the projection horizon a finite point can overflow fixed-point
+    // conversion. Both interpolation neighbours are already outside here.
+    if (u<=-1 || u>=640 || v<=-1 || v>=480) return 0;
     int ix = std::lrintf(float(u)*32), iy = std::lrintf(float(v)*32);
     int a = ix & 31, b = iy & 31, col = (ix-a)/32, row = (iy-b)/32;
     auto pixel = [&](int i, int j) {
@@ -77,7 +106,18 @@ static int interpolate(const Frame &image, Pixel uv) {
     return ((32-b)*top + b*bottom + 512) >> 10;
 }
 
-static int sample(const Frame &image, const Camera &cam, Ray ray, int &outside) {
+static int sample(const Frame &image, const Camera &cam, Ray ray, int &outside, int *clipped) {
+    // Only image padding may use the same zero border as interpolate().
+    // Calibration, crop centres and actual joint rays still require positive Z.
+    if (clipped) {
+        double z=sensorDepth(cam,ray);
+        if (!std::isfinite(z)) throw std::runtime_error("nonfinite projection depth");
+        if (z<=0) {
+            ++*clipped;
+            ++outside;
+            return 0;
+        }
+    }
     Pixel uv = sensor(cam,ray);
     outside += uv.u < 0 || uv.u >= 639 || uv.v < 0 || uv.v >= 479;
     return interpolate(image,uv);
@@ -98,10 +138,11 @@ template<size_t N> static void normalize(std::array<float,N> &tile) {
     for (float &v : tile) v += shift;
 }
 
-static int extract(const Frame &frame, const Camera &camera, const Crop &crop, Tile &tile) {
+static int extract(const Frame &frame, const Camera &camera, const Crop &crop, Tile &tile, int *clipped=nullptr) {
+    if (clipped) sensor(camera,crop.look);
     int outside = 0;
     for (int y = 0; y < 128; y++) for (int x = 0; x < 128; x++)
-        tile[y*128+x] = sample(frame,camera,crop.ray(x/64.-1,y/64.-1),outside)/255.f;
+        tile[y*128+x] = sample(frame,camera,crop.ray(x/64.-1,y/64.-1),outside,clipped)/255.f;
     normalize(tile);
     return outside;
 }
