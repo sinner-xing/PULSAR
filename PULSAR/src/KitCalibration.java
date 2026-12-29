@@ -11,14 +11,15 @@ final class KitCalibration {
         byte[] cmd=new byte[64];
         cmd[0]=2;cmd[1]=(byte)id;cmd[2]=(byte)128;cmd[4]=2;
         cmd[5]=(byte)(seq==0?42:41);cmd[6]=(byte)seq;
-        // R b3924, b393c and b4794..b47b4: reissue the same read after 30 ms.
+        // IMU reports share this endpoint. Back off when a calibration reply is late.
         byte[] raw=new byte[128];
-        for(int attempt=1;attempt<=3;attempt++){
+        ByteBuffer buf=ByteBuffer.allocateDirect(128);
+        for(int attempt=1;attempt<=6;attempt++){
             int sent=c.controlTransfer(0x21,9,0x202,2,cmd,64,1000);
             if(sent!=64)throw new IOException("HID SET_REPORT "+sent);
-            ByteBuffer buf=ByteBuffer.allocateDirect(128);
+            long windowNs=attempt<=2 ? 30_000_000L : 90_000_000L;
             long start=System.nanoTime();
-            while(System.nanoTime()-start<30000000L){
+            while(System.nanoTime()-start<windowNs){
                 buf.clear();
                 if(!req.queue(buf))throw new IOException("标定接收请求失败");
                 if(c.requestWait(1000)!=req||buf.position()!=128)throw new IOException("异常 HID 长度 "+buf.position());

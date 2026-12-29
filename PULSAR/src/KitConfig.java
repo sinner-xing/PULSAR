@@ -47,14 +47,19 @@ final class KitConfig {
         for(int eye=0;eye<2;eye++){
             int src=64+304*eye,base=0x10+0x130*eye;
             CalibrationData.Camera cam=data.cameras[eye];
-            if(raw.get(src)!=eye||raw.get(src+71)!=2)throw new IOException("相机编号或畸变模型错误");
+            if((raw.get(src)&255)!=eye)throw new IOException("相机编号错误，期望 "+eye+"，收到 "+(raw.get(src)&255));
+            // Par-CG012 units report either model 1 or 2. Preserve the device value in both camera blocks.
+            int distortionModel=raw.get(src+71)&255;
+            if(distortionModel!=1 && distortionModel!=2)
+                throw new IOException("相机 "+eye+" 的畸变模型不支持："+distortionModel);
+            if(!(cam.intrinsics[0]>0 && cam.intrinsics[1]>0))throw new IOException("相机焦距无效");
             float fps=raw.getFloat(src+9);
             if(!(fps>0 && fps==(int)fps))throw new IOException("相机帧率无效");
             cfg.putFloat(base+0x14,fps);
             for(int j=0;j<4;j++)cfg.putDouble(base+0x18+8*j,checked(raw.getFloat(src+140+4*j)));
             cfg.position(base+0x40);
             for(double v:cam.intrinsics){cfg.putDouble(v);geo.putDouble(v);}
-            cfg.putInt(raw.get(src+70)&255).putInt(raw.get(src+71)&255);
+            cfg.putInt(raw.get(src+70)&255).putInt(distortionModel);
             for(int j:new int[]{0,1,2,5,6,7,3,4})cfg.putDouble(cam.distortion[j]);
             for(double v:cam.distortion)geo.putDouble(v);
             for(double v:cam.transform0)geo.putDouble(v);
