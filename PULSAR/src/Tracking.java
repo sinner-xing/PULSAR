@@ -57,7 +57,7 @@ final class Tracking {
         if(debug||occupied()||owner!=null){show("追踪或调试已占用");return;}
         phase=Phase.STARTING;capture=device;desired=requested;dir=activity.getExternalFilesDir(null);
         ticket++;
-        show("正在启动追踪");
+        show("正在核对套件标定，首次使用将自动读取");
         try{BridgeKeepAliveService.start(activity);}
         catch(RuntimeException e){phase=Phase.OFF;capture=null;show("启动失败 "+e);}
     }
@@ -70,6 +70,8 @@ final class Tracking {
             String result="追踪已停止";
             try{
                 if(dir==null)throw new IOException("应用目录不可用");
+                KitCalibration.prepare(service,device,dir,()->start!=ticket||stoppingRequested);
+                if(start!=ticket||stoppingRequested)return;
                 byte[] config;
                 try(DataInputStream in=new DataInputStream(new FileInputStream(new File(dir,"helmet.bin")))){
                     config=Main.readConfig(in);
@@ -92,8 +94,10 @@ final class Tracking {
                 });
                 String summary=KitStream.run(service.getSystemService(UsbManager.class),device,null,session,false,null,true);
                 if(!session.requestStop || !summary.contains("SLAM OK"))result="追踪结束 "+summary;
-            }catch(Exception|LinkageError e){Log.e("Pulsar","追踪失败",e);result="追踪失败 "+e;}
-            finally{
+            }catch(Exception|LinkageError e){
+                if(e instanceof CancellationException && stoppingRequested)Log.i("Pulsar","用户停止标定读取");
+                else{Log.e("Pulsar","追踪失败",e);result="追踪失败 "+e;}
+            }finally{
                 final String end=result;
                 main.post(()->finish(service,end));
             }

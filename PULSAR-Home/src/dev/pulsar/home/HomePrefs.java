@@ -9,6 +9,7 @@ import android.content.SharedPreferences;
  * (strictly separated from Recenter, which only re-aligns view orientation).
  */
 public final class HomePrefs {
+    private int[] phoneManualTrim;
     private static final String PREF_NAME = "pulsar_home_prefs";
 
     // Factory defaults
@@ -39,8 +40,6 @@ public final class HomePrefs {
     public static final String  DEF_CF20_ADDRESS      = "";
     public static final boolean DEF_SCREEN_INTERACT   = false;
     public static final boolean DEF_HZ90              = true;
-    public static final String  DEF_PC_HOST           = "192.168.1.100";
-    public static final int     DEF_PC_PORT           = 19090;
     public static final String  DEF_CINEMA_URL        = "";
     // P0/P1/P2 2D->3D & viewing tuning defaults
     public static final int     DEF_DEPTH_MODE        = 0;
@@ -109,8 +108,6 @@ public final class HomePrefs {
     public String  cf20Address      = DEF_CF20_ADDRESS;
     public boolean screenInteract   = DEF_SCREEN_INTERACT;
     public boolean hz90Preferred    = DEF_HZ90;
-    public String  savedPcHost      = DEF_PC_HOST;
-    public int     savedPcPort      = DEF_PC_PORT;
     public String  savedCinemaUrl   = DEF_CINEMA_URL;
     public int     depthMode        = DEF_DEPTH_MODE;
     public int     depthStrength    = DEF_DEPTH_STRENGTH;
@@ -155,10 +152,154 @@ public final class HomePrefs {
         return (float) Math.toDegrees(Math.min(2.5f, w * Math.max(.05f, ratio) / d));
     }
 
+    static boolean panoramic(int mode) {
+        return VrEngineNative.projectionOf(mode) != VrEngineNative.PROJ_FLAT;
+    }
+
+    private static String displayKey(boolean cinema, int mode) {
+        return (cinema ? "cinema." : "cast.") + (panoramic(mode) ? "vr." : "flat.");
+    }
+
+    private static void readDisplay(SharedPreferences sp, HomePrefs p, String key) {
+        int legacyLock = key.isEmpty() && sp.getBoolean("followHead", false)
+                ? VrEngineNative.LOCK_GIMBAL : DEF_CINEMA_LOCK_MODE;
+        p.cinemaDim         = clamp(sp.getFloat(key + "cinemaDim", DEF_CINEMA_DIM), 0.0f, 1.0f);
+        p.screenPitchDeg    = clamp(sp.getFloat(key + "screenPitchDeg", DEF_SCREEN_PITCH), -15f, 75f);
+        p.cinemaLockMode    = Math.max(0, Math.min(2, sp.getInt(key + "cinemaLockMode", legacyLock)));
+        p.rollLock          = sp.getBoolean(key + "rollLock", DEF_ROLL_LOCK);
+        p.stereoViewEye     = Math.max(0, Math.min(2, sp.getInt(key + "stereoViewEye", DEF_STEREO_VIEW_EYE)));
+        p.stereoOffsetX     = clamp(sp.getFloat(key + "stereoOffsetX", DEF_STEREO_OFF_X), -0.10f, 0.10f);
+        p.stereoOffsetY     = clamp(sp.getFloat(key + "stereoOffsetY", DEF_STEREO_OFF_Y), -0.05f, 0.05f);
+        p.sphereZoom        = clamp(sp.getFloat(key + "sphereZoom", DEF_SPHERE_ZOOM), 0.50f, 1.50f);
+        p.videoFlipH        = sp.getBoolean(key + "videoFlipH", DEF_VIDEO_FLIP_H);
+        p.videoFlipV        = sp.getBoolean(key + "videoFlipV", DEF_VIDEO_FLIP_V);
+        p.videoRotateQ      = sp.getInt(key + "videoRotateQ", DEF_VIDEO_ROT_Q) & 3;
+        p.subtitlePopOut    = clamp(sp.getFloat(key + "subtitlePopOut", DEF_SUB_POP_OUT), 0f, 60f);
+        p.subtitleEyeMode   = Math.max(0, Math.min(2, sp.getInt(key + "subtitleEyeMode", DEF_SUB_EYE_MODE)));
+        p.screenCornerRad   = clamp(sp.getFloat(key + "screenCornerRad", DEF_CORNER_RADIUS), 0f, 0.12f);
+        p.envYawDeg         = clamp(sp.getFloat(key + "envYawDeg", DEF_ENV_YAW_DEG), -180f, 180f);
+        p.editLocked        = sp.getBoolean(key + "editLocked", DEF_EDIT_LOCKED);
+    }
+
+    private static void writeDisplay(SharedPreferences.Editor ed, VrHostService s, String key, boolean saveView) {
+        ed.putFloat(key + "cinemaDim", s.cinemaDim)
+            .putFloat(key + "screenPitchDeg", s.screenPitchDeg)
+            .putInt(key + "cinemaLockMode", s.cinemaLockMode)
+            .putBoolean(key + "rollLock", s.rollLock)
+            .putFloat(key + "screenCornerRad", s.screenCornerRad)
+            .putFloat(key + "envYawDeg", s.envYawDeg)
+            .putBoolean(key + "editLocked", s.editLocked);
+        // Opening a remembered movie must not make its overrides the defaults on an unrelated save.
+        if (!saveView) return;
+        ed.putInt(key + "stereoViewEye", s.stereoViewEye)
+            .putFloat(key + "stereoOffsetX", s.stereoOffsetX)
+            .putFloat(key + "stereoOffsetY", s.stereoOffsetY)
+            .putFloat(key + "sphereZoom", s.sphereZoom)
+            .putBoolean(key + "videoFlipH", s.videoFlipH)
+            .putBoolean(key + "videoFlipV", s.videoFlipV)
+            .putInt(key + "videoRotateQ", s.videoRotateQ)
+            .putFloat(key + "subtitlePopOut", s.subtitlePopOut)
+            .putInt(key + "subtitleEyeMode", s.subtitleEyeMode);
+    }
+
+    private static void applyDisplay(HomePrefs p, VrHostService s) {
+        s.cinemaDim            = p.cinemaDim;
+        s.screenPitchDeg       = p.screenPitchDeg;
+        s.cinemaLockMode       = p.cinemaLockMode;
+        s.rollLock             = p.rollLock;
+        s.stereoViewEye        = p.stereoViewEye;
+        s.stereoOffsetX        = p.stereoOffsetX;
+        s.stereoOffsetY        = p.stereoOffsetY;
+        s.sphereZoom           = p.sphereZoom;
+        s.videoFlipH           = p.videoFlipH;
+        s.videoFlipV           = p.videoFlipV;
+        s.videoRotateQ         = p.videoRotateQ;
+        s.subtitlePopOut       = p.subtitlePopOut;
+        s.subtitleEyeMode      = p.subtitleEyeMode;
+        s.screenCornerRad      = p.screenCornerRad;
+        s.envYawDeg            = p.envYawDeg;
+        s.editLocked           = p.editLocked;
+    }
+
+    private static void writeSource(SharedPreferences.Editor ed, VrHostService s, String key, boolean cinema) {
+        if (cinema) {
+            ed.putBoolean(key + "cinemaSwapEyes", s.cinemaSwapEyes)
+              .putInt(key + "cinemaAspectOverride", s.cinemaAspectOverride)
+              .putBoolean(key + "cinemaCropLetterbox", s.cinemaTrim.automatic);
+        } else {
+            ed.putBoolean(key + "phoneSwapEyes", s.phoneSwapEyes)
+              .putBoolean(key + "phoneCrop169", s.phoneCrop169)
+              .putBoolean(key + "phoneAutoTrim", s.phoneTrim.automatic);
+        }
+    }
+
+    // Seed once from the installed version, before any group can overwrite the shared values.
+    static void initializeDisplays(VrHostService s) {
+        SharedPreferences sp = s.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+        if (sp.contains("cast.flat.cinemaLockMode")) return;
+        SharedPreferences.Editor ed = sp.edit();
+        for (boolean cinema : new boolean[]{false, true}) {
+            for (int mode : new int[]{VrEngineNative.STEREO_2D, VrEngineNative.STEREO_VR180}) {
+                String key = displayKey(cinema, mode);
+                writeDisplay(ed, s, key, true);
+                writeSource(ed, s, key, cinema);
+                if (cinema && !sp.contains("cinemaDim") && (panoramic(mode) || s.cinemaFrameWidth < 56f))
+                    ed.putFloat(key + "cinemaDim", 0.14f);
+            }
+        }
+        ed.apply();
+    }
+
+    static void saveFlatTrim(VrHostService s, boolean phone, int[] margins) {
+        String key = displayKey(!phone, VrEngineNative.STEREO_2D) + "margin";
+        SharedPreferences.Editor ed = s.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit();
+        for (int i = 0; i < 4; i++) {
+            if (margins == null) ed.remove(key + i);
+            else ed.putInt(key + i, margins[i]);
+        }
+        ed.apply();
+    }
+
+    private static int[] readFlatTrim(SharedPreferences sp, String key) {
+        if (!sp.contains(key + "margin0")) return null;
+        int[] m = new int[4];
+        for (int i = 0; i < 4; i++) m[i] = sp.getInt(key + "margin" + i, -1);
+        if (!VideoTrim.valid(m)) throw new IllegalArgumentException("裁切范围无效");
+        return m;
+    }
+
+    static void restoreDisplay(VrHostService s, boolean cinema) {
+        SharedPreferences sp = s.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+        String key = displayKey(cinema, cinema ? s.cinemaStereoMode : s.phoneStereoMode);
+        if (cinema == s.isCinemaVisible()) {
+            HomePrefs p = new HomePrefs();
+            readDisplay(sp, p, key);
+            applyDisplay(p, s);
+            VrEngineNative.setEnvPanoYaw(s.envYawDeg / 360f);
+        }
+        if (cinema) {
+            s.cinemaSwapEyes = sp.getBoolean(key + "cinemaSwapEyes", DEF_SWAP_EYES);
+            s.cinemaAspectOverride = Math.max(0, Math.min(4, sp.getInt(key + "cinemaAspectOverride", 0)));
+            s.cinemaTrim.automatic = sp.getBoolean(key + "cinemaCropLetterbox", false);
+            s.cinemaTrim.manual = s.perVideoMemory ? null : readFlatTrim(sp, key);
+            s.cinemaTrim.detected = VideoTrim.NONE;
+        } else {
+            s.phoneSwapEyes = sp.getBoolean(key + "phoneSwapEyes", DEF_PHONE_SWAP_EYES);
+            s.phoneCrop169 = sp.getBoolean(key + "phoneCrop169", DEF_PHONE_CROP_169);
+            s.phoneTrim.automatic = sp.getBoolean(key + "phoneAutoTrim", false);
+            s.phoneTrim.manual = readFlatTrim(sp, key);
+            s.phoneTrim.detected = VideoTrim.NONE;
+        }
+    }
+
     public static HomePrefs load(Context ctx) {
         HomePrefs p = new HomePrefs();
         if (ctx == null) return p;
         SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+        // The service always starts on the flat cast screen.
+        boolean migrated = sp.contains("cast.flat.cinemaLockMode");
+        String castKey = migrated ? displayKey(false, VrEngineNative.STEREO_2D) : "";
+        readDisplay(sp, p, castKey);
         p.ipdMm             = clamp(sp.getFloat("ipdMm", DEF_IPD_MM), 55f, 80f);
         p.manualCenterShift = clamp(sp.getFloat("manualCenterShift", DEF_CENTER_SHIFT), -0.15f, 0.15f);
         p.sharpness         = clamp(sp.getFloat("sharpness", DEF_SHARPNESS), 0.0f, 1.0f);
@@ -176,7 +317,6 @@ public final class HomePrefs {
         p.hardwareMipmap    = sp.getBoolean("hardwareMipmap", true);
         p.enableDistortion  = sp.getBoolean("enableDistortion", DEF_DISTORTION);
         p.stabilization     = sp.getBoolean("stabilization", DEF_STABILIZATION);
-        p.cinemaDim         = clamp(sp.getFloat("cinemaDim", DEF_CINEMA_DIM), 0.0f, 1.0f);
         p.screenDistance    = clamp(sp.getFloat("screenDistance", DEF_SCREEN_DIST), 1.2f, VrHostService.MAX_SCREEN_DISTANCE);
         // Convert the old shared controls once, including the old renderer caps.
         p.cinemaDistance = sp.contains("cinemaDistance")
@@ -192,23 +332,18 @@ public final class HomePrefs {
         p.phoneFrameWidth = sp.getFloat("phoneFrameWidth", 0f);
         p.cinemaFrameWidth = sp.getFloat("cinemaFrameWidth", 0f);
         p.theaterFrameWidth = sp.getFloat("theaterFrameWidth", 0f);
-        p.screenPitchDeg    = clamp(sp.getFloat("screenPitchDeg", DEF_SCREEN_PITCH), -15f, 75f);
-        // Migrate legacy boolean followHead -> LOCK_GIMBAL if cinemaLockMode wasn't saved yet
-        int legacyLock = sp.getBoolean("followHead", false)
-            ? VrEngineNative.LOCK_GIMBAL : DEF_CINEMA_LOCK_MODE;
-        int lm = sp.getInt("cinemaLockMode", legacyLock);
-        p.cinemaLockMode    = Math.max(0, Math.min(2, lm));
-        p.rollLock          = sp.getBoolean("rollLock", DEF_ROLL_LOCK);
         p.predictLeadMs     = clamp(sp.getFloat("predictLeadMs", DEF_PREDICT_LEAD_MS), 0f, 32f);
         p.forcePortrait     = sp.getBoolean("forcePortrait", DEF_FORCE_PORTRAIT);
-        p.phoneCrop169      = sp.getBoolean("phoneCrop169", DEF_PHONE_CROP_169);
-        p.phoneSwapEyes     = sp.getBoolean("phoneSwapEyes", DEF_PHONE_SWAP_EYES);
-        p.phoneTheaterMode  = sp.getBoolean("phoneTheaterMode", DEF_PHONE_THEATER);
         p.cinemaStereoMode  = sp.getInt("cinemaStereoMode", DEF_STEREO_MODE);
-        p.cinemaSwapEyes    = sp.getBoolean("cinemaSwapEyes", DEF_SWAP_EYES);
-        p.cinemaAspectOverride = Math.max(0, Math.min(4, sp.getInt("cinemaAspectOverride", 0)));
-        p.phoneAutoTrim = sp.getBoolean("phoneAutoTrim", false);
-        p.cinemaCropLetterbox  = sp.getBoolean("cinemaCropLetterbox", false);
+        String cinemaKey = migrated ? displayKey(true, p.cinemaStereoMode) : "";
+        p.phoneCrop169      = sp.getBoolean(castKey + "phoneCrop169", DEF_PHONE_CROP_169);
+        p.phoneSwapEyes     = sp.getBoolean(castKey + "phoneSwapEyes", DEF_PHONE_SWAP_EYES);
+        p.phoneTheaterMode  = sp.getBoolean("phoneTheaterMode", DEF_PHONE_THEATER);
+        p.cinemaSwapEyes    = sp.getBoolean(cinemaKey + "cinemaSwapEyes", DEF_SWAP_EYES);
+        p.cinemaAspectOverride = Math.max(0, Math.min(4, sp.getInt(cinemaKey + "cinemaAspectOverride", 0)));
+        p.phoneAutoTrim = sp.getBoolean(castKey + "phoneAutoTrim", false);
+        p.phoneManualTrim = readFlatTrim(sp, castKey);
+        p.cinemaCropLetterbox  = sp.getBoolean(cinemaKey + "cinemaCropLetterbox", false);
         p.cinemaAudioToTablet  = sp.getBoolean("cinemaAudioToTablet", false);
         p.requirePulsar     = sp.getBoolean("requirePulsar", DEF_REQUIRE_PULSAR);
         p.gazeMode          = sp.getBoolean("gazeMode", DEF_GAZE_MODE);
@@ -221,8 +356,6 @@ public final class HomePrefs {
         if (p.cf20Address == null) p.cf20Address = DEF_CF20_ADDRESS;
         p.screenInteract    = sp.getBoolean("screenInteract", DEF_SCREEN_INTERACT);
         p.hz90Preferred     = sp.getBoolean("hz90Preferred", DEF_HZ90);
-        p.savedPcHost       = sp.getString("savedPcHost", DEF_PC_HOST);
-        p.savedPcPort       = sp.getInt("savedPcPort", DEF_PC_PORT);
         p.savedCinemaUrl    = sp.getString("savedCinemaUrl", DEF_CINEMA_URL);
         p.depthMode         = Math.max(0, Math.min(2, sp.getInt("depthMode", DEF_DEPTH_MODE)));
         p.depthStrength     = Math.max(0, Math.min(250, sp.getInt("depthStrength", DEF_DEPTH_STRENGTH)));
@@ -239,18 +372,6 @@ public final class HomePrefs {
         p.colorGamma        = clamp(sp.getFloat("colorGamma", DEF_GAMMA), 0.7f, 1.4f);
         p.colorTemp         = clamp(sp.getFloat("colorTemp", DEF_TEMPERATURE), 2700f, 9000f);
         p.colorTint         = clamp(sp.getFloat("colorTint", DEF_TINT), -50f, 50f);
-        p.stereoViewEye     = Math.max(0, Math.min(2, sp.getInt("stereoViewEye", DEF_STEREO_VIEW_EYE)));
-        p.stereoOffsetX     = clamp(sp.getFloat("stereoOffsetX", DEF_STEREO_OFF_X), -0.10f, 0.10f);
-        p.stereoOffsetY     = clamp(sp.getFloat("stereoOffsetY", DEF_STEREO_OFF_Y), -0.05f, 0.05f);
-        p.sphereZoom        = clamp(sp.getFloat("sphereZoom", DEF_SPHERE_ZOOM), 0.50f, 1.50f);
-        p.videoFlipH        = sp.getBoolean("videoFlipH", DEF_VIDEO_FLIP_H);
-        p.videoFlipV        = sp.getBoolean("videoFlipV", DEF_VIDEO_FLIP_V);
-        p.videoRotateQ      = sp.getInt("videoRotateQ", DEF_VIDEO_ROT_Q) & 3;
-        p.subtitlePopOut    = clamp(sp.getFloat("subtitlePopOut", DEF_SUB_POP_OUT), 0f, 60f);
-        p.subtitleEyeMode   = Math.max(0, Math.min(2, sp.getInt("subtitleEyeMode", DEF_SUB_EYE_MODE)));
-        p.screenCornerRad   = clamp(sp.getFloat("screenCornerRad", DEF_CORNER_RADIUS), 0f, 0.12f);
-        p.envYawDeg         = clamp(sp.getFloat("envYawDeg", DEF_ENV_YAW_DEG), -180f, 180f);
-        p.editLocked        = sp.getBoolean("editLocked", DEF_EDIT_LOCKED);
         p.perVideoMemory    = sp.getBoolean("perVideoMemory", DEF_PER_VIDEO_MEM);
         p.reuseLastPicture  = sp.getBoolean("reuseLastPicture", DEF_REUSE_LAST_PIC);
         int rawEnv          = sp.getInt("homeEnvMode", DEF_HOME_ENV_MODE);
@@ -308,11 +429,17 @@ public final class HomePrefs {
             .apply();
     }
 
-    public static void saveFromService(Context ctx, VrHostService s) {
+    static void saveFromService(Context ctx, VrHostService s, boolean saveCinemaView) {
         if (ctx == null || s == null) return;
         SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
-        sp.edit()
-            .putFloat("ipdMm", s.ipdMm)
+        SharedPreferences.Editor ed = sp.edit();
+        String castKey = displayKey(false, s.phoneStereoMode);
+        String cinemaKey = displayKey(true, s.cinemaStereoMode);
+        boolean saveView = saveCinemaView || !s.perVideoMemory;
+        writeDisplay(ed, s, s.isCinemaVisible() ? cinemaKey : castKey, !s.isCinemaVisible() || saveView);
+        writeSource(ed, s, castKey, false);
+        if (saveView) writeSource(ed, s, cinemaKey, true);
+        ed.putFloat("ipdMm", s.ipdMm)
             .putFloat("manualCenterShift", s.manualCenterShift)
             .putFloat("sharpness", s.sharpness)
             .putBoolean("localSr", s.localSr)
@@ -321,7 +448,6 @@ public final class HomePrefs {
             .putBoolean("hardwareMipmap", s.hardwareMipmap)
             .putBoolean("enableDistortion", s.enableDistortion)
             .putBoolean("stabilization", s.stabilizationEnabled)
-            .putFloat("cinemaDim", s.cinemaDim)
             .putFloat("screenDistance", s.screenDistance)
             .putFloat("cinemaDistance", s.cinemaDistance)
             .putFloat("screenWidth", s.screenWidth)
@@ -332,19 +458,10 @@ public final class HomePrefs {
             .putFloat("phoneFrameWidth", s.phoneFrameWidth)
             .putFloat("cinemaFrameWidth", s.cinemaFrameWidth)
             .putFloat("theaterFrameWidth", s.theaterFrameWidth)
-            .putFloat("screenPitchDeg", s.screenPitchDeg)
-            .putInt("cinemaLockMode", s.cinemaLockMode)
-            .putBoolean("rollLock", s.rollLock)
             .putFloat("predictLeadMs", s.predictLeadMs)
             .putBoolean("forcePortrait", s.forcePortrait)
-            .putBoolean("phoneCrop169", s.phoneCrop169)
-            .putBoolean("phoneSwapEyes", s.phoneSwapEyes)
             .putBoolean("phoneTheaterMode", s.phoneTheaterMode)
             .putInt("cinemaStereoMode", s.cinemaStereoMode)
-            .putBoolean("cinemaSwapEyes", s.cinemaSwapEyes)
-            .putInt("cinemaAspectOverride", s.cinemaAspectOverride)
-            .putBoolean("phoneAutoTrim", s.phoneTrim.automatic)
-            .putBoolean("cinemaCropLetterbox", s.cinemaTrim.automatic)
             .putBoolean("cinemaAudioToTablet", s.cinemaAudioToTablet)
             .putBoolean("requirePulsar", s.requirePulsar)
             .putBoolean("gazeMode", s.controlMode == VrEngineNative.CTRL_GAZE)
@@ -354,8 +471,6 @@ public final class HomePrefs {
             .putString("cf20Address", s.cf20Address == null ? "" : s.cf20Address)
             .putBoolean("screenInteract", s.screenInteract)
             .putBoolean("hz90Preferred", s.hz90Preferred)
-            .putString("savedPcHost", s.savedPcHost)
-            .putInt("savedPcPort", s.savedPcPort)
             .putString("savedCinemaUrl", s.savedCinemaUrl)
             .putInt("homeEnvMode", s.homeEnvMode)
             .putString("customEnvPanoName", s.customEnvPanoName == null ? "" : s.customEnvPanoName)
@@ -375,18 +490,6 @@ public final class HomePrefs {
             .putFloat("colorGamma", s.colorGamma)
             .putFloat("colorTemp", s.colorTemp)
             .putFloat("colorTint", s.colorTint)
-            .putInt("stereoViewEye", s.stereoViewEye)
-            .putFloat("stereoOffsetX", s.stereoOffsetX)
-            .putFloat("stereoOffsetY", s.stereoOffsetY)
-            .putFloat("sphereZoom", s.sphereZoom)
-            .putBoolean("videoFlipH", s.videoFlipH)
-            .putBoolean("videoFlipV", s.videoFlipV)
-            .putInt("videoRotateQ", s.videoRotateQ)
-            .putFloat("subtitlePopOut", s.subtitlePopOut)
-            .putInt("subtitleEyeMode", s.subtitleEyeMode)
-            .putFloat("screenCornerRad", s.screenCornerRad)
-            .putFloat("envYawDeg", s.envYawDeg)
-            .putBoolean("editLocked", s.editLocked)
             .putBoolean("perVideoMemory", s.perVideoMemory)
             .putBoolean("reuseLastPicture", s.reuseLastPicture)
             .apply();
@@ -394,6 +497,7 @@ public final class HomePrefs {
 
     public static void applyToService(HomePrefs p, VrHostService s) {
         if (p == null || s == null) return;
+        applyDisplay(p, s);
         s.ipdMm                = p.ipdMm;
         s.manualCenterShift    = p.manualCenterShift;
         s.sharpness            = p.sharpness;
@@ -402,7 +506,6 @@ public final class HomePrefs {
         s.hardwareMipmap       = p.hardwareMipmap;
         s.enableDistortion     = p.enableDistortion;
         s.stabilizationEnabled = p.stabilization;
-        s.cinemaDim            = p.cinemaDim;
         s.screenDistance       = p.screenDistance;
         s.cinemaDistance       = p.cinemaDistance;
         s.screenWidth          = p.screenWidth;
@@ -413,9 +516,6 @@ public final class HomePrefs {
         s.phoneFrameWidth = p.phoneFrameWidth;
         s.cinemaFrameWidth = p.cinemaFrameWidth;
         s.theaterFrameWidth = p.theaterFrameWidth;
-        s.screenPitchDeg       = p.screenPitchDeg;
-        s.cinemaLockMode       = p.cinemaLockMode;
-        s.rollLock             = p.rollLock;
         s.predictLeadMs        = p.predictLeadMs;
         s.forcePortrait        = p.forcePortrait;
         s.phoneCrop169         = p.phoneCrop169;
@@ -425,6 +525,7 @@ public final class HomePrefs {
         s.cinemaSwapEyes       = p.cinemaSwapEyes;
         s.cinemaAspectOverride = p.cinemaAspectOverride;
         s.phoneTrim.automatic = p.phoneAutoTrim;
+        s.phoneTrim.manual = p.phoneManualTrim;
         s.cinemaTrim.automatic = p.cinemaCropLetterbox;
         s.cinemaAudioToTablet  = p.cinemaAudioToTablet;
         s.requirePulsar        = p.requirePulsar;
@@ -435,8 +536,6 @@ public final class HomePrefs {
         s.cf20Address          = p.cf20Address == null ? "" : p.cf20Address;
         s.screenInteract       = p.screenInteract;
         s.hz90Preferred        = p.hz90Preferred;
-        s.savedPcHost          = p.savedPcHost;
-        s.savedPcPort          = p.savedPcPort;
         s.savedCinemaUrl       = p.savedCinemaUrl;
         s.homeEnvMode          = p.homeEnvMode;
         s.customEnvPanoName    = p.customEnvPanoName;
@@ -456,18 +555,6 @@ public final class HomePrefs {
         s.colorGamma           = p.colorGamma;
         s.colorTemp            = p.colorTemp;
         s.colorTint            = p.colorTint;
-        s.stereoViewEye        = p.stereoViewEye;
-        s.stereoOffsetX        = p.stereoOffsetX;
-        s.stereoOffsetY        = p.stereoOffsetY;
-        s.sphereZoom           = p.sphereZoom;
-        s.videoFlipH           = p.videoFlipH;
-        s.videoFlipV           = p.videoFlipV;
-        s.videoRotateQ         = p.videoRotateQ;
-        s.subtitlePopOut       = p.subtitlePopOut;
-        s.subtitleEyeMode      = p.subtitleEyeMode;
-        s.screenCornerRad      = p.screenCornerRad;
-        s.envYawDeg            = p.envYawDeg;
-        s.editLocked           = p.editLocked;
         s.perVideoMemory       = p.perVideoMemory;
         s.reuseLastPicture     = p.reuseLastPicture;
     }
@@ -478,7 +565,16 @@ public final class HomePrefs {
     public static void savePerVideoSettings(Context ctx, String videoKey, VrHostService s) {
         if (ctx == null || s == null || videoKey == null || videoKey.isEmpty() || !s.perVideoMemory) return;
         try {
+            SharedPreferences videos = ctx.getApplicationContext().getSharedPreferences(VIDEO_PREF_NAME, Context.MODE_PRIVATE);
             org.json.JSONObject o = new org.json.JSONObject();
+            // The top level keeps the last selected format. Keep at most one other projection.
+            String raw = videos.getString(videoKey, null);
+            if (raw != null) {
+                org.json.JSONObject prior = new org.json.JSONObject(raw);
+                Object other = prior.remove("otherView");
+                if (panoramic(prior.getInt("stereoMode")) != panoramic(s.cinemaStereoMode)) other = prior;
+                if (other != null) o.put("otherView", other);
+            }
             o.put("stereoMode", s.cinemaStereoMode);
             o.put("swapEyes", s.cinemaSwapEyes);
             o.put("viewEye", s.stereoViewEye);
@@ -490,7 +586,7 @@ public final class HomePrefs {
             o.put("rotQ", s.videoRotateQ);
             o.put("aspect", s.cinemaAspectOverride);
             o.put("crop", s.cinemaTrim.automatic);
-            int[] margins = s.cinemaTrim.manual;
+            int[] margins = panoramic(s.cinemaStereoMode) ? null : s.cinemaTrim.manual;
             if (margins != null) o.put("cropMargins", new org.json.JSONArray(margins));
             o.put("colorPreset", s.colorPreset);
             o.put("exp", s.colorExposure);
@@ -505,22 +601,27 @@ public final class HomePrefs {
                 o.put("volGain", s.getCinemaPlayer().getVolumeGain());
                 o.put("voiceBoost", s.getCinemaPlayer().isVoiceBoostEnabled());
             }
-            ctx.getApplicationContext().getSharedPreferences(VIDEO_PREF_NAME, Context.MODE_PRIVATE)
-                .edit().putString(videoKey, o.toString()).apply();
+            videos.edit().putString(videoKey, o.toString()).apply();
         } catch (org.json.JSONException e) {
             android.util.Log.e("PulsarHome", "无法保存影片设置", e);
         }
     }
 
-    /** Restore per-video settings if saved; returns true if a saved entry was applied. */
-    public static boolean loadPerVideoSettings(Context ctx, String videoKey, VrHostService s) {
+    /** A manual projection change only restores the matching view, never the previous format or audio. */
+    static boolean loadPerVideoSettings(Context ctx, String videoKey, VrHostService s, boolean opening) {
         if (ctx == null || s == null || videoKey == null || videoKey.isEmpty() || !s.perVideoMemory) return false;
         String raw = ctx.getApplicationContext().getSharedPreferences(VIDEO_PREF_NAME, Context.MODE_PRIVATE)
             .getString(videoKey, null);
         if (raw == null || raw.isEmpty()) return false;
         try {
             org.json.JSONObject o = new org.json.JSONObject(raw);
-            if (o.has("stereoMode")) s.cinemaStereoMode = o.optInt("stereoMode", s.cinemaStereoMode);
+            if (opening) {
+                s.cinemaStereoMode = o.getInt("stereoMode");
+                restoreDisplay(s, true);
+            } else if (panoramic(o.getInt("stereoMode")) != panoramic(s.cinemaStereoMode)) {
+                if (!o.has("otherView")) return false;
+                o = o.getJSONObject("otherView");
+            }
             if (o.has("swapEyes")) s.cinemaSwapEyes = o.optBoolean("swapEyes", s.cinemaSwapEyes);
             s.stereoViewEye = Math.max(0, Math.min(2, o.optInt("viewEye", DEF_STEREO_VIEW_EYE)));
             s.stereoOffsetX = clamp((float) o.optDouble("offX", DEF_STEREO_OFF_X), -0.10f, 0.10f);
@@ -531,12 +632,15 @@ public final class HomePrefs {
             s.videoRotateQ = o.optInt("rotQ", DEF_VIDEO_ROT_Q) & 3;
             s.cinemaAspectOverride = Math.max(0, Math.min(4, o.optInt("aspect", 0)));
             s.cinemaTrim.automatic = o.optBoolean("crop", false);
-            if (o.has("cropMargins")) {
+            if (!panoramic(s.cinemaStereoMode) && o.has("cropMargins")) {
                 org.json.JSONArray a = o.getJSONArray("cropMargins");
                 int[] m = {a.getInt(0),a.getInt(1),a.getInt(2),a.getInt(3)};
                 if (!VideoTrim.valid(m)) throw new IllegalArgumentException("裁切范围无效");
                 s.cinemaTrim.manual = m;
             }
+            s.subtitlePopOut = clamp((float) o.optDouble("subPop", DEF_SUB_POP_OUT), 0f, 60f);
+            s.subtitleEyeMode = Math.max(0, Math.min(2, o.optInt("subEye", DEF_SUB_EYE_MODE)));
+            if (!opening) return true;
             s.colorPreset = Math.max(0, Math.min(3, o.optInt("colorPreset", DEF_COLOR_PRESET)));
             s.colorExposure = clamp((float) o.optDouble("exp", DEF_EXPOSURE), -2.0f, 2.0f);
             s.colorContrast = clamp((float) o.optDouble("con", DEF_CONTRAST), 0.5f, 1.5f);
@@ -544,8 +648,6 @@ public final class HomePrefs {
             s.colorGamma = clamp((float) o.optDouble("gam", DEF_GAMMA), 0.7f, 1.4f);
             s.colorTemp = clamp((float) o.optDouble("temp", DEF_TEMPERATURE), 2700f, 9000f);
             s.colorTint = clamp((float) o.optDouble("tint", DEF_TINT), -50f, 50f);
-            s.subtitlePopOut = clamp((float) o.optDouble("subPop", DEF_SUB_POP_OUT), 0f, 60f);
-            s.subtitleEyeMode = Math.max(0, Math.min(2, o.optInt("subEye", DEF_SUB_EYE_MODE)));
             if (s.getCinemaPlayer() != null) {
                 s.getCinemaPlayer().setVolumeGain((float) o.optDouble("volGain", 1.0));
                 s.getCinemaPlayer().setVoiceBoostEnabled(o.optBoolean("voiceBoost", false));
@@ -567,7 +669,6 @@ public final class HomePrefs {
     private static final int[] PERSISTED_WIN_SLOTS = {
         VrEngineNative.SLOT_PHONE_APP,
         VrEngineNative.SLOT_CINEMA_3D,
-        VrEngineNative.SLOT_PC_DESKTOP,
         VrEngineNative.SLOT_HUD
     };
 
@@ -619,6 +720,21 @@ public final class HomePrefs {
 
     public static HomePrefs resetSpatialAndOptics(Context ctx, VrHostService s) {
         clearWindowTransforms(ctx);
+        if (ctx != null) {
+            SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+            SharedPreferences.Editor ed = sp.edit();
+            for (boolean cinema : new boolean[]{false, true}) {
+                for (int mode : new int[]{VrEngineNative.STEREO_2D, VrEngineNative.STEREO_VR180}) {
+                    String key = displayKey(cinema, mode);
+                    for (String name : new String[]{"cinemaDim", "screenPitchDeg", "rollLock", "stereoViewEye",
+                            "stereoOffsetX", "stereoOffsetY", "sphereZoom", "videoFlipH", "videoFlipV", "videoRotateQ",
+                            "subtitlePopOut", "subtitleEyeMode", "screenCornerRad", "envYawDeg", "editLocked"})
+                        ed.remove(key + name);
+                    ed.putInt(key + "cinemaLockMode", DEF_CINEMA_LOCK_MODE);
+                }
+            }
+            ed.apply();
+        }
         HomePrefs def = new HomePrefs();
         if (s != null) {
             // Reset spatial screen & optical settings while keeping PC host / tracking linkage intact
@@ -633,16 +749,12 @@ public final class HomePrefs {
             s.hardwareMipmap       = true;
             s.enableDistortion     = DEF_DISTORTION;
             s.stabilizationEnabled = DEF_STABILIZATION;
-            s.cinemaDim            = DEF_CINEMA_DIM;
             s.screenDistance       = DEF_SCREEN_DIST;
             s.cinemaDistance       = DEF_SCREEN_DIST;
             s.screenWidth          = DEF_SCREEN_WIDTH;
             s.cinemaWidth          = DEF_SCREEN_WIDTH;
             s.phoneArcDeg = s.cinemaArcDeg = s.theaterArcDeg = DEF_SCREEN_ARC;
             s.phoneFrameWidth = s.cinemaFrameWidth = s.theaterFrameWidth = 0f;
-            s.screenPitchDeg       = DEF_SCREEN_PITCH;
-            s.cinemaLockMode       = DEF_CINEMA_LOCK_MODE;
-            s.rollLock             = DEF_ROLL_LOCK;
             s.predictLeadMs        = DEF_PREDICT_LEAD_MS;
             s.screenInteract       = DEF_SCREEN_INTERACT;
             s.phoneTheaterMode     = DEF_PHONE_THEATER;
@@ -660,19 +772,9 @@ public final class HomePrefs {
             s.colorGamma           = DEF_GAMMA;
             s.colorTemp            = DEF_TEMPERATURE;
             s.colorTint            = DEF_TINT;
-            s.stereoViewEye        = DEF_STEREO_VIEW_EYE;
-            s.stereoOffsetX        = DEF_STEREO_OFF_X;
-            s.stereoOffsetY        = DEF_STEREO_OFF_Y;
-            s.sphereZoom           = DEF_SPHERE_ZOOM;
-            s.videoFlipH           = DEF_VIDEO_FLIP_H;
-            s.videoFlipV           = DEF_VIDEO_FLIP_V;
-            s.videoRotateQ         = DEF_VIDEO_ROT_Q;
-            s.subtitlePopOut       = DEF_SUB_POP_OUT;
-            s.subtitleEyeMode      = DEF_SUB_EYE_MODE;
-            s.screenCornerRad      = DEF_CORNER_RADIUS;
-            s.envYawDeg            = DEF_ENV_YAW_DEG;
-            s.editLocked           = DEF_EDIT_LOCKED;
-            saveFromService(ctx, s);
+            applyDisplay(def, s);
+            VrEngineNative.setEnvPanoYaw(s.envYawDeg / 360f);
+            saveFromService(ctx, s, true);
             return load(ctx);
         }
         if (ctx != null) {

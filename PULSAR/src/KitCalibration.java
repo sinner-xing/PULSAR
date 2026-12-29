@@ -2,7 +2,8 @@ package dev.pulsar.vr;
 import android.hardware.usb.*;
 import java.io.*;
 import java.nio.ByteBuffer;
-import java.util.Arrays;
+import java.util.function.BooleanSupplier;
+import java.util.concurrent.CancellationException;
 
 // .82 IMUThread GetHash 99420, GetPack 9966c. Output report ID 2.
 final class KitCalibration {
@@ -34,43 +35,55 @@ final class KitCalibration {
         }
         throw new IOException("标定应答超时 id="+id+" seq="+seq+" last="+(raw[45]&255)+"/"+(raw[48]&255));
     }
-    static String read(UsbManager manager,Capture session,File dir)throws Exception{
-        if(dir==null||session.device.getVendorId()!=0x12d1||session.device.getProductId()!=0x3a09||
-            session.face.getId()!=2||session.endpoint.getAddress()!=0x89)throw new IOException("需要 Par-CG012 接口 2 和存储目录");
+    private interface Operation {void run(CalibrationSetup.Reports reports)throws Exception;}
+    private static void connected(UsbManager manager,Capture session,Operation op)throws Exception{
+        if(session.device.getVendorId()!=0x12d1||session.device.getProductId()!=0x3a09||
+            session.face.getId()!=2||session.endpoint.getAddress()!=0x89)throw new IOException("需要 Par-CG012 接口 2");
         UsbDeviceConnection c=manager.openDevice(session.device);
         if(c==null)throw new IOException("打开设备失败");
-        File out=new File(dir,"cal-"+System.nanoTime());
         try{
-            if(!out.mkdir())throw new IOException("无法创建目录");
             if(!c.claimInterface(session.face,true))throw new IOException("无法接管 HID");
             UsbRequest req=new UsbRequest();
             try(Closeable release=()->{if(!c.releaseInterface(session.face))throw new IOException("释放 HID 失败");};
                 Closeable closer=req::close){
                 if(!req.initialize(c,session.endpoint))throw new IOException("HID 初始化失败");
-                for(int id:new int[]{129,131,130}){
-                    Inputs.Calibration cal=new Inputs.Calibration(id);
-                    try(FileOutputStream log=new FileOutputStream(new File(out,id+".hid"))){
-                        byte[] h=query(c,req,id,0);
-                        log.write(h);
-                        byte[] hash=cal.hash(h);
-                        int count;
-                        for(int seq=1;;seq++){
-                            byte[] r=query(c,req,id,seq);
-                            log.write(r);
-                            cal.add(r);
-                            count=r[49]&255;
-                            if(seq==count)break;
-                        }
-                        byte[] payload=cal.finish();
-                        byte[] again=query(c,req,id,0);
-                        log.write(again);
-                        if(!Arrays.equals(hash,cal.hash(again)))throw new IOException("读取期间设备哈希变化");
-                        new CalibrationData(id,payload);
-                        try(FileOutputStream f=new FileOutputStream(new File(out,id+".bin"))){f.write(payload);}
-                    }
-                }
+                op.run((id,seq)->query(c,req,id,seq));
             }
         }finally{c.close();}
+    }
+
+    static void prepare(BridgeKeepAliveService service,Capture device,File dir,BooleanSupplier cancelled)throws Exception{
+        byte[] template,leds=new byte[768];
+        try(DataInputStream in=new DataInputStream(service.getAssets().open("sample-mode2.bin"))){
+            template=Main.readConfig(in);
+        }
+        try(DataInputStream in=new DataInputStream(service.getAssets().open("controller-led.bin"))){
+            in.readFully(leds);
+            if(in.read()!=-1)throw new IOException("手柄灯点模板长度错误");
+        }
+        connected(service.getSystemService(UsbManager.class),device,reports->
+            CalibrationSetup.ensure(dir,(id,seq)->{
+                if(cancelled.getAsBoolean())throw new CancellationException("标定已取消");
+                return reports.query(id,seq);
+            },template,leds));
+    }
+
+    static String read(UsbManager manager,Capture session,File dir)throws Exception{
+        if(dir==null)throw new IOException("应用目录不可用");
+        File out=new File(dir,"cal-"+System.nanoTime());
+        if(!out.mkdir())throw new IOException("无法创建目录");
+        connected(manager,session,reports->{
+            for(int id:new int[]{129,131,130}){
+                try(FileOutputStream log=new FileOutputStream(new File(out,id+".hid"))){
+                    byte[] payload=CalibrationSetup.read((source,seq)->{
+                        byte[] row=reports.query(source,seq);
+                        log.write(row);
+                        return row;
+                    },id,null);
+                    try(FileOutputStream f=new FileOutputStream(new File(out,id+".bin"))){f.write(payload);}
+                }
+            }
+        });
         return "三组标定已读取 "+out.getName();
     }
 }

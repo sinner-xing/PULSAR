@@ -29,3 +29,12 @@
 !/*/res/
 !/*/res/**/
 !/*/res/**/*.xml
+!/PULSAR-OpenXR/jni/vulkan.vert
+!/PULSAR-OpenXR/jni/vulkan.frag
+!/PULSAR-OpenXR/tests/
+!/PULSAR-OpenXR/tests/test_vulkan.cpp
+!/PULSAR-OpenXR/tests/test_vulkan.sh
+!/PULSAR-OpenXR/tests/test_vulkan_device.cpp
+!/PULSAR-OpenXR/tests/test_vulkan_device.sh
+!/PULSAR/tests/
+!/PULSAR/tests/CalibrationSetupTest.java

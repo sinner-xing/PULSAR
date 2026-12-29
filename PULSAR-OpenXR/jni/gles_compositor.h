@@ -62,6 +62,9 @@ struct SwapchainSyncState {
 
 struct CompositorViewSubmit {
     int32_t arrayLayer = -1;  // -1 for GL_TEXTURE_2D
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+    std::shared_ptr<struct VulkanImage> vk;
+#endif
     uint32_t glTexture = 0;
     int64_t format = 0;
     int32_t rectX = 0;

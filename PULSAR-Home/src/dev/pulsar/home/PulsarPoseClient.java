@@ -526,7 +526,7 @@ public final class PulsarPoseClient {
                                 h, hValid, gDeviceNs, gFlags, pinchStr, conf,
                                 aimOx, aimOy, aimOz, aimDx, aimDy, aimDz,
                                 hasJoints ? jointsBuf : null);
-                            if (!hValid) {
+                            if (!hValid || edge == -2) {
                                 if (h == 0) state.gesturePinch0 = false;
                                 else state.gesturePinch1 = false;
                             } else if (edge == 2 || edge == 3) {

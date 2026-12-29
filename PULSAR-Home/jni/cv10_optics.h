@@ -26,7 +26,8 @@ struct Cv10Optics {
     float manualShiftX = 0.0f;    // User fine-tune horizontal fusion shift (-0.20..+0.20)
     float sharpness = 0.65f;      // FSR/SGSR sharpness (0.0=off, 0.35=soft, 0.65=standard, 1.0=crisp)
     int upscaleMode = UPSCALE_FSR1;
-    int subpixelDirection = 0;  // 0 off, ±1 output X, ±2 output Y
+    static constexpr int SUBPIXEL_CV10_SPLIT = 3; // Left −X, right +X
+    int subpixelDirection = 0;  // 0 off, ±1 output X, ±2 output Y, 3 CV10 split
     bool localSr = false;
     bool hardwareMipmap = true;   // OES->2D GL_LINEAR_MIPMAP_LINEAR + 4x AF for minification anti-shimmer
     bool distortionEnabled = true;

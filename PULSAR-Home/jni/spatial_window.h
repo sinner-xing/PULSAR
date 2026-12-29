@@ -150,7 +150,7 @@ struct SpatialWindow {
 
     static constexpr float kMinEffectiveWidth = 0.85f;
     static constexpr float kMaxEffectiveWidth = 160.0f;
-    static constexpr float kMaxContentDistance = 96.0f;
+    static constexpr float kMaxContentDistance = 132.0f;
 
     // External floating bottom drag-handle strip located strictly OUTSIDE/BELOW the screen (v in [1.005, 1.105]).
     static bool isInExternalBottomBar(float u, float v, float aspect) {
@@ -268,9 +268,10 @@ struct SpatialWindow {
     Vec3 localCenter() const {
         Vec3 c = centerFromAnchor(effectiveWidth());
         if (frameWidth > 0) {
-            // Anchor the uncropped bottom during resize, even with asymmetric subtitles.
+            // The original frame faces the viewer through its center. Only resizing
+            // moves the center, to keep the uncropped bottom edge stationary.
             float initialHeight = frameWidth * fitFactor() / (std::max(.25f, aspect) * trimHeight);
-            c.y += frameWidth / (6.f * kFrameAspect) - initialHeight * .5f;
+            c.y -= initialHeight * .5f;
         }
         c.z = -effectiveDistance();
         return c + planeOffset;
@@ -375,7 +376,7 @@ inline void centerScreensOnView(SpatialWindow* windows, int primary, const Quat&
         w.dragPitchDeg = pitch;
         w.worldOffset = eye;
         w.planeOffset = {};
-        // An explicit recenter targets the actual picture, including any giant-frame lift.
+        // Recenter the visible picture even after resizing or asymmetric trimming.
         if (i == primary && (i == 0 || i == 1) && w.curvature < .02f) {
             Vec3 c = w.localCenter();
             w.planeOffset = {-c.x, -c.y, 0.f};

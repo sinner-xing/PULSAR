@@ -1474,9 +1474,6 @@ void main() {
     // External PULSAR PoseBridge 6DoF state (monotonic-clock expiry + P0-C timing telemetry)
     ExternalPoseState extPose;
     BareHandState bareHands;
-    float gesturePressLastPhoneU[2] = {0.5f, 0.5f};
-    float gesturePressLastPhoneV[2] = {0.5f, 0.5f};
-    bool gesturePressHasPhoneEnd[2] = {false, false};
     RenderTimingStats renderStats;
     RenderTimingStats perfMonitorStats;
     int activeTrackingState = 0; // 0=3DoF/idle, 1=PULSAR Head 6DoF, 2=PULSAR Head+Hand 6DoF, 3=Waiting PULSAR
@@ -1555,7 +1552,6 @@ void main() {
         switch (slot) {
             case 0: return "PHONE";
             case 1: return "CINEMA";
-            case 2: return "PC";
             case 3: return "RES";
             case 4: return "HUD";
             default: return "NONE";
@@ -1715,7 +1711,6 @@ void main() {
         pressState[1].reset();
         cf20PressState.reset();
         cf20PressHasPhoneEnd = false;
-        gesturePressHasPhoneEnd[0] = gesturePressHasPhoneEnd[1] = false;
         cf20LiveHit = HandHit{};
         cf20StickY = 0.0f;
         cf20Pose.resetActivity();
@@ -2233,7 +2228,6 @@ void main() {
         if (pressed) {
             pressState[handIdx].reset();
             pressState[handIdx].pressNs = nowNs;
-            gesturePressHasPhoneEnd[handIdx] = false;
 
             if (!gest.handLive[handIdx]) {
                 HandHit preVis{};
@@ -2264,12 +2258,6 @@ void main() {
             pressState[handIdx].pressSlot = hit.slot;
             pressState[handIdx].pressU = hit.u;
             pressState[handIdx].pressV = hit.v;
-            if (hit.slot == 0 && hit.u >= 0.0f && hit.u <= 1.0f && hit.v >= 0.0f && hit.v <= 1.0f) {
-                gesturePressLastPhoneU[handIdx] = hit.u;
-                gesturePressLastPhoneV[handIdx] = hit.v;
-                gesturePressHasPhoneEnd[handIdx] = true;
-            }
-
             if (hit.slot >= 0 && hit.slot < kMaxWindows) {
                 windows[hit.slot].hovered = true;
                 windows[hit.slot].hitU = hit.u;
@@ -2285,10 +2273,12 @@ void main() {
                 bool hitBottomBar = isContent && (hitCorner < 0) && isInWindowDragBar(hit.u, hit.v, gw.aspect);
                 bool canGrab = (!isHudBtn) && (gw.isHud || hitCorner >= 0 || hitBottomBar);
                 if (canGrab) {
-                    if (grabSlot >= 0 && grabSlot < kMaxWindows) {
-                        windows[grabSlot].grabbed = false;
-                        windows[grabSlot].resizing = false;
-                        windows[grabSlot].resizeCorner = -1;
+                    // One shared window grab. A second hand must not steal
+                    // it or convert the first drag into a release click.
+                    if (grabHand >= 0 && grabHand != handIdx) {
+                        pressState[handIdx].reset();
+                        res.outcome = CLICK_EMPTY;
+                        return res;
                     }
                     grabHand = handIdx;
                     grabSlot = hit.slot;
@@ -2327,17 +2317,6 @@ void main() {
                               releaseHit.slot, releaseHit.u, releaseHit.v, releaseHit.worldHit);
                 handLiveHit[handIdx] = releaseHit;
             }
-            if (!wasDragged && pressState[handIdx].active && pressState[handIdx].pressSlot == 0
-                && pressState[handIdx].pressU >= 0.0f && pressState[handIdx].pressU <= 1.0f
-                && pressState[handIdx].pressV >= 0.0f && pressState[handIdx].pressV <= 1.0f
-                && gesturePressHasPhoneEnd[handIdx]
-                && (releaseHit.slot != 0 || releaseHit.u < 0.0f || releaseHit.u > 1.0f
-                    || releaseHit.v < 0.0f || releaseHit.v > 1.0f)) {
-                releaseHit.slot = 0;
-                releaseHit.u = std::max(0.015f, std::min(0.985f, gesturePressLastPhoneU[handIdx]));
-                releaseHit.v = std::max(0.015f, std::min(0.985f, gesturePressLastPhoneV[handIdx]));
-            }
-
             HandHit preVis{};
             int preVisOwner = -1;
             int visHintSlot = (pressState[handIdx].pressSlot >= 0) ? pressState[handIdx].pressSlot : releaseHit.slot;
@@ -2357,7 +2336,6 @@ void main() {
             }
 
             pressState[handIdx].reset();
-            gesturePressHasPhoneEnd[handIdx] = false;
             if (grabHand == handIdx) {
                 if (grabSlot >= 0 && grabSlot < kMaxWindows) {
                     windows[grabSlot].grabbed = false;
@@ -3695,6 +3673,7 @@ void main() {
         bool snapHandLive[2] = {false, false};
         Quat snapHandQ[2] = {Quat::identity(), Quat::identity()};
         Vec3 snapHandP[2] = {{0, 0, 0}, {0, 0, 0}};
+        float snapRecenterProgress[2] = {};
         float snapGestAlpha[2] = {};
         bool snapGestPinchActive[2] = {false, false};
         float snapGestPinchStrength[2] = {0.0f, 0.0f};
@@ -3923,6 +3902,7 @@ void main() {
                             slotTag(pressState[h].pressSlot), pressState[h].pressU, pressState[h].pressV,
                             (grabHand == h && grabActive) ? 1 : 0, activeTrackingState,
                             h0Live ? 1 : 0, h1Live ? 1 : 0);
+                        if (controlMode == CTRL_GESTURE) pressState[h].reset();
                     }
                 }
             }
@@ -4110,12 +4090,6 @@ void main() {
                         HandHit hh{};
                         castRayLocked(curHandOrig[h], curHandDir[h], headP, hh.slot, hh.u, hh.v, hh.worldHit);
                         handLiveHit[h] = hh;
-                        if (useGestureHands && pressState[h].active && pressState[h].pressSlot == 0
-                            && hh.slot == 0 && hh.u >= 0.0f && hh.u <= 1.0f && hh.v >= 0.0f && hh.v <= 1.0f) {
-                            gesturePressLastPhoneU[h] = hh.u;
-                            gesturePressLastPhoneV[h] = hh.v;
-                            gesturePressHasPhoneEnd[h] = true;
-                        }
                     } else {
                         handLiveHit[h] = HandHit{};
                     }
@@ -4246,7 +4220,7 @@ void main() {
 
             // Select primary active screen for Direct Single-Pass Compositor (zero FBO double-resampling!)
             // Covers both Planar (2D/SBS/OU) and Spherical ("Spherical Pro-HD": VR180/VR360/Fisheye/EAC)!
-            const int directOrder[3] = {1, 0, 2}; // Cinema 3D -> Phone Screen -> PC Desktop
+            const int directOrder[2] = {1, 0}; // Cinema 3D -> Phone Screen
             for (int cand : directOrder) {
                 if (windows[cand].visible && windows[cand].hasFrame) {
                     directSlot = cand;
@@ -4462,6 +4436,7 @@ void main() {
                         if (h == secHandIdx) secRayOrig = snapGestJoints[h][8];
                     }
                     // Live interaction indicators must never survive a lost observation.
+                    snapRecenterProgress[h] = gest.recenterProgress[h];
                     snapGestPinchActive[h] = gest.jointsValid[h] && gest.pinchActive[h];
                     snapGestPinchStrength[h] = gest.jointsValid[h] ? gest.pinchStrength[h] : 0.0f;
                 }
@@ -4823,6 +4798,22 @@ void main() {
                     for (int h = 0; h < 2; ++h) {
                         float alpha = snapGestAlpha[h];
                         if (alpha <= 0) continue;
+                        // Fill above the index pinch using observation time only.
+                        if (snapRecenterProgress[h] > 0) {
+                            Vec3 right = headQ.rotate({1, 0, 0});
+                            Vec3 start = snapGestJoints[h][8] + camUp*.035f - right*.035f;
+                            for (bool fill : {false, true}) {
+                                Vec3 end = start + right*(.07f*(fill ? snapRecenterProgress[h] : 1.f));
+                                Vec3 a{}, b{};
+                                bool clipped = false;
+                                if (clipRaySegmentToEyeNearPlane(eyePos, headQ, start, end, .08f, a, b, clipped)
+                                    && buildLaserBeamRibbonQuad(eyePos, a, b, .003f, .003f, batchVerts)) {
+                                    glUniform4f(locRay.uColor, .25f, 1.f, .8f, fill ? alpha : .25f*alpha);
+                                    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(float)*30, batchVerts);
+                                    glDrawArrays(GL_TRIANGLES, 0, 6);
+                                }
+                            }
+                        }
                         // 1) Batched 23 bone segments per hand
                         int boneQuads = 0;
                         for (int e = 0; e < kBareHandBoneCount; ++e) {
@@ -4848,10 +4839,10 @@ void main() {
                             glDrawArrays(GL_TRIANGLES, 0, 6 * boneQuads);
                         }
 
-                        // 2) Batched 21 joint nodes (non-pinch tips vs highlighted thumb/index tips)
+                        // 2) Batched 21 joint nodes (non-pinch tips vs highlighted thumb/middle tips)
                         int nodeQuads = 0;
                         for (int j = 0; j < kBareHandJointCount; ++j) {
-                            if (j == 4 || j == 8) continue;
+                            if (j == 4 || j == 12) continue;
                             Vec3 p = snapGestJoints[h][j];
                             float rad = (j == 0) ? 0.0085f : 0.0055f;
                             Vec3 cp0{}, cp1{};
@@ -4868,12 +4859,12 @@ void main() {
                             glDrawArrays(GL_TRIANGLES, 0, 6 * nodeQuads);
                         }
 
-                        // 3) Thumb tip (4) & Index tip (8) pinch highlight orbs + live pinch bridge line
+                        // 3) Thumb tip (4) & Middle tip (12) pinch highlight orbs + live pinch bridge line
                         int tipQuads = 0;
                         float ps = snapGestPinchStrength[h];
                         bool pa = snapGestPinchActive[h];
                         float tipRad = pa ? 0.0095f : (0.0065f + 0.0025f * ps);
-                        for (int j : {4, 8}) {
+                        for (int j : {4, 12}) {
                             Vec3 p = snapGestJoints[h][j];
                             Vec3 cp0{}, cp1{};
                             bool clipped = false;
@@ -4886,7 +4877,7 @@ void main() {
                         if (ps > 0.35f) {
                             Vec3 cp0{}, cp1{};
                             bool clipped = false;
-                            if (clipRaySegmentToEyeNearPlane(eyePos, headQ, snapGestJoints[h][4], snapGestJoints[h][8], 0.08f, cp0, cp1, clipped)) {
+                            if (clipRaySegmentToEyeNearPlane(eyePos, headQ, snapGestJoints[h][4], snapGestJoints[h][12], 0.08f, cp0, cp1, clipped)) {
                                 if (buildLaserBeamRibbonQuad(eyePos, cp0, cp1, 0.0032f, 0.0032f, batchVerts + tipQuads * 30)) {
                                     tipQuads++;
                                 }
@@ -5057,11 +5048,8 @@ void main() {
         glUniform1f(lw.uDim, snapCinemaDim);
         glUniform1i(lw.uEnableDistort, snapOptics.distortionEnabled ? 1 : 0);
         glUniform1i(lw.uCv10Rotate, snapOptics.cv10PanelRotate ? 1 : 0);
-        const bool subpixelTarget = snapOptics.cv10PanelRotate && videoSource;
-        const int direction = subpixelTarget ? snapOptics.subpixelDirection : 0;
-        const float shift = direction < 0 ? -1.f / 3.f : 1.f / 3.f;
-        glUniform2f(lw.uSubpixelShift, std::abs(direction) == 1 ? shift : 0.f,
-                    std::abs(direction) == 2 ? shift : 0.f);
+        const int subpixelMode = snapOptics.cv10PanelRotate && videoSource
+                ? snapOptics.subpixelDirection : 0;
         glUniform1i(lw.uHasSecondaryWin, hasSecondaryWin ? 1 : 0);
         glUniform1i(lw.uHasEyeFg, hasEyeFg ? 1 : 0);
         glUniformMatrix3fv(lw.uTimewarpMat, 1, GL_FALSE, twMat3);
@@ -5304,6 +5292,12 @@ void main() {
             glBindTexture(GL_TEXTURE_2D, sampleBgEye ? bgEyeColor[eye] : eyeColor[eye]);
             if (!sampleBgEye) glGenerateMipmap(GL_TEXTURE_2D);
             glUniform1i(lw.uEye, eye);
+            // Follow the output panel even when the stereo source eyes are swapped.
+            const int direction = subpixelMode == Cv10Optics::SUBPIXEL_CV10_SPLIT
+                    ? (eye == 0 ? -1 : 1) : subpixelMode;
+            const float shift = direction < 0 ? -1.f / 3.f : 1.f / 3.f;
+            glUniform2f(lw.uSubpixelShift, std::abs(direction) == 1 ? shift : 0.f,
+                        std::abs(direction) == 2 ? shift : 0.f);
             glViewport(eye * split, 0, eye == 0 ? split : surfaceW - split, surfaceH);
             glDrawArrays(GL_TRIANGLES, 0, 3);
         }
@@ -5665,9 +5659,9 @@ JNIEXPORT void JNICALL Java_dev_pulsar_home_VrEngineNative_configureWindow(
     w.distance = distance;
     w.width = width;
     w.aspect = aspect;
-    if (w.curvature < .02f && curvature < .02f && w.frameWidth >= 56.f && frameWidth >= 56.f
+    if (w.curvature < .02f && curvature < .02f && w.frameWidth > 0.f && frameWidth > 0.f
             && w.frameWidth != frameWidth && !ph::isSphereStereoMode(stereoMode)) {
-        // Scale the recenter correction with the frame's vertical lift when switching giant presets.
+        // Keep manual shifts in the same proportion to the new giant frame.
         w.planeOffset = w.planeOffset * (frameWidth / w.frameWidth);
     } else if ((w.curvature < .02f) != (curvature < .02f) || w.frameWidth != frameWidth) {
         w.planeOffset = {};
@@ -5967,7 +5961,7 @@ JNIEXPORT jint JNICALL Java_dev_pulsar_home_VrEngineNative_feedExternalBareHand(
         static_cast<uint32_t>(gestureFlags), pinchStrength, confidence,
         {aimOx, aimOy, aimOz}, {aimDx, aimDy, aimDz}, jointsPtr, lostWhilePinching);
     if (lostWhilePinching || (valid != JNI_TRUE && ph::gEngine->pressState[handIdx].active)) {
-        ph::gEngine->pressState[handIdx].lostDuringPress = true;
+        ph::gEngine->pressState[handIdx].reset();
         if (ph::gEngine->grabHand == handIdx) {
             if (ph::gEngine->grabSlot >= 0 && ph::gEngine->grabSlot < ph::kMaxWindows) {
                 ph::gEngine->windows[ph::gEngine->grabSlot].grabbed = false;
@@ -5983,7 +5977,7 @@ JNIEXPORT jint JNICALL Java_dev_pulsar_home_VrEngineNative_feedExternalBareHand(
             ph::gEngine->grabCorner = -1;
         }
     }
-    return edge;
+    return lostWhilePinching ? -2 : edge;
 }
 
 JNIEXPORT jfloatArray JNICALL Java_dev_pulsar_home_VrEngineNative_handleGesturePinch(

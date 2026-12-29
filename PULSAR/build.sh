@@ -21,6 +21,23 @@ unzip -p "$aar" jni/arm64-v8a/libonnxruntime.so > "$lib/libonnxruntime.so"
     -fvisibility=hidden -Wl,--exclude-libs,ALL,-z,max-page-size=16384,-z,defs \
     -I"$tmp/headers" src/BareHands.cpp -L"$lib" -lonnxruntime -o "$lib/libbare.so"
 cp tests/sample-mode2.bin "$tmp/assets/"
+# Only the two factory LED models are common. Camera and IMU data come from USB.
+python3 - "$sourceApk" "$tmp/assets/controller-led.bin" <<'PYTHON'
+import math,struct,sys,zipfile
+import xml.etree.ElementTree as ET
+with zipfile.ZipFile(sys.argv[1]) as apk:
+    models=ET.fromstring(apk.read('assets/vrglass.xml')).find('Handler-Default')
+points=[]
+for model in models:
+    rows=model.findall('handlerLedParam/data')
+    if [int(r.findtext('index')) for r in rows]!=list(range(16)): raise ValueError('LED order')
+    for row in rows:
+        xyz=[float(x) for x in row.findtext('position').strip()[1:-1].split(';')]
+        if len(xyz)!=3 or not all(map(math.isfinite,xyz)): raise ValueError('LED position')
+        points.extend(xyz)
+with open(sys.argv[2],'wb') as out:
+    out.write(struct.pack('<96d',*points))
+PYTHON
 unzip -p "$sourceApk" assets/SDmmm1_fp16_480_640.om > "$tmp/assets/SDmmm1_fp16_480_640.om"
 for name in arvr_slam ctrl3dof VR6Dof hcl hiai hiai_ir hiai_hcl_model_runtime c++_shared; do
     unzip -p "$sourceApk" "assets/arm64-v8a/lib$name.so" > "$lib/lib$name.so"
@@ -33,7 +50,7 @@ javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$jar:$bt/core-lambda-s
 "$bt/d8" --lib "$jar" --min-api 28 --output "$tmp" "$tmp"/classes/dev/pulsar/vr/*.class "$tmp"/classes/dev/pulsar/link/*.class "$tmp"/classes/dev/pulsar/openxr/*.class
 "$bt/aapt2" compile --dir res -o "$tmp/res.zip"
 "$bt/aapt2" link -I "$jar" --manifest AndroidManifest.xml -R "$tmp/res.zip" -o "$tmp/app.apk"
-(cd "$tmp" && zip -q app.apk classes.dex assets/*.om assets/sample-mode2.bin lib/arm64-v8a/*.so -x lib/arm64-v8a/libopenxr_pulsar.so &&
+(cd "$tmp" && zip -q app.apk classes.dex assets/*.om assets/sample-mode2.bin assets/controller-led.bin lib/arm64-v8a/*.so -x lib/arm64-v8a/libopenxr_pulsar.so &&
     zip -q -0 app.apk lib/arm64-v8a/libopenxr_pulsar.so)
 "$bt/zipalign" -P 16 4 "$tmp/app.apk" "$tmp/aligned.apk"
 "$bt/zipalign" -c -P 16 4 "$tmp/aligned.apk"

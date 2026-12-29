@@ -35,7 +35,7 @@ static constexpr int kBareHandBoneEdges[kBareHandBoneCount][2] = {
 
 // Monotonic-clock bare-hand tracking, stabilized aim ray, and hysteresis pinch state machine.
 struct BareHandState {
-    static constexpr int64_t kTimeoutNs = 1200LL * 1000000LL; // 1.20 s exact expiry threshold
+    static constexpr int64_t kTimeoutNs = 100000000LL; // Same continuity limit for clicks and shortcuts
     static constexpr float kPinchPressDistM   = 0.026f;       // <= 2.6 cm triggers pinch press
     static constexpr float kPinchReleaseDistM = 0.038f;       // >= 3.8 cm triggers pinch release
     static constexpr float kPinchNearDistM    = 0.058f;       // Visual glow ramp start
@@ -53,10 +53,16 @@ struct BareHandState {
         bool pinchActive = false;
         // Safety guard: when a hand enters tracking or a session starts while already pinched,
         // wait for an explicit release before accepting a new pinch press.
-        bool requireRelease = false;
-        int64_t middleStartNs = 0;
-        bool middleConfirmed = false;
-        bool heldRay = false;
+        bool requireRelease = true;
+        int64_t shortcutStartNs = 0;
+        int shortcutSamples = 0;
+        int64_t shortcutReleaseNs = 0;
+        float recenterProgress = 0;
+        bool pointing = false;
+        bool middleBlocked = false;
+        bool pressPending = false;
+        bool releasePending = false;
+        bool edgeFrame = false;
 
         Vec3 rawAimOrigin{0.0f, 0.0f, 0.0f};
         Vec3 rawAimDir{0.0f, 0.0f, -1.0f};
@@ -66,7 +72,9 @@ struct BareHandState {
         bool hasFilteredRay = false;
         Vec3 filteredOrig{0.0f, 0.0f, 0.0f};
         Vec3 filteredDir{0.0f, 0.0f, -1.0f};
-        Vec3 indexBase{};
+        Vec3 previousDir{}, trend{};
+        Vec3 filteredReach{}, reachTrend{};
+        int raySamples = 0;
         int64_t lastFilterNs = 0;
         uint32_t lastRecenterSeq = 0;
     };
@@ -78,6 +86,7 @@ struct BareHandState {
         bool jointsValid[2] = {false, false};
         bool pinchActive[2] = {false, false};
         float pinchStrength[2] = {0.0f, 0.0f};
+        float recenterProgress[2] = {};
         float confidence[2] = {0.0f, 0.0f};
         Vec3 aimOrigin[2] = {{0, 0, 0}, {0, 0, 0}};
         Vec3 aimDir[2] = {{0, 0, -1}, {0, 0, -1}};
@@ -166,7 +175,7 @@ struct BareHandState {
 
     // Feeds one hand update from PLSH v1.
     // Returns:
-    //   Back / Recenter: middle finger shortcut, never a click edge
+    //   Back / Recenter: index finger shortcut, never a click edge
     //   +1 : pinch pressed edge (false -> true)
     //   -1 : pinch released edge (true -> false)
     //    0 : no pinch edge change (including tracking loss, which NEVER synthesizes a release click)
@@ -192,37 +201,17 @@ struct BareHandState {
         bool aValid = valid && ((gestureFlags & kGestureFlagAimValid) != 0)
             && isFiniteVec3(aimOrig) && isFiniteVec3(aimDir) && (aimDir.len() > 1e-4f);
 
-        // A missing or interrupted middle pinch cannot become a short tap.
-        if (h.middleStartNs && (!jValid || (gestureFlags & kGestureFlagPinchValid)
-            || deviceNs <= h.lastDeviceNs || deviceNs-h.lastDeviceNs >= 100000000
-            || nowNs-h.lastHostNs >= 100000000)) {
-            h.middleStartNs = 0;
-            h.requireRelease = true;
-        }
-        if (!valid || (!jValid && !aValid)) {
-            if (h.pinchActive) {
-                outLostWhilePinching = true;
-            }
-            h.valid = false;
-            h.jointsValid = false;
-            h.aimValid = false;
-            h.pinchValid = false;
-            h.lastHostNs = 0;
-            h.pinchStrength = 0.0f;
-            h.pinchActive = false;
-            h.hasFilteredRay = false;
-            h.requireRelease = true;
+        if ((!jValid && !aValid) || deviceNs <= 0 || deviceNs <= h.lastDeviceNs) {
+            outLostWhilePinching = h.pinchActive;
+            const int64_t last = std::max(deviceNs, h.lastDeviceNs);
+            h = Hand{};
+            h.lastDeviceNs = last;
             return 0;
         }
-
-        bool wasLive = h.valid && isFresh(h.lastHostNs, nowNs);
-        if (!wasLive) {
-            if (h.pinchActive) {
-                outLostWhilePinching = true;
-                h.pinchActive = false;
-            }
-            h.hasFilteredRay = false;
-            h.requireRelease = true;
+        if (!h.valid || !isFresh(h.lastHostNs, nowNs) || deviceNs-h.lastDeviceNs >= kTimeoutNs
+            || h.pinchValid != bool(gestureFlags & kGestureFlagPinchValid)) {
+            outLostWhilePinching = h.pinchActive;
+            h = Hand{};
         }
 
         h.valid = true;
@@ -263,58 +252,112 @@ struct BareHandState {
             return 0;
         }
 
-        if (h.jointsValid) {
-            // Distance between thumb tip (4) and index tip (8) is rigid-transform invariant.
-            float distM = (h.rawJoints[4] - h.rawJoints[8]).len();
-            h.pinchStrength = computeFallbackPinchStrength(distM);
-            float middle = (h.rawJoints[4]-h.rawJoints[12]).len();
-            if (h.requireRelease) {
-                if (distM >= kPinchReleaseDistM && middle >= kPinchReleaseDistM)
-                    h.requireRelease = false;
-                return 0;
-            }
-            if (h.middleStartNs) {
-                int64_t held = deviceNs-h.middleStartNs;
-                if (distM <= kPinchPressDistM) {
-                    h.middleStartNs = 0;
-                    h.requireRelease = true;
-                } else if (middle >= kPinchReleaseDistM) {
-                    h.middleStartNs = 0;
-                    // Use Home's short-press window. An aborted long hold
-                    // should not navigate away while trying to recenter.
-                    if (h.middleConfirmed && held < 650000000) return Back;
-                } else if (held >= 2000000000LL) {
-                    h.middleStartNs = 0;
-                    h.requireRelease = true;
-                    return Recenter;
-                } else {
-                    h.middleConfirmed = true;
-                }
-                return 0;
-            }
-            if (!h.pinchActive && middle <= kPinchPressDistM) {
-                if (distM >= kPinchReleaseDistM && deviceNs > 0) {
-                    h.middleStartNs = deviceNs;
-                    h.middleConfirmed = false;
-                } else {
-                    h.requireRelease = true;
-                }
-                return 0;
-            }
-            if (!h.pinchActive && distM <= kPinchPressDistM) {
-                h.pinchActive = true;
-                return 1;
-            }
-            if (h.pinchActive && distM >= kPinchReleaseDistM) {
-                h.pinchActive = false;
-                h.requireRelease = middle < kPinchReleaseDistM;
-                return -1;
-            }
+        if (!jValid) return 0;
+        const Vec3* j = h.rawJoints;
+        const float index = (j[4]-j[8]).len();
+        const float middle = (j[4]-j[12]).len();
+        const bool indexDown = index <= kPinchPressDistM;
+        const bool middleDown = middle <= kPinchPressDistM;
+        // A middle tip folded back onto its own knuckle is also common
+        // while pointing. Check reach only on entry, never during a grab.
+        if (middle >= kPinchReleaseDistM) h.middleBlocked = false;
+        if (middleDown && !h.pinchActive && (j[12]-j[9]).len() <= .36f*(j[9]-j[0]).len())
+            h.middleBlocked = true;
+        const bool middleContact = middleDown && !h.middleBlocked && middle < (j[4]-j[9]).len();
+        const bool open = index >= kPinchReleaseDistM && middle >= kPinchReleaseDistM;
+
+        // 3D chord / bone length and reach beyond the knuckles are invariant
+        // to handedness and palm roll. A curled fist can put both tips near 4.
+        // Once pointing, measure the bend at the main knuckle. Noise at
+        // the short distal joint otherwise inflates both adjacent lengths.
+        const float length = (j[6]-j[5]).len() + (h.pointing ? (j[8]-j[6]).len()
+            : (j[7]-j[6]).len()+(j[8]-j[7]).len());
+        const float reach = (j[8]-j[0]).len();
+        const float palm = (j[5]-j[0]).len();
+        h.pointing = length > 0 && palm > 0
+            && (j[8]-j[5]).len() >= length*(h.pointing ? .85f : .93f)
+            && reach > palm*(h.pointing ? 1.20f : 1.35f);
+        const bool tucked = reach <= palm*1.1f && (j[12]-j[0]).len() <= (j[9]-j[0]).len()*1.1f;
+        h.edgeFrame = false;
+        h.recenterProgress = 0;
+        h.pinchStrength = h.pointing && !h.middleBlocked ? computeFallbackPinchStrength(middle) : 0.f;
+        if (h.requireRelease) {
+            if (open && !tucked) h.requireRelease = false;
             return 0;
         }
-
-        h.pinchStrength = 0.0f;
-        h.pinchActive = false;
+        const bool clicking = h.pinchActive || h.pressPending;
+        if (tucked || (clicking && (!h.pointing || indexDown))
+            || (h.shortcutStartNs && middleDown) || (indexDown && middleDown)) {
+            outLostWhilePinching = h.pinchActive;
+            h.pinchActive = h.pressPending = h.releasePending = false;
+            h.shortcutStartNs = h.shortcutReleaseNs = 0;
+            h.requireRelease = true;
+            return 0;
+        }
+        if (h.shortcutStartNs) {
+            // Reject two-frame brushes before allowing navigation. Time
+            // the hold from first contact through the first open sample.
+            if (h.shortcutSamples < 3) {
+                if (h.shortcutSamples == 1 ? !indexDown : index >= kPinchReleaseDistM) {
+                    h.shortcutStartNs = 0;
+                    return 0;
+                }
+                ++h.shortcutSamples;
+            }
+            if (index >= kPinchReleaseDistM) {
+                if (!open) {
+                    h.shortcutStartNs = h.shortcutReleaseNs = 0;
+                    h.requireRelease = true;
+                    return 0;
+                }
+                if (!h.shortcutReleaseNs) {
+                    h.shortcutReleaseNs = deviceNs;
+                    h.recenterProgress = std::min(1.f,float(deviceNs-h.shortcutStartNs)/2000000000.f);
+                    return 0;
+                }
+                const int64_t held = h.shortcutReleaseNs-h.shortcutStartNs;
+                h.shortcutStartNs = h.shortcutReleaseNs = 0;
+                return held < 650000000 ? Back : 0;
+            }
+            h.shortcutReleaseNs = 0;
+            const int64_t held = deviceNs-h.shortcutStartNs;
+            if (held >= 2000000000LL) {
+                h.shortcutStartNs = 0;
+                h.requireRelease = true;
+                h.recenterProgress = 1;
+                return Recenter;
+            }
+            h.recenterProgress = float(held)/2000000000.f;
+            return 0;
+        }
+        if (indexDown) {
+            if (middle >= kPinchReleaseDistM && index < (j[4]-j[5]).len()) {
+                h.shortcutStartNs = deviceNs;
+                h.shortcutSamples = 1;
+            } else h.requireRelease = true;
+            return 0;
+        }
+        // Require two measured samples on either edge. A single excursion
+        // past the release threshold during a drag must not end the grab.
+        if (h.pinchActive) {
+            if (middle < kPinchReleaseDistM) {
+                h.releasePending = false;
+            } else if (h.releasePending) {
+                h.pinchActive = h.releasePending = false;
+                h.edgeFrame = true;
+                return -1;
+            } else h.releasePending = true;
+        } else if (middleContact && h.pointing && index >= kPinchReleaseDistM) {
+            if (h.pressPending) {
+                h.pressPending = false;
+                h.pinchActive = h.edgeFrame = true;
+                return 1;
+            }
+            h.pressPending = true;
+        } else {
+            h.pressPending = false;
+            if (middleContact) h.requireRelease = true;
+        }
         return 0;
     }
 
@@ -322,7 +365,6 @@ struct BareHandState {
         for (int i = 0; i < 2; ++i) {
             hands[i] = Hand{};
             display[i] = SkeletonDisplay{};
-            hands[i].requireRelease = true;
         }
     }
 
@@ -342,12 +384,11 @@ struct BareHandState {
             out.lastHostNs[i] = h.lastHostNs;
             bool live = h.valid && isFresh(h.lastHostNs, nowNs);
             if (!live) {
-                if (h.valid && !isFresh(h.lastHostNs, nowNs)) {
+                if (h.valid) {
                     // Expire cleanly so re-appearance requires pinch release & filter reset
-                    h.pinchActive = false;
-                    h.pinchStrength = 0.0f;
-                    h.hasFilteredRay = false;
-                    h.requireRelease = true;
+                    const int64_t last = h.lastDeviceNs;
+                    h = Hand{};
+                    h.lastDeviceNs = last;
                 }
                 continue;
             }
@@ -361,6 +402,14 @@ struct BareHandState {
                 for (int j = 0; j < kBareHandJointCount; ++j) {
                     out.joints[i][j] = recenterQ.rotate(h.rawJoints[j] - recenterP);
                 }
+            }
+
+            out.recenterProgress[i] = h.recenterProgress;
+            if (!h.aimValid && (!h.pointing || h.shortcutStartNs || h.requireRelease)) {
+                out.handLive[i] = false;
+                out.pinchStrength[i] = 0;
+                h.hasFilteredRay = false;
+                continue;
             }
 
             Vec3 targetOrig{};
@@ -379,41 +428,78 @@ struct BareHandState {
                     h.hasFilteredRay = false;
                     continue;
                 }
-                targetDir = axis.normalized();
+                // The middle phalanx shares neither endpoint with the
+                // full finger axis. Give it a small vote against tip drift.
+                const Vec3 middleBone = out.joints[i][7]-out.joints[i][6];
+                targetDir = (axis + middleBone*.14f).normalized();
             }
 
-            // Process each observation once. Rendering and click queries may
-            // both sample the same packet at different rates.
+            // Check the turn against a palm-relative bearing that does
+            // not use the fingertip or the index knuckle.
+            const Vec3* j = out.joints[i];
+            const Vec3 reach = ((j[6]+j[7])*.5f - (j[0]+j[9])*.5f).normalized();
+
+            // Render and click queries may sample the same packet.
+            // Update the filters once per observation.
             const int64_t sampleNs = h.lastHostNs;
             if (!h.hasFilteredRay || h.lastRecenterSeq != recenterSeq
                 || h.lastFilterNs <= 0 || sampleNs < h.lastFilterNs
                 || (sampleNs - h.lastFilterNs) > 250000000LL) {
                 h.filteredOrig = targetOrig;
                 h.filteredDir = targetDir;
+                h.trend = {};
+                h.filteredReach = reach;
+                h.reachTrend = {};
+                h.raySamples = 1;
                 h.hasFilteredRay = true;
             } else if (sampleNs != h.lastFilterNs) {
                 float dt = std::min(.10f, (sampleNs - h.lastFilterNs) * 1e-9f);
                 float dotD = std::clamp(h.filteredDir.dot(targetDir), -1.f, 1.f);
                 float angDeg = std::acos(dotD) / DEG2RAD;
-                // Noise of a few mm on a finger spans several degrees.
-                float motion = std::clamp((angDeg - 3.f)/13.f, 0.f, 1.f);
-                float rate = 6.f + 18.f * motion;
-                if (!h.aimValid && (h.pinchActive || h.heldRay)) {
-                    // Hold the pointing direction while the index curls.
-                    // Translating the hand still drags the target.
-                    h.filteredOrig = h.filteredOrig + (out.joints[i][5]-h.indexBase);
-                } else {
-                    if (!h.aimValid && h.pinchStrength > .45f) rate *= .35f;
-                    float alpha = 1.f - std::exp(-dt * rate);
-                    h.filteredOrig = h.filteredOrig + (targetOrig-h.filteredOrig)*(1.f-std::exp(-dt*24.f));
-                    if (!h.aimValid && angDeg > 0.f)
-                        alpha = std::min(alpha, 180.f*dt/angDeg);
-                    Vec3 blended = h.filteredDir + (targetDir-h.filteredDir)*alpha;
-                    h.filteredDir = blended.len() > 1e-5f ? blended.normalized() : targetDir;
+                // Average adjacent observations for fine aiming. Opposite
+                // jitter cancels, while a sustained turn increases gain.
+                const float fast = std::clamp((angDeg-12.f)/4.f, 0.f, 1.f);
+                const Vec3 aim = targetDir + (h.previousDir-targetDir)*(.5f*(1.f-fast));
+                h.trend = h.trend*.75f + (targetDir-h.filteredDir)*.25f;
+                const float drift = h.trend.len()/DEG2RAD;
+                h.reachTrend = h.reachTrend*.75f + (reach-h.filteredReach)*.25f;
+                // The dot product is positive for joint motion in the same
+                // direction. Use squared degrees for these small deviations.
+                const float agreement = h.reachTrend.dot(h.trend)/(DEG2RAD*DEG2RAD);
+                const float turn = fast*fast*std::clamp(agreement-6.f, 0.f, 3.f);
+                const float speed = std::max({(drift-5.f)/6.f, (agreement-4.f)/24.f, turn});
+                const float motion = std::clamp(speed,0.f,1.f);
+                const bool edge = h.edgeFrame || h.pressPending || h.releasePending;
+                const float rate = edge ? .6f : 1.f + std::max(49.f*motion, 2.f-angDeg/1.5f);
+                float alpha = 1.f-std::exp(-dt*rate);
+                // Avoid overweighting the first noisy direction after entry.
+                // Pinch edges retain their low gain even during warm-up.
+                if (!edge && h.raySamples < 16) {
+                    ++h.raySamples;
+                    if (h.raySamples > 2 || (targetDir-h.previousDir).len() > .055f)
+                        alpha = std::max(alpha, 1.f/h.raySamples);
                 }
+                h.filteredReach = h.filteredReach+(reach-h.filteredReach)*alpha;
+                const Vec3 delta = targetOrig-h.filteredOrig;
+                const float move = std::clamp((delta.len()-.003f)/.017f, 0.f, 1.f);
+                const float posRate = edge ? 3.f : 7.5f+66.5f*move;
+                h.filteredOrig = h.filteredOrig + delta*(1.f-std::exp(-dt*posRate));
+                Vec3 blended = h.filteredDir + (aim-h.filteredDir)*alpha;
+                // Catch up along a measured turn only. Limit that component
+                // to the remaining distance to the observed aim.
+                if (!edge && agreement > 0 && fast < 1.f) {
+                    const Vec3 axis = h.reachTrend.normalized();
+                    // Attenuate sideways noise during a coherent turn,
+                    // leaving the along-turn component and rapid reversals intact.
+                    const Vec3 change = blended-h.filteredDir;
+                    blended = blended - (change-axis*change.dot(axis))*(motion*(1.f-fast));
+                    const float along = std::max(0.f, (aim-blended).dot(axis));
+                    const float correction = h.reachTrend.len()*std::min(.14f, agreement*.055f);
+                    blended = blended + axis*std::min(along, correction);
+                }
+                h.filteredDir = blended.normalized();
             }
-            h.heldRay = !h.aimValid && h.pinchActive;
-            if (!h.aimValid) h.indexBase = out.joints[i][5];
+            h.previousDir = targetDir;
             h.lastFilterNs = sampleNs;
             h.lastRecenterSeq = recenterSeq;
 

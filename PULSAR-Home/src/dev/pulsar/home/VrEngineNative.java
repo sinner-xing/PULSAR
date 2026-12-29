@@ -9,7 +9,7 @@ public final class VrEngineNative {
 
     public static final int SLOT_PHONE_APP  = 0;
     public static final int SLOT_CINEMA_3D  = 1;
-    public static final int SLOT_PC_DESKTOP = 2;
+    // Slot 2 is unused (reserved to preserve persisted SLOT_HUD=4 window transform keys).
     public static final int SLOT_SUBTITLE   = 3;
     public static final int SLOT_RESERVED   = SLOT_SUBTITLE;
     public static final int SLOT_HUD        = 4;
@@ -165,7 +165,7 @@ public final class VrEngineNative {
     public static native void setSharpness(float sharpness);
     public static native void setLocalSr(boolean enabled);
     public static native void setUpscaleMode(int mode);
-    public static native void setSubpixelDirection(int direction); // 0 off, ±1 X, ±2 Y
+    public static native void setSubpixelDirection(int direction); // 0 off, ±1 X, ±2 Y, 3 CV10 (L −X, R +X)
     public static native void setHardwareMipmap(boolean enabled);
     public static native void setOptics(float ipdMm, boolean enableDistort, float cinemaDim,
                                         float centerShift, boolean cv10Rotate);
@@ -225,7 +225,7 @@ public final class VrEngineNative {
             int s1, float qx1, float qy1, float qz1, float qw1, float x1, float y1, float z1);
     /**
      * Feeds one bare-hand update from PLSH v1 (CTRL_GESTURE mode only).
-     * Returns +1/-1 for index press/release, 2 for back, 3 for recenter, 0 otherwise.
+     * Returns +1/-1 for middle press/release, -2 for cancellation, 2 for back, 3 for recenter, 0 otherwise.
      */
     public static native int feedExternalBareHand(int handIdx, boolean valid, long deviceNs,
                                                   int gestureFlags, float pinchStrength, float confidence,

@@ -43,6 +43,9 @@ using EGLContext = void*;
 using EGLSurface = void*;
 using EGLenum = unsigned int;
 #endif
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+#include <vulkan/vulkan.h>
+#endif
 #include <openxr/openxr_platform.h>
 
 #include "android_display_bridge.h"
@@ -50,6 +53,10 @@ using EGLenum = unsigned int;
 #include "gles_compositor.h"
 #include "pulsar_log.h"
 #include "runtime_state.h"
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+#include "vulkan_backend.h"
+#endif
+
 #include "xr_math.h"
 #include "plsr_tracker.h"
 
@@ -236,12 +243,17 @@ struct ExtDef {
     uint32_t version;
 };
 
-constexpr std::array<ExtDef, 4> kSupportedExtensions = {{
+constexpr ExtDef kSupportedExtensions[] = {
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+    {XR_KHR_VULKAN_ENABLE_EXTENSION_NAME, XR_KHR_vulkan_enable_SPEC_VERSION},
+    {XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME, XR_KHR_vulkan_enable2_SPEC_VERSION},
+#endif
+
     {XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME, XR_KHR_android_create_instance_SPEC_VERSION},
     {XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME, XR_KHR_opengl_es_enable_SPEC_VERSION},
     {XR_KHR_GENERIC_CONTROLLER_EXTENSION_NAME, XR_KHR_generic_controller_SPEC_VERSION},
     {XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME, XR_KHR_composition_layer_cylinder_SPEC_VERSION},
-}};
+};
 
 XrResult DestroySessionInternal(PulsarSession* sess);
 
@@ -269,7 +281,7 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrEnumerateInstanceExtensionProperties(
         return XR_ERROR_API_LAYER_NOT_PRESENT;
     }
 
-    const uint32_t count = static_cast<uint32_t>(kSupportedExtensions.size());
+    const uint32_t count = static_cast<uint32_t>(std::size(kSupportedExtensions));
     *propertyCountOutput = count;
     if (propertyCapacityInput == 0) {
         return XR_SUCCESS;
@@ -311,6 +323,9 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrCreateInstance(
     }
 
     bool enableAndroid = false;
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+    bool vk1 = false, vk2 = false;
+#endif
     bool enableGles = false;
     bool enableGeneric = false;
     bool enableCylinder = false;
@@ -322,6 +337,12 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrCreateInstance(
             enableAndroid = true;
         } else if (std::strcmp(name, XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME) == 0) {
             enableGles = true;
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+        } else if (!strcmp(name, XR_KHR_VULKAN_ENABLE_EXTENSION_NAME)) {
+            vk1 = true;
+        } else if (!strcmp(name, XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME)) {
+            vk2 = true;
+#endif
         } else if (std::strcmp(name, XR_KHR_GENERIC_CONTROLLER_EXTENSION_NAME) == 0) {
             enableGeneric = true;
         } else if (std::strcmp(name, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME) == 0) {
@@ -336,6 +357,10 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrCreateInstance(
 
     auto inst = std::make_unique<PulsarInstance>();
     inst->extAndroidCreateInstance = enableAndroid;
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+    inst->vk1 = vk1;
+    inst->vk2 = vk2;
+#endif
     inst->extOpenGlEsEnable = enableGles;
     inst->extGenericController = enableGeneric;
     inst->extCylinder = enableCylinder;
@@ -723,6 +748,9 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrGetOpenGLESGraphicsRequirementsKHR(
     return XR_SUCCESS;
 }
 
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+#include "vulkan_graphics.h"
+#endif
 static void deleteFenceSafe(void*& fencePtr) {
     if (!fencePtr) return;
     void* f = fencePtr;
@@ -925,10 +953,25 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrCreateSession(
     }
     *session = XR_NULL_HANDLE;
     if (createInfo->systemId != kSystemIdHmd) return XR_ERROR_SYSTEM_INVALID;
-    if (!inst->extOpenGlEsEnable) return XR_ERROR_EXTENSION_NOT_PRESENT;
-    if (!inst->graphicsRequirementsQueried) {
-        PX_LOGE("[XR-02] xrCreateSession called before xrGetOpenGLESGraphicsRequirementsKHR");
-        return XR_ERROR_GRAPHICS_REQUIREMENTS_CALL_MISSING;
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+    auto* bindingVk = reinterpret_cast<const XrGraphicsBindingVulkanKHR*>(
+        findNextStruct(createInfo->next, XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR));
+    if (bindingVk) {
+        if (!inst->vk1 && !inst->vk2) return XR_ERROR_EXTENSION_NOT_PRESENT;
+        if (!inst->vkRequirementsQueried) return XR_ERROR_GRAPHICS_REQUIREMENTS_CALL_MISSING;
+        if (!bindingVk->device || !inst->physical || bindingVk->physicalDevice != inst->physical ||
+            bindingVk->instance != inst->vkInstance ||
+            (!inst->vk1 && bindingVk->device != inst->createdDevice) ||
+            findNextStruct(createInfo->next, XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR))
+            return XR_ERROR_GRAPHICS_DEVICE_INVALID;
+    } else
+#endif
+    {
+        if (!inst->extOpenGlEsEnable) return XR_ERROR_EXTENSION_NOT_PRESENT;
+        if (!inst->graphicsRequirementsQueried) {
+            PX_LOGE("[XR-02] xrCreateSession called before xrGetOpenGLESGraphicsRequirementsKHR");
+            return XR_ERROR_GRAPHICS_REQUIREMENTS_CALL_MISSING;
+        }
     }
     if (inst->activeSession != nullptr) {
         return XR_ERROR_LIMIT_REACHED;
@@ -947,11 +990,11 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrCreateSession(
 #if defined(__ANDROID__) && !defined(PULSAR_HOST_TEST)
     auto* binding = reinterpret_cast<const XrGraphicsBindingOpenGLESAndroidKHR*>(
         findNextStruct(createInfo->next, XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR));
-    if (!binding || binding->display == EGL_NO_DISPLAY || binding->context == EGL_NO_CONTEXT) {
+    if (!bindingVk && (!binding || binding->display == EGL_NO_DISPLAY || binding->context == EGL_NO_CONTEXT)) {
         PX_LOGE("[XR-02] Invalid XrGraphicsBindingOpenGLESAndroidKHR");
         return XR_ERROR_GRAPHICS_DEVICE_INVALID;
     }
-    PX_LOGI("[XR-02] xrCreateSession binding display=%p config=%p context=%p",
+    if (binding) PX_LOGI("[XR-02] xrCreateSession binding display=%p config=%p context=%p",
             binding->display, binding->config, binding->context);
 
     if (!inst->displayBridge->attach()) {
@@ -959,13 +1002,19 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrCreateSession(
         return XR_ERROR_INITIALIZATION_FAILED;
     }
 
-    sess->compositor = CreateGlesCompositor(binding->display, binding->config, binding->context);
+    if (bindingVk) {
+        auto comp = CreateVulkanCompositor(*bindingVk);
+        sess->vulkan = comp.get();
+        sess->compositor = std::move(comp);
+    } else {
+        sess->compositor = CreateGlesCompositor(binding->display, binding->config, binding->context);
+    }
     if (!sess->compositor || !sess->compositor->initialize(inst->displayBridge.get())) {
         std::string err;
         if (sess->compositor) sess->compositor->getOutputStatus(&err);
         sess->compositor.reset();
         inst->displayBridge->detach();
-        PX_LOGE("[XR-02] GlesCompositor initialization FAILED: %s", err.c_str());
+        PX_LOGE("[XR-02] Compositor initialization FAILED: %s", err.c_str());
         return XR_ERROR_GRAPHICS_DEVICE_INVALID;
     }
     if(!inst->displayBridge->startTracking()){
@@ -1704,7 +1753,7 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrLocateViews(
 }
 
 // -----------------------------------------------------------------------------
-// Swapchains (OpenGL ES 2D textures)
+// Swapchains
 // -----------------------------------------------------------------------------
 
 XRAPI_ATTR XrResult XRAPI_CALL px_xrEnumerateSwapchainFormats(
@@ -1716,6 +1765,16 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrEnumerateSwapchainFormats(
     if (!sess) return XR_ERROR_HANDLE_INVALID;
     if (!formatCountOutput) return XR_ERROR_VALIDATION_FAILURE;
 
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+    if (sess->vulkan) {
+        const auto& available = sess->vulkan->formats();
+        *formatCountOutput = available.size();
+        if (!formatCapacityInput) return XR_SUCCESS;
+        if (!formats || formatCapacityInput < available.size()) return XR_ERROR_SIZE_INSUFFICIENT;
+        std::copy(available.begin(), available.end(), formats);
+        return XR_SUCCESS;
+    }
+#endif
     constexpr std::array<int64_t, 2> kFormats = {GL_RGBA8, GL_SRGB8_ALPHA8};
     *formatCountOutput = static_cast<uint32_t>(kFormats.size());
     if (formatCapacityInput == 0) return XR_SUCCESS;
@@ -1735,7 +1794,14 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrCreateSwapchain(
     }
     *swapchain = XR_NULL_HANDLE;
 
-    if (createInfo->format != GL_RGBA8 && createInfo->format != GL_SRGB8_ALPHA8) {
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+    const bool gles = !sess->vulkan;
+    if (!gles && (createInfo->mipCount != 1 || createInfo->createFlags != 0))
+        return XR_ERROR_FEATURE_UNSUPPORTED;
+#else
+    constexpr bool gles = true;
+#endif
+    if (gles && createInfo->format != GL_RGBA8 && createInfo->format != GL_SRGB8_ALPHA8) {
         PX_LOGE("[XR-02] Unsupported swapchain format=0x%llx",
                 static_cast<unsigned long long>(createInfo->format));
         return XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
@@ -1767,89 +1833,97 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrCreateSwapchain(
     sc->usageFlags = createInfo->usageFlags;
     sc->images.resize(kSwapchainImageCount);
 
-#if defined(__ANDROID__) && !defined(PULSAR_HOST_TEST)
-    if (eglGetCurrentContext() == EGL_NO_CONTEXT) {
-        PX_LOGE("[XR-02] xrCreateSwapchain called with no current EGLContext");
-        return XR_ERROR_GRAPHICS_DEVICE_INVALID;
-    }
-    // Drain stale GL errors so we accurately catch allocation failures below.
-    while (GLenum stale = glGetError()) {
-        PX_LOGW("[XR-02] xrCreateSwapchain cleared stale GL error=0x%x", stale);
-    }
-
-    // Allocate textures on client's current EGLContext while restoring texture binding state.
-    GLint prevActive = GL_TEXTURE0;
-    GLint prevBinding = 0;
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
-    const bool layered = sc->arraySize == 2;
-    const GLenum target = layered ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
-    glGetIntegerv(layered ? GL_TEXTURE_BINDING_2D_ARRAY : GL_TEXTURE_BINDING_2D, &prevBinding);
-
-    std::array<GLuint, kSwapchainImageCount> texIds{};
-    glGenTextures(kSwapchainImageCount, texIds.data());
-    GLenum failErr = GL_NO_ERROR;
-    uint32_t createdCount = 0;
-    for (uint32_t i = 0; i < kSwapchainImageCount; ++i) {
-        if (texIds[i] == 0) {
-            failErr = glGetError();
-            if (failErr == GL_NO_ERROR) failErr = GL_OUT_OF_MEMORY;
-            PX_LOGE("[XR-02] glGenTextures returned 0 at slot %u (glErr=0x%x)", i, failErr);
-            break;
-        }
-        createdCount++;
-        glBindTexture(target, texIds[i]);
-        if (layered) {
-            glTexStorage3D(target, sc->mipCount, sc->format, sc->width, sc->height, sc->arraySize);
-        } else {
-            glTexStorage2D(target, sc->mipCount, sc->format, sc->width, sc->height);
-        }
-        const GLenum texErr = glGetError();
-        if (texErr != GL_NO_ERROR) {
-            failErr = texErr;
-            PX_LOGE("[XR-02] glTexStorage failed at slot %u (%ux%u fmt=0x%llx glErr=0x%x)",
-                    i, sc->width, sc->height, static_cast<unsigned long long>(sc->format), texErr);
-            break;
-        }
-        glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        sc->images[i].glTexture = texIds[i];
-    }
-
-    glBindTexture(target, static_cast<GLuint>(prevBinding));
-    glActiveTexture(static_cast<GLenum>(prevActive));
-
-    if (failErr != GL_NO_ERROR) {
-        std::vector<GLuint> toDelete;
-        for (uint32_t i = 0; i < kSwapchainImageCount; ++i) {
-            if (texIds[i] != 0) toDelete.push_back(texIds[i]);
-            sc->images[i].glTexture = 0;
-        }
-        if (!toDelete.empty()) {
-            glDeleteTextures(static_cast<GLsizei>(toDelete.size()), toDelete.data());
-        }
-        PX_LOGE("[XR-02] xrCreateSwapchain cleaned up %zu partial textures after error 0x%x (created=%u)",
-                toDelete.size(), failErr, createdCount);
-        return (failErr == GL_OUT_OF_MEMORY) ? XR_ERROR_OUT_OF_MEMORY : XR_ERROR_RUNTIME_FAILURE;
-    }
-    glFlush();
-#elif defined(PULSAR_HOST_TEST)
-    for (uint32_t i = 0; i < kSwapchainImageCount; ++i) {
-        uint32_t texId = g_hostTexOps.createTexture ? g_hostTexOps.createTexture(i) : g_mockNextTexId++;
-        if (texId == 0) {
-            for (uint32_t j = 0; j < i; ++j) {
-                if (sc->images[j].glTexture != 0 && g_hostTexOps.deleteTexture) {
-                    g_hostTexOps.deleteTexture(sc->images[j].glTexture);
-                }
-                sc->images[j].glTexture = 0;
-            }
-            PX_LOGE("[XR-02] xrCreateSwapchain mock texture allocation failed at slot %u; cleaned up %u", i, i);
-            return XR_ERROR_OUT_OF_MEMORY;
-        }
-        sc->images[i].glTexture = texId;
-    }
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+    if (sess->vulkan) {
+        const XrResult result = sess->vulkan->allocate(*sc);
+        if (XR_FAILED(result)) return result;
+    } else
 #endif
+    {
+#if defined(__ANDROID__) && !defined(PULSAR_HOST_TEST)
+        if (eglGetCurrentContext() == EGL_NO_CONTEXT) {
+            PX_LOGE("[XR-02] xrCreateSwapchain called with no current EGLContext");
+            return XR_ERROR_GRAPHICS_DEVICE_INVALID;
+        }
+        // Drain stale GL errors so we accurately catch allocation failures below.
+        while (GLenum stale = glGetError()) {
+            PX_LOGW("[XR-02] xrCreateSwapchain cleared stale GL error=0x%x", stale);
+        }
+
+        // Allocate textures on client's current EGLContext while restoring texture binding state.
+        GLint prevActive = GL_TEXTURE0;
+        GLint prevBinding = 0;
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
+        const bool layered = sc->arraySize == 2;
+        const GLenum target = layered ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
+        glGetIntegerv(layered ? GL_TEXTURE_BINDING_2D_ARRAY : GL_TEXTURE_BINDING_2D, &prevBinding);
+
+        std::array<GLuint, kSwapchainImageCount> texIds{};
+        glGenTextures(kSwapchainImageCount, texIds.data());
+        GLenum failErr = GL_NO_ERROR;
+        uint32_t createdCount = 0;
+        for (uint32_t i = 0; i < kSwapchainImageCount; ++i) {
+            if (texIds[i] == 0) {
+                failErr = glGetError();
+                if (failErr == GL_NO_ERROR) failErr = GL_OUT_OF_MEMORY;
+                PX_LOGE("[XR-02] glGenTextures returned 0 at slot %u (glErr=0x%x)", i, failErr);
+                break;
+            }
+            createdCount++;
+            glBindTexture(target, texIds[i]);
+            if (layered) {
+                glTexStorage3D(target, sc->mipCount, sc->format, sc->width, sc->height, sc->arraySize);
+            } else {
+                glTexStorage2D(target, sc->mipCount, sc->format, sc->width, sc->height);
+            }
+            const GLenum texErr = glGetError();
+            if (texErr != GL_NO_ERROR) {
+                failErr = texErr;
+                PX_LOGE("[XR-02] glTexStorage failed at slot %u (%ux%u fmt=0x%llx glErr=0x%x)",
+                        i, sc->width, sc->height, static_cast<unsigned long long>(sc->format), texErr);
+                break;
+            }
+            glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            sc->images[i].glTexture = texIds[i];
+        }
+
+        glBindTexture(target, static_cast<GLuint>(prevBinding));
+        glActiveTexture(static_cast<GLenum>(prevActive));
+
+        if (failErr != GL_NO_ERROR) {
+            std::vector<GLuint> toDelete;
+            for (uint32_t i = 0; i < kSwapchainImageCount; ++i) {
+                if (texIds[i] != 0) toDelete.push_back(texIds[i]);
+                sc->images[i].glTexture = 0;
+            }
+            if (!toDelete.empty()) {
+                glDeleteTextures(static_cast<GLsizei>(toDelete.size()), toDelete.data());
+            }
+            PX_LOGE("[XR-02] xrCreateSwapchain cleaned up %zu partial textures after error 0x%x (created=%u)",
+                    toDelete.size(), failErr, createdCount);
+            return (failErr == GL_OUT_OF_MEMORY) ? XR_ERROR_OUT_OF_MEMORY : XR_ERROR_RUNTIME_FAILURE;
+        }
+        glFlush();
+#elif defined(PULSAR_HOST_TEST)
+        for (uint32_t i = 0; i < kSwapchainImageCount; ++i) {
+            uint32_t texId = g_hostTexOps.createTexture ? g_hostTexOps.createTexture(i) : g_mockNextTexId++;
+            if (texId == 0) {
+                for (uint32_t j = 0; j < i; ++j) {
+                    if (sc->images[j].glTexture != 0 && g_hostTexOps.deleteTexture) {
+                        g_hostTexOps.deleteTexture(sc->images[j].glTexture);
+                    }
+                    sc->images[j].glTexture = 0;
+                }
+                PX_LOGE("[XR-02] xrCreateSwapchain mock texture allocation failed at slot %u; cleaned up %u", i, i);
+                return XR_ERROR_OUT_OF_MEMORY;
+            }
+            sc->images[i].glTexture = texId;
+        }
+#endif
+    }
 
     PulsarSwapchain* raw = sc.release();
     {
@@ -1857,6 +1931,14 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrCreateSwapchain(
         sess->swapchains.push_back(raw);
     }
     *swapchain = reinterpret_cast<XrSwapchain>(raw);
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+    if (sess->vulkan) {
+        PX_LOGI("[VK] xrCreateSwapchain handle=%p %ux%u layers=%u fmt=%lld usage=0x%llx count=%u",
+                raw, raw->width, raw->height, raw->arraySize, static_cast<long long>(raw->format),
+                static_cast<unsigned long long>(raw->usageFlags), kSwapchainImageCount);
+        return XR_SUCCESS;
+    }
+#endif
     PX_LOGI("[XR-02] xrCreateSwapchain handle=%p %ux%u fmt=0x%llx count=%u tex=[%u,%u,%u]",
             raw, raw->width, raw->height, static_cast<unsigned long long>(raw->format),
             kSwapchainImageCount, raw->images[0].glTexture, raw->images[1].glTexture, raw->images[2].glTexture);
@@ -1897,6 +1979,16 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrEnumerateSwapchainImages(
     if (imageCapacityInput == 0) return XR_SUCCESS;
     if (imageCapacityInput < count || !images) return XR_ERROR_SIZE_INSUFFICIENT;
 
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+    if (sc->session->vulkan) {
+        auto* vi = reinterpret_cast<XrSwapchainImageVulkanKHR*>(images);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (vi[i].type != XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR) return XR_ERROR_VALIDATION_FAILURE;
+            vi[i].image = clientImage(*sc->images[i].vk);
+        }
+        return XR_SUCCESS;
+    }
+#endif
     auto* glImages = reinterpret_cast<XrSwapchainImageOpenGLESKHR*>(images);
     for (uint32_t i = 0; i < count; ++i) {
         if (glImages[i].type != XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR) {
@@ -1931,6 +2023,12 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrAcquireSwapchainImage(
         if (static_cast<int>(idx) != displayed) break;
     }
     if (idx == count) return XR_ERROR_CALL_ORDER_INVALID;
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+    if (sc->session->vulkan) {
+        const XrResult result = sc->session->vulkan->acquire(*sc, idx);
+        if (XR_FAILED(result)) return result;
+    }
+#endif
     sc->nextAcquireIndex = (idx + 1) % count;
     sc->acquiredQueue.push_back(idx);
     // Monado oxr_swapchain.c:177-182: if client re-acquires the last released slot,
@@ -1966,6 +2064,12 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrWaitSwapchainImage(
     const bool infinite = (timeoutNs == XR_INFINITE_DURATION);
     const XrTime startNs = nowMonotonicNs();
 
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+    if (sc->session->vulkan) {
+        const XrResult result = sc->session->vulkan->wait(*sc, idx, timeoutNs);
+        if (result != XR_SUCCESS) return result;
+    }
+#endif
     void* readFence = nullptr;
     if (sc->syncState && idx < sc->syncState->slots.size()) {
         SlotSync& slot = sc->syncState->slots[idx];
@@ -2085,26 +2189,34 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrReleaseSwapchainImage(
     const uint32_t idx = sc->waitedQueue.front();
 
     void* newFence = nullptr;
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+    if (sc->session->vulkan) {
+        const XrResult result = sc->session->vulkan->release(*sc, idx);
+        if (XR_FAILED(result)) return result;
+    } else
+#endif
+    {
 #if defined(__ANDROID__) && !defined(PULSAR_HOST_TEST)
-    if (eglGetCurrentContext() == EGL_NO_CONTEXT) {
-        PX_LOGE("[XR-02] xrReleaseSwapchainImage called with no current EGLContext slot=%u", idx);
-        return XR_ERROR_GRAPHICS_DEVICE_INVALID;
-    }
-    newFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-    if (!newFence) {
-        PX_LOGE("[XR-02] glFenceSync(writeDone) returned null slot=%u glErr=0x%x", idx, glGetError());
-        return XR_ERROR_RUNTIME_FAILURE;
-    }
-    glFlush();
-#elif defined(PULSAR_HOST_TEST)
-    if (g_hostFenceOps.createFence) {
-        newFence = g_hostFenceOps.createFence();
+        if (eglGetCurrentContext() == EGL_NO_CONTEXT) {
+            PX_LOGE("[XR-02] xrReleaseSwapchainImage called with no current EGLContext slot=%u", idx);
+            return XR_ERROR_GRAPHICS_DEVICE_INVALID;
+        }
+        newFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         if (!newFence) {
-            PX_LOGE("[XR-02] createFence(writeDone) returned null slot=%u", idx);
+            PX_LOGE("[XR-02] glFenceSync(writeDone) returned null slot=%u glErr=0x%x", idx, glGetError());
             return XR_ERROR_RUNTIME_FAILURE;
         }
-    }
+        glFlush();
+#elif defined(PULSAR_HOST_TEST)
+        if (g_hostFenceOps.createFence) {
+            newFence = g_hostFenceOps.createFence();
+            if (!newFence) {
+                PX_LOGE("[XR-02] createFence(writeDone) returned null slot=%u", idx);
+                return XR_ERROR_RUNTIME_FAILURE;
+            }
+        }
 #endif
+    }
 
     sc->waitedQueue.pop_front();
     deleteFenceSafe(sc->images[idx].writeDoneFence);
@@ -2695,6 +2807,9 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrEndFrame(
                 slot.inUseByCompositor = true;
             }
 
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+            dst.vk = sc->images[idx].vk;
+#endif
             dst.glTexture = sc->images[idx].glTexture;
             if (sc->arraySize == 2) dst.arrayLayer = static_cast<int32_t>(sub.imageArrayIndex);
             dst.format = sc->format;
@@ -2733,6 +2848,10 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrEndFrame(
 
     if (sess->compositor) {
         sess->compositor->submitFrame(submit);
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+        if (sess->vulkan && sess->vulkan->getOutputStatus(nullptr) == OutputStatus::FAILED)
+            return XR_ERROR_RUNTIME_FAILURE;
+#endif
     }
     return XR_SUCCESS;
 }
@@ -3568,6 +3687,20 @@ XRAPI_ATTR XrResult XRAPI_CALL px_xrGetInstanceProcAddr(
         return XR_SUCCESS;
     }
 #else
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+    if (inst->vk1) {
+        RETURN_FN(xrGetVulkanGraphicsRequirementsKHR)
+        RETURN_FN(xrGetVulkanInstanceExtensionsKHR)
+        RETURN_FN(xrGetVulkanDeviceExtensionsKHR)
+        RETURN_FN(xrGetVulkanGraphicsDeviceKHR)
+    }
+    if (inst->vk2) {
+        RETURN_FN(xrGetVulkanGraphicsRequirements2KHR)
+        RETURN_FN(xrGetVulkanGraphicsDevice2KHR)
+        RETURN_FN(xrCreateVulkanInstanceKHR)
+        RETURN_FN(xrCreateVulkanDeviceKHR)
+    }
+#endif
     // XR-02
     if (std::strcmp(name, "xrGetOpenGLESGraphicsRequirementsKHR") == 0) {
         if (!inst->extOpenGlEsEnable) return XR_ERROR_FUNCTION_UNSUPPORTED;

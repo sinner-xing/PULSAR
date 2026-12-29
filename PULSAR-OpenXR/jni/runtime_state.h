@@ -22,6 +22,9 @@ using EGLContext = void*;
 using EGLSurface = void*;
 using EGLenum = unsigned int;
 #endif
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+#include <vulkan/vulkan.h>
+#endif
 #include <openxr/openxr_platform.h>
 
 #include "android_display_bridge.h"
@@ -42,6 +45,12 @@ constexpr uint32_t kSwapchainImageCount = 3;
 struct PulsarInstance {
     uint64_t magic = kMagicInstance;
     bool extAndroidCreateInstance = false;
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+    bool vk1 = false, vk2 = false, vkRequirementsQueried = false;
+    VkInstance createdInstance = nullptr, vkInstance = nullptr;
+    VkPhysicalDevice physical = nullptr;
+    VkDevice createdDevice = nullptr;
+#endif
     bool extOpenGlEsEnable = false;
     bool extGenericController = false;
     bool extCylinder = false;
@@ -101,6 +110,9 @@ struct PulsarSpace {
 };
 
 struct SwapchainImageSlot {
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+    std::shared_ptr<struct VulkanImage> vk;
+#endif
     uint32_t glTexture = 0;
     void* writeDoneFence = nullptr;  // GLsync created in xrReleaseSwapchainImage
 };
@@ -227,6 +239,9 @@ struct PulsarSession {
     std::set<PulsarActionSet*> attachedActionSets;
 
     // Compositor backend
+#ifdef XR_USE_GRAPHICS_API_VULKAN
+    class VulkanCompositor* vulkan = nullptr; // owned by compositor
+#endif
     std::unique_ptr<ICompositor> compositor;
 
     struct SyncedHandInput {

@@ -52,7 +52,7 @@ import java.util.Set;
  * Tabs:
  *  0) Home 控制台 (90Hz / 6DoF / Projection / Preview / Spatial Sliders)
  *  1) 手机应用墙 (Launch Douyin, Bilibili, WeChat, etc. right into SpatialWindow[0])
- *  2) 3D 影院 & 电脑桌面 (Local SBS/OU/VR180/360 Player + LAN PC Desktop Stream)
+ *  2) 3D 影院 (Local/LAN/Cloud SBS/OU/VR180/360 Player)
  *  3) 盲操触控板 (Laser Aim + Click + Quick Douyin Up/Down Swipe + Back/Home)
  */
 public final class MainActivity extends Activity {
@@ -311,7 +311,7 @@ public final class MainActivity extends Activity {
 
         tabPages[0] = buildHomeTab();
         tabPages[1] = buildAppWallTab();
-        tabPages[2] = buildCinemaPcTab();
+        tabPages[2] = buildCinemaTab();
         tabPages[3] = buildTouchpadTab();
         tabPages[4] = buildDebugTab();
         for (View p : tabPages) {
@@ -391,7 +391,8 @@ public final class MainActivity extends Activity {
                 svc.ensureUsbTrackingAlive();
             }
         }
-        syncControlsFromPrefs(HomePrefs.load(this));
+        if (svc != null) syncControlsFromService(svc);
+        else syncControlsFromPrefs(HomePrefs.load(this));
         updateAuthBadges();
         uiHandler.removeCallbacks(statusPoller);
         uiHandler.postDelayed(statusPoller, 250);
@@ -527,11 +528,11 @@ public final class MainActivity extends Activity {
         depth.addView(modes);
         depthStatus = subLabel("已关闭");
         depth.addView(depthStatus);
-        slDepthStrength = slider("深度强度 (0–250%)", 0, 250, p.depthStrength,
+        slDepthStrength = slider("3D 强度 (0–250%)", 0, 250, p.depthStrength,
             v -> v + "%", v -> runSvc(s -> s.setDepthStrength(v)));
-        slDepthPosition = slider("3D 会聚平面 / 出屏位置（负推远，正出屏）", -100, 100, p.depthPosition,
+        slDepthPosition = slider("出屏感（负退入幕内，正突出幕外）", -100, 100, p.depthPosition,
             v -> (v > 0 ? "+" : "") + v, v -> runSvc(s -> s.setDepthPosition(v)));
-        slDepthForeground = slider("前景缩放（右移人物更立体，左移远景更深）", -100, 100, p.depthForeground,
+        slDepthForeground = slider("主体立体（左移远景更深，右移人物更突出）", -100, 100, p.depthForeground,
             v -> (v > 0 ? "+" : "") + v, v -> runSvc(s -> s.setDepthForeground(v)));
         depth.addView(slDepthStrength.view);
         depth.addView(slDepthPosition.view);
@@ -798,7 +799,7 @@ public final class MainActivity extends Activity {
             : "等待手部追踪数据"));
         ctrlPanelGesture.addView(gestureStatusView);
         TextView shortcuts = new TextView(this);
-        shortcuts.setText("左右手均可 · 拇指捏食指点击，捏住拖动\n拇指短捏中指返回，捏住 2 秒回正");
+        shortcuts.setText("食指瞄准 · 拇指捏中指点击，捏住拖动\n拇指短捏食指返回，捏住 2 秒回正");
         shortcuts.setTextColor(0xffdce8f5);
         shortcuts.setTextSize(13);
         shortcuts.setPadding(dp(4), dp(2), dp(4), dp(6));
@@ -908,7 +909,7 @@ public final class MainActivity extends Activity {
         slWidth = slider("屏幕大小 (1.2–160.0 m)", 12, Math.round(VrHostService.MAX_SCREEN_WIDTH * 10f), Math.round(p.screenWidth * 10f),
             v -> String.format(java.util.Locale.ROOT, "%.1f m", v / 10f),
             val -> runSvc(s -> s.setScreenWidth(val / 10f)));
-        slDist = slider("屏幕距离 (1.2–96.0 m)", 12, Math.round(VrHostService.MAX_SCREEN_DISTANCE * 10f), Math.round(p.screenDistance * 10f),
+        slDist = slider("屏幕距离 (1.2–" + VrHostService.MAX_SCREEN_DISTANCE + " m)", 12, Math.round(VrHostService.MAX_SCREEN_DISTANCE * 10f), Math.round(p.screenDistance * 10f),
             v -> String.format(java.util.Locale.ROOT, "%.1f m", v / 10f),
             val -> runSvc(s -> s.setScreenDistance(val / 10f)));
         slCurve = slider("曲面角度 (0–180°)", 0, 180, Math.round(p.phoneTheaterMode ? p.theaterArcDeg : p.phoneArcDeg),
@@ -999,7 +1000,7 @@ public final class MainActivity extends Activity {
         box.addView(cardScreen);
 
         LinearLayout subpixel = card("静态子像素（实验）",
-                "CV10 投屏与影院平面主屏 · 红蓝各偏移 1/3 像素 · 服务重启后关闭");
+                "CV10 投屏与影院平面主屏 · 分眼优化为左眼 X 反向、右眼 X 正向 · 服务重启后关闭");
         LinearLayout subpixelRow = row();
         for (VrHostService.Subpixel mode : VrHostService.Subpixel.values()) {
             Button b = btn(mode.label, v -> runSvc(s -> {
@@ -1213,9 +1214,9 @@ public final class MainActivity extends Activity {
     }
 
     // -------------------------------------------------------------------------
-    // Tab 2: 3D Local Cinema & LAN PC Desktop
+    // Tab 2: 3D Cinema
     // -------------------------------------------------------------------------
-    private View buildCinemaPcTab() {
+    private View buildCinemaTab() {
         ScrollView sv = new ScrollView(this);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -1361,7 +1362,7 @@ public final class MainActivity extends Activity {
         advCinemaBox.addView(subLabel("片源排列 · 可手动更正识别结果"));
         advCinemaBox.addView(mRow2);
         LinearLayout cOptsRow = row();
-        cbSwapEyes = check("左右眼互换", p.cinemaSwapEyes, c -> runSvc(s -> { s.cinemaSwapEyes = c; s.saveSettings(); }));
+        cbSwapEyes = check("左右眼互换", p.cinemaSwapEyes, c -> runSvc(s -> s.setCinemaSwapEyes(c)));
         cbCinemaFull3d = check("全宽/全高比例", VrEngineNative.isFullAspect3d(p.cinemaStereoMode), c -> {
             if (syncingUi) return;
             int curProj = VrEngineNative.projectionOf(currentCinemaStereoUi);
@@ -1876,7 +1877,8 @@ public final class MainActivity extends Activity {
                 HomePrefs p = (s != null)
                     ? s.resetSpatialAndOptics()
                     : HomePrefs.resetSpatialAndOptics(this, null);
-                syncControlsFromPrefs(p);
+                if (s != null) syncControlsFromService(s);
+                else syncControlsFromPrefs(p);
                 toast("已恢复默认空间与光学参数");
             })
             .setNegativeButton("取消", null)
@@ -1937,11 +1939,11 @@ public final class MainActivity extends Activity {
         } else if (mode == VrEngineNative.CTRL_GESTURE) {
             title = "裸手手势 · 操作说明";
             msg = "首次使用请在 PULSAR 首页启动追踪。服务运行后，可以直接在 Home 切换手势和手柄。\n\n"
-                + "左右手都能单独操作。先张开手，用食指射线瞄准。\n\n"
-                + "点击　拇指和食指轻捏后松开。\n"
-                + "拖动　捏住食指移动整只手。拖白条移动窗口，拖四角缩放，在投屏内滑动翻页。\n\n"
-                + "返回　食指伸开，拇指和中指短捏后松开，依次关闭抽屉、收起菜单、返回上一页。\n"
-                + "回正　面向正前方，拇指和中指捏住 2 秒。看到回正提示后松开。\n\n"
+                + "左右手都能单独操作。自然伸出食指瞄准，放松隐藏射线。\n\n"
+                + "点击　拇指和中指轻捏后松开。投屏内持续捏住再松开可长按。\n"
+                + "拖动　捏住中指移动整只手。拖白条移动窗口，拖四角缩放，在投屏内滑动翻页。\n\n"
+                + "返回　拇指捏食指暂停射线，短于 650 毫秒松开，依次关闭抽屉、收起菜单、返回上一页。\n"
+                + "回正　面向正前方，拇指捏住食指 2 秒，进度条满后松开。650 毫秒起至回正前松开不执行操作。\n\n"
                 + "丢失追踪时操作取消，重新入镜先松开手指。投屏操作和系统返回需要无障碍服务。";
         } else {
             title = "6DoF 手柄 · 操作说明";
@@ -1951,7 +1953,7 @@ public final class MainActivity extends Activity {
                 + "• 摇杆下压（左/右）：短按切换影院暗场 / 星空环境，长按也可一键回正视角\n\n"
                 + "• B / Y 返回键：短按返回 / 关抽屉 / 收起菜单；手机投屏时长按返回手机桌面\n\n"
                 + "• A / X 确认键：3D 影院短按播放/暂停，投屏短按点击；投屏时长按打开手机最近任务\n\n"
-                + "• 摇杆推拉：按住四角/白条时推拉调远近（1.2m–96m）；3D 影院/横屏投屏左右推快退快进 5 秒；竖屏投屏上下推刷视频、左右推切页\n\n"
+                + "• 摇杆推拉：按住四角/白条时推拉调远近（1.2m–" + (int) VrHostService.MAX_SCREEN_DISTANCE + "m）；3D 影院/横屏投屏左右推快退快进 5 秒；竖屏投屏上下推刷视频、左右推切页\n\n"
                 + "• 侧握持键 Grip：按住 Grip，同手 B/Y 加、A/X 减音量（长按连续调节）";
         }
         new AlertDialog.Builder(this)
@@ -2476,6 +2478,13 @@ public final class MainActivity extends Activity {
             float curD = svc.currentScreenDistance();
             if (slWidth != null) slWidth.setValue(Math.round(curW * 10f));
             if (slDist != null) slDist.setValue(Math.round(curD * 10f));
+            boolean sphere = svc.panoramicView();
+            for (Button preset : screenPresetButtons) if (preset != null) preset.setEnabled(!sphere);
+            if (slWidth != null) slWidth.sb.setEnabled(!sphere);
+            if (slDist != null) slDist.sb.setEnabled(!sphere);
+            if (slCurve != null) slCurve.sb.setEnabled(!sphere);
+            if (slSphereZoom != null) slSphereZoom.sb.setEnabled(sphere);
+            if (btnPhoneTheater != null) btnPhoneTheater.setEnabled(!HomePrefs.panoramic(svc.phoneStereoMode));
             updateScreenPresetButtons(curW, curD, svc.currentFrameWidth(), svc.currentScreenArc());
             updateEnvButtons(svc.homeEnvMode, svc.customEnvPanoName, svc.customEnvGlbName);
             if (slCurve != null) slCurve.setValue(Math.round(svc.currentScreenArc()));
@@ -2591,7 +2600,7 @@ public final class MainActivity extends Activity {
         for (int i = 0; i < screenPresetButtons.length; i++) {
             Button b = screenPresetButtons[i];
             if (b == null) continue;
-            boolean active = (i == matched);
+            boolean active = b.isEnabled() && i == matched;
             b.setTextColor(active ? BG_DARK : TEXT_HI);
             b.setBackground(pillBg(active ? ACCENT : BTN_BG, active ? ACCENT : BTN_STROKE, 10));
         }
