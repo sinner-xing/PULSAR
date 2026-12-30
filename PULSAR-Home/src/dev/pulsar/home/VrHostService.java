@@ -20,12 +20,9 @@ import android.graphics.PixelFormat;
 import android.graphics.Point;
 import android.graphics.SurfaceTexture;
 import android.hardware.display.DisplayManager;
-import android.hardware.display.VirtualDisplay;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
-import android.media.projection.MediaProjection;
-import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -57,7 +54,7 @@ import java.util.function.Consumer;
  * Independent Foreground Service hosting the entire VR Home lifecycle:
  * - External CV10 Presentation (auto-selecting 3200x1600@90Hz via preferredDisplayModeId, fallback 70Hz)
  * - Dedicated EGL 90/70Hz render thread (stays alive when Douyin/Bilibili/WeChat run in foreground!)
- * - MediaProjection VirtualDisplay -> SpatialWindow[0] (auto 9:16 portrait / 16:9 landscape!)
+ * - MediaProjection VirtualDisplay -> SpatialWindow[0] (default display, native aspect)
  * - 3D Cinema Player -> SpatialWindow[1]
  * - LAN PC Desktop Stream -> SpatialWindow[2]
  * - CV10 3DoF & Par-CG012 6DoF USB Driver
@@ -93,6 +90,7 @@ public final class VrHostService extends Service {
     private final int[] trimResult = new int[4];
     private int trimEpoch, trimErrors;
     private long nextTrimMs;
+    private PhoneProjectionSession.Size trimCapture;
     private int trimSlot = -1, trimMode, trimWidth, trimHeight, trimRevision;
     private long trimSource;
     private float trimOuterX, trimOuterY, trimOuterW, trimOuterH;
@@ -147,12 +145,15 @@ public final class VrHostService extends Service {
             if (trim.detected != VideoTrim.NONE) trim.detected = VideoTrim.NONE;
             return;
         }
-        int width = phone ? projW : cinemaPlayer.getVideoWidth();
-        int height = phone ? projH : cinemaPlayer.getVideoHeight();
+        PhoneProjectionSession.Size size = phoneProjection.size();
+        if (phone && !phoneProjection.ready(size)) return;
+        int width = phone ? size.width : cinemaPlayer.getVideoWidth();
+        int height = phone ? size.height : cinemaPlayer.getVideoHeight();
         int revision = phone ? 0 : cinemaPlayer.videoRevision;
-        if (slot != trimSlot || mode != trimMode || width != trimWidth || height != trimHeight
+        if ((phone && trimCapture != size) || slot != trimSlot || mode != trimMode || width != trimWidth || height != trimHeight
                 || revision != trimRevision || trimSource != cinemaLoadSeq || pendingEstimate != requested
                 || trim.x != trimOuterX || trim.y != trimOuterY || trim.w != trimOuterW || trim.h != trimOuterH) {
+            trimCapture = phone ? size : null;
             trimSlot = slot;
             trimMode = mode;
             trimWidth = width;
@@ -169,7 +170,7 @@ public final class VrHostService extends Service {
         long now = SystemClock.uptimeMillis();
         if (now < nextTrimMs) return;
         int rc = VrEngineNative.pollTrim(slot, trimEpoch, once, trim.x, trim.y, trim.w, trim.h, trimResult);
-        if (rc == 0) return;
+        if (rc == 0 || (phone && !phoneProjection.ready(size))) return;
         nextTrimMs = now + 500;
         if (rc < 0) {
             Log.e("PulsarHome", "黑边采样失败，窗口 " + slot);
@@ -182,13 +183,14 @@ public final class VrHostService extends Service {
         if (once) {
             final int[] result = rc > 0 ? trimResult.clone() : null;
             mainHandler.post(() -> {
-                if (estimateCallback == requested) {
+                if (estimateCallback == requested && (!phone || phoneProjection.ready(size))) {
                     estimateCallback = null;
                     requested.accept(result);
                 }
             });
         } else if (rc > 0 && !java.util.Arrays.equals(trim.detected, trimResult)) {
             trim.detected = trimResult.clone();
+            if (phone && !phoneProjection.ready(size)) trim.detected = VideoTrim.NONE;
             markHudDirty();
         }
     }
@@ -216,17 +218,19 @@ public final class VrHostService extends Service {
     private final VrSubtitleOverlay subtitleOverlay = new VrSubtitleOverlay();
     private VrPerfOverlay perfOverlay;
     private volatile boolean perfMonitorEnabled = false;
-    private long lastPerfSampleMs = 0L;
+    private volatile long lastPerfSampleMs = 0L;
 
     private VrDisplayHost presentation;
+    private SurfaceHolder externalHolder;
     private Surface renderSurface;
     private Display renderDisplay;
     private int renderW = 3200, renderH = 1600;
     private volatile float targetRefreshHz = 90.0f;
 
-    // Last applied phone UV crop (used to map laser hit UVs back to real phone screen coordinates)
-    private volatile float phoneCropOffX = 0f, phoneCropOffY = 0f;
-    private volatile float phoneCropScaleX = 1f, phoneCropScaleY = 1f;
+    private volatile PhoneDisplayGeometry phoneGeometry;
+    private PhoneProjectionSession phoneProjection;
+    private volatile PhoneProjectionSession.Size appliedPhoneSize;
+    private boolean phoneSwitchPending;
 
     // Render-thread dirty-check signature to avoid redundant 11x/frame JNI config roundtrips
     private int lastCfgHash = 0;
@@ -234,7 +238,7 @@ public final class VrHostService extends Service {
     private final float[] hudBoundsTmp = new float[4];
 
     private Thread renderThread;
-    private Thread hudThread;
+    private volatile Thread hudThread;
     private volatile boolean rendering;
     private final AtomicReference<Consumer<String>> samplingRequest = new AtomicReference<>();
     private volatile boolean panelChart;
@@ -245,11 +249,6 @@ public final class VrHostService extends Service {
     private final boolean[] winHasFrame = new boolean[VrEngineNative.MAX_WINDOWS];
     private final java.util.concurrent.atomic.AtomicIntegerArray winFrameTicks =
         new java.util.concurrent.atomic.AtomicIntegerArray(VrEngineNative.MAX_WINDOWS);
-
-    private MediaProjection mediaProjection;
-    private VirtualDisplay phoneVirtualDisplay;
-    private boolean captureFullDisplay;
-    private volatile int projW = 1920, projH = 1080;
 
     // Live user-tunable spatial parameters
     public volatile float ipdMm = 64.0f;
@@ -569,7 +568,6 @@ public final class VrHostService extends Service {
     public volatile int cinemaLockMode = VrEngineNative.LOCK_SPACE;
     public volatile boolean rollLock = true;
     public volatile float predictLeadMs = 20.0f;
-    public volatile boolean forcePortrait = false;
     public volatile int phoneStereoMode = VrEngineNative.STEREO_2D; // Live 3D format for YouTube/Bilibili cast (starts 2D)
     public volatile boolean phoneSwapEyes = false;
     public volatile boolean phoneCrop169 = true; // Auto-strip 16:10 Y700 / 20:9 phone black bars in 3D cast
@@ -595,6 +593,7 @@ public final class VrHostService extends Service {
     private volatile float cf20Hz = 0.0f;
     private volatile String cf20StatusText = "未连接";
     private Cf20BleDriver cf20Driver;
+    private PhoneProjectionSession.Size cf20PressCapture, cf20SeekCapture;
     private long lastCf20ClickMonoMs = 0L;
     private boolean cf20DepthClickActive = false;
     private boolean cf20ConfirmAsPrimary = false;
@@ -608,8 +607,8 @@ public final class VrHostService extends Service {
             if (!cf20SeekClickConsumed || suspendedForImmersive || controlMode != VrEngineNative.CTRL_CF20) {
                 return;
             }
-            if (!cinemaWinVisible && ((hudOverlay != null && !hudOverlay.isCollapsed())
-                    || !(phoneWinVisible && isPhoneLandscape()))) {
+            if (cf20SeekCapture != phoneCapture() || (!cinemaWinVisible &&
+                    ((hudOverlay != null && !hudOverlay.isCollapsed()) || !isPhoneLandscape()))) {
                 cf20SeekClickConsumed = false;
                 return;
             }
@@ -626,6 +625,7 @@ public final class VrHostService extends Service {
     private final boolean[] dof6HomeLongFired = new boolean[2];
     private final boolean[] dof6BackHeld = new boolean[2];
     private final boolean[] dof6BackLongFired = new boolean[2];
+    private final PhoneProjectionSession.Size[] confirmCapture = new PhoneProjectionSession.Size[2];
     private final boolean[] dof6ConfirmHeld = new boolean[2];
     private final boolean[] dof6ConfirmLongFired = new boolean[2];
     private final boolean[] dof6StickHeld = new boolean[2];
@@ -703,7 +703,7 @@ public final class VrHostService extends Service {
                 if (dof6ConfirmHeld[h] && !dof6ConfirmLongFired[h]
                         && !suspendedForImmersive && controlMode == VrEngineNative.CTRL_6DOF_DUAL) {
                     dof6ConfirmLongFired[h] = true;
-                    if (phoneWinVisible) {
+                    if (phoneWinVisible && confirmCapture[h] == phoneCapture()) {
                         VrAccessibilityService acc = VrAccessibilityService.getInstance();
                         if (acc != null) {
                             boolean ok = acc.actionRecents();
@@ -728,7 +728,8 @@ public final class VrHostService extends Service {
         }
     }
 
-    private void handle6DofAuxButtonMainThread(int handSlot, int buttonMask, boolean pressed) {
+    private void handle6DofAuxButtonMainThread(int handSlot, int buttonMask, boolean pressed,
+                                                PhoneProjectionSession.Size capture) {
         if (handSlot < 0 || handSlot > 1) return;
         if (suspendedForImmersive || controlMode != VrEngineNative.CTRL_6DOF_DUAL) {
             if (!pressed) clear6DofShortcutTimers();
@@ -804,6 +805,7 @@ public final class VrHostService extends Service {
         }
         if (buttonMask == PulsarPoseClient.CTRL_BTN_CONFIRM) {
             if (pressed) {
+                confirmCapture[handSlot] = capture;
                 dof6ConfirmHeld[handSlot] = true;
                 dof6ConfirmLongFired[handSlot] = false;
                 mainHandler.removeCallbacks(dof6ConfirmLongRunnables[handSlot]);
@@ -815,6 +817,7 @@ public final class VrHostService extends Service {
                 dof6ConfirmLongFired[handSlot] = false;
                 mainHandler.removeCallbacks(dof6ConfirmLongRunnables[handSlot]);
                 if (wasHeld && !fired) {
+                    if (confirmCapture[handSlot] != phoneCapture()) return;
                     if (cinemaWinVisible && (hudOverlay == null || hudOverlay.isCollapsed())) {
                         boolean p = cinemaPlayer.togglePlayPause();
                         DebugLogger.logf("6DOF", "hand=%d CONFIRM_SHORT -> cinema play=%s", handSlot, p);
@@ -915,9 +918,7 @@ public final class VrHostService extends Service {
             if (suspendedForImmersive) return;
             if (DebugLogger.isEnabled()) logDisplayModeChange("CHANGED", displayId);
             if (displayId == Display.DEFAULT_DISPLAY) {
-                if (captureFullDisplay && phoneVirtualDisplay != null) {
-                    resizePhoneVirtualDisplayIfNeeded(defaultPhoneCaptureSpec());
-                }
+                phoneProjection.onDisplayChanged();
             } else if (presentation != null && presentation.getDisplay().getDisplayId() == displayId) {
                 Display d = displayManager != null ? displayManager.getDisplay(displayId) : null;
                 if (d != null) {
@@ -945,6 +946,7 @@ public final class VrHostService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        phoneProjection = new PhoneProjectionSession(this, mainHandler);
         instance = this;
         DebugLogger.installCrashHandler(this);
         HomePrefs.applyToService(HomePrefs.load(this), this);
@@ -971,6 +973,8 @@ public final class VrHostService extends Service {
         init6DofShortcutRunnables();
         pulsarClient = new PulsarPoseClient();
         pulsarClient.setInputListener(new PulsarPoseClient.InputListener() {
+            private final PhoneProjectionSession.Size[] triggerCapture = new PhoneProjectionSession.Size[2];
+            private final PhoneProjectionSession.Size[] pinchCapture = new PhoneProjectionSession.Size[2];
             private final long[] lastTapClickMonoMs = new long[2];
 
             private void postHandAction(Runnable action) {
@@ -987,6 +991,9 @@ public final class VrHostService extends Service {
             @Override public void onControllerButtonState(int handSlot, boolean pressed, int rawButtons) {
                 if (suspendedForImmersive || controlMode != VrEngineNative.CTRL_6DOF_DUAL) return;
                 long monoMs = System.nanoTime() / 1_000_000L;
+                if (handSlot < 0 || handSlot > 1) return;
+                if (pressed) triggerCapture[handSlot] = phoneCapture();
+                PhoneProjectionSession.Size capture = triggerCapture[handSlot];
                 float[] r = VrEngineNative.handleControllerButton(handSlot, pressed);
                 flushNativeInteractionTraces();
                 int outcome   = (r != null && r.length >= 11) ? Math.round(r[0]) : VrEngineNative.CLICK_EMPTY;
@@ -1021,6 +1028,7 @@ public final class VrHostService extends Service {
                     return;
                 }
                 if (outcome == VrEngineNative.CLICK_OK && slot >= 0 && handSlot >= 0 && handSlot < 2) {
+                    if (slot == VrEngineNative.SLOT_PHONE_APP && capture != phoneCapture()) return;
                     // Ignore brief taps on external handles (4-corner arcs or top/bottom drag bars)
                     if ((slot == VrEngineNative.SLOT_PHONE_APP || slot == VrEngineNative.SLOT_CINEMA_3D)
                             && (isOutsideScreenUv(pressU, pressV) || isOutsideScreenUv(u, v))) {
@@ -1032,12 +1040,15 @@ public final class VrHostService extends Service {
                         if (dragDist >= 0.035) {
                             if (monoMs - lastTapClickMonoMs[handSlot] <= 120L) return;
                             lastTapClickMonoMs[handSlot] = monoMs;
-                            float[] p0 = mapPhoneWindowUv(pressU, pressV);
-                            float[] p1 = mapPhoneWindowUv(u, v);
+                            PhoneDisplayGeometry geometry = phoneInput();
+                            if (geometry == null) return;
+                            float[] p0 = mapPhoneWindowUv(geometry, pressU, pressV);
+                            float[] p1 = mapPhoneWindowUv(geometry, u, v);
                             long swipeDur = Math.max(110L, Math.min(600L, holdMs > 0L ? holdMs : 220L));
                             int session = activeId;
                             postHandAction(() -> {
                                 if (session != activeId || suspendedForImmersive || controlMode != VrEngineNative.CTRL_6DOF_DUAL) return;
+                                if (capture == null || capture != phoneCapture()) return;
                                 VrAccessibilityService acc = VrAccessibilityService.getInstance();
                                 if (acc != null) {
                                     boolean ok = acc.swipeNormalized(p0[0], p0[1], p1[0], p1[1], swipeDur);
@@ -1057,6 +1068,7 @@ public final class VrHostService extends Service {
                         int session=activeId;
                         postHandAction(() -> {
                             if(session!=activeId||suspendedForImmersive||controlMode!=VrEngineNative.CTRL_6DOF_DUAL)return;
+                            if (slot == VrEngineNative.SLOT_PHONE_APP && capture != phoneCapture()) return;
                             dispatchClickAt(handSlot, slot, u, v, rawButtons, visSlot, visU, visV, monoMs, "6DOF_BTN");
                         });
                     } else {
@@ -1069,9 +1081,10 @@ public final class VrHostService extends Service {
             @Override public void onControllerAuxButtonState(int handSlot, int buttonMask, boolean pressed) {
                 if (suspendedForImmersive || controlMode != VrEngineNative.CTRL_6DOF_DUAL) return;
                 int session = activeId;
+                PhoneProjectionSession.Size capture = phoneCapture();
                 postHandAction(() -> {
                     if (session != activeId) return;
-                    handle6DofAuxButtonMainThread(handSlot, buttonMask, pressed);
+                    handle6DofAuxButtonMainThread(handSlot, buttonMask, pressed, capture);
                 });
             }
 
@@ -1100,9 +1113,11 @@ public final class VrHostService extends Service {
             @Override public void onControllerStickSwipe(boolean next) {
                 if (suspendedForImmersive || controlMode != VrEngineNative.CTRL_6DOF_DUAL) return;
                 int session = activeId;
+                PhoneProjectionSession.Size capture = phoneCapture();
                 postHandAction(() -> {
+                    if (capture != phoneCapture()) return;
                     if (session != activeId || suspendedForImmersive || controlMode != VrEngineNative.CTRL_6DOF_DUAL) return;
-                    if (!phoneWinVisible || (hudOverlay != null && !hudOverlay.isCollapsed())) return;
+                    if (phoneInput() == null || (hudOverlay != null && !hudOverlay.isCollapsed())) return;
                     VrAccessibilityService acc = VrAccessibilityService.getInstance();
                     if (acc != null) acc.swipeFeedNext(next);
                 });
@@ -1111,7 +1126,9 @@ public final class VrHostService extends Service {
             @Override public void onControllerStickHorizontal(int handSlot, boolean right) {
                 if (suspendedForImmersive || controlMode != VrEngineNative.CTRL_6DOF_DUAL) return;
                 int session=activeId;
+                PhoneProjectionSession.Size capture = phoneCapture();
                 postHandAction(() -> {
+                    if (capture != phoneCapture()) return;
                     if(session!=activeId||suspendedForImmersive||controlMode!=VrEngineNative.CTRL_6DOF_DUAL)return;
                     boolean hudHovered = false;
                     if (hudVisible && hudOverlay != null && !hudOverlay.isCollapsed()) {
@@ -1120,7 +1137,7 @@ public final class VrHostService extends Service {
                     }
                     if (cinemaWinVisible) {
                         if (!hudHovered) seekVideoHorizontal(right);
-                    } else if (phoneWinVisible && (hudOverlay == null || hudOverlay.isCollapsed())) {
+                    } else if (phoneInput() != null && (hudOverlay == null || hudOverlay.isCollapsed())) {
                         if (isPhoneLandscape()) {
                             seekVideoHorizontal(right);
                         } else {
@@ -1138,6 +1155,9 @@ public final class VrHostService extends Service {
             @Override public void onGesturePinchState(int handSlot, boolean pressed) {
                 if (suspendedForImmersive || controlMode != VrEngineNative.CTRL_GESTURE) return;
                 long monoMs = System.nanoTime() / 1_000_000L;
+                if (handSlot < 0 || handSlot > 1) return;
+                if (pressed) pinchCapture[handSlot] = phoneCapture();
+                PhoneProjectionSession.Size capture = pinchCapture[handSlot];
                 float[] r = VrEngineNative.handleGesturePinch(handSlot, pressed);
                 int outcome   = (r != null && r.length >= 11) ? Math.round(r[0]) : VrEngineNative.CLICK_EMPTY;
                 int slot      = (r != null && r.length >= 11) ? Math.round(r[1]) : -1;
@@ -1177,13 +1197,16 @@ public final class VrHostService extends Service {
                 }
 
                 if (slot == VrEngineNative.SLOT_PHONE_APP) {
+                    if (capture != phoneCapture()) return;
                     boolean swipe = Math.hypot(u - pressU, v - pressV) >= 0.035;
                     int longPressMs = android.view.ViewConfiguration.getLongPressTimeout();
                     if (swipe || holdMs >= longPressMs) {
                         postHandAction(() -> {
-                            if (controlMode != VrEngineNative.CTRL_GESTURE || panelChart || mediaProjection == null) return;
-                            float[] start = mapPhoneWindowUv(pressU, pressV);
-                            float[] end = swipe ? mapPhoneWindowUv(u, v) : start;
+                            PhoneDisplayGeometry geometry = phoneInput();
+                            if (controlMode != VrEngineNative.CTRL_GESTURE || panelChart
+                                    || geometry == null || capture != phoneCapture()) return;
+                            float[] start = mapPhoneWindowUv(geometry, pressU, pressV);
+                            float[] end = swipe ? mapPhoneWindowUv(geometry, u, v) : start;
                             long duration = swipe ? Math.max(110L, Math.min(600L, holdMs)) : longPressMs + 100L;
                             VrAccessibilityService acc = VrAccessibilityService.getInstance();
                             if (acc != null) {
@@ -1198,6 +1221,7 @@ public final class VrHostService extends Service {
                     }
                 }
                 postHandAction(() -> {
+                    if (slot == VrEngineNative.SLOT_PHONE_APP && capture != phoneCapture()) return;
                     if (controlMode == VrEngineNative.CTRL_GESTURE)
                         dispatchClickAt(handSlot, slot, u, v, 0, visSlot, visU, visV, monoMs, "GESTURE_PINCH");
                 });
@@ -1834,6 +1858,7 @@ public final class VrHostService extends Service {
         clear6DofShortcutTimers();
         pulsarClient.block();
         rendering=false;
+        detachPhoneOutput();
         Thread render=renderThread,hud=hudThread;
         if(hud!=null)hud.interrupt();
         try{
@@ -1987,46 +2012,26 @@ public final class VrHostService extends Service {
         return u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f;
     }
 
-    // The two eyes share the same framing. A pointer targets their midpoint.
-    private static float depthSourceCoord(float uv, float inset) {
-        return inset + uv * (1f - 2f * inset);
+    // Keep the binding from press through release and any queued main-thread dispatch.
+    private PhoneProjectionSession.Size phoneCapture() {
+        PhoneProjectionSession.Size size = appliedPhoneSize;
+        return phoneWinVisible && phoneProjection.ready(size) ? size : null;
     }
 
-    private float[] mapPhoneWindowUv(float u, float v) {
-        int sm = phoneStereoMode;
-        boolean swap = phoneSwapEyes;
-        int effEye = swap ? 1 : 0;
-        float su = u, sv = v;
-        if (sm == VrEngineNative.STEREO_2D) {
-            float inset = VrEngineNative.getDepthInset(VrEngineNative.SLOT_PHONE_APP);
-            su = depthSourceCoord(u, inset);
-            sv = depthSourceCoord(v, inset);
-        }
-        int[] trim = phoneTrim.edges(sm);
-        if (VrEngineNative.projectionOf(sm) == VrEngineNative.PROJ_FLAT) {
-            if (videoFlipH) su = 1f-su;
-            if (videoFlipV) sv = 1f-sv;
-            for (int i=0; i<(videoRotateQ & 3); i++) {
-                float oldU = su;
-                su = sv;
-                sv = 1f-oldU;
-            }
-        }
-        su = trim[0]*.001f + su*VideoTrim.width(trim);
-        sv = trim[1]*.001f + sv*VideoTrim.height(trim);
-        if (VrEngineNative.layoutOf(sm) == VrEngineNative.LAYOUT_SBS) {
-            su = su * 0.5f + (effEye == 1 ? 0.5f : 0.0f);
-        } else if (VrEngineNative.layoutOf(sm) == VrEngineNative.LAYOUT_OU) {
-            sv = sv * 0.5f + (effEye == 1 ? 0.5f : 0.0f);
-        }
-        float mappedU = Math.max(0f, Math.min(1f, phoneCropOffX + su * phoneCropScaleX));
-        float mappedV = Math.max(0f, Math.min(1f, phoneCropOffY + sv * phoneCropScaleY));
-        return new float[]{mappedU, mappedV};
+    private PhoneDisplayGeometry phoneInput() {
+        return phoneCapture() != null ? phoneGeometry : null;
+    }
+
+    private static float[] mapPhoneWindowUv(PhoneDisplayGeometry geometry, float u, float v) {
+        float inset = geometry.mode == VrEngineNative.STEREO_2D
+                ? VrEngineNative.getDepthInset(VrEngineNative.SLOT_PHONE_APP) : 0f;
+        return geometry.map(u, v, inset);
     }
 
     private void dispatchCf20Primary(boolean pressed) {
         if (suspendedForImmersive || controlMode != VrEngineNative.CTRL_CF20) return;
         long monoMs = System.nanoTime() / 1_000_000L;
+        if (pressed) cf20PressCapture = phoneCapture();
         float[] r = VrEngineNative.handleCf20Button(pressed);
         if (pressed) return;
         int outcome   = (r != null && r.length >= 11) ? Math.round(r[0]) : VrEngineNative.CLICK_EMPTY;
@@ -2053,14 +2058,17 @@ public final class VrHostService extends Service {
             return;
         }
 
+        if (slot == VrEngineNative.SLOT_PHONE_APP && cf20PressCapture != phoneCapture()) return;
         // CF20 ray drag/swipe on the projected phone screen
         if (slot == VrEngineNative.SLOT_PHONE_APP && pressSlot == VrEngineNative.SLOT_PHONE_APP) {
             double dragDist = Math.hypot(u - pressU, v - pressV);
             if (dragDist >= 0.035) {
                 if (monoMs - lastCf20ClickMonoMs <= 120L) return;
                 lastCf20ClickMonoMs = monoMs;
-                float[] p0 = mapPhoneWindowUv(pressU, pressV);
-                float[] p1 = mapPhoneWindowUv(u, v);
+                PhoneDisplayGeometry geometry = phoneInput();
+                if (geometry == null) return;
+                float[] p0 = mapPhoneWindowUv(geometry, pressU, pressV);
+                float[] p1 = mapPhoneWindowUv(geometry, u, v);
                 long swipeDur = Math.max(110L, Math.min(600L, holdMs > 0L ? holdMs : 220L));
                 VrAccessibilityService acc = VrAccessibilityService.getInstance();
                 if (acc != null) {
@@ -2085,7 +2093,7 @@ public final class VrHostService extends Service {
         if (cinemaWinVisible) {
             cinemaPlayer.seekDeltaMs(forward ? 5000 : -5000);
             if (hudOverlay != null) hudOverlay.showToast(forward ? "快进 5 秒" : "快退 5 秒");
-        } else if (phoneWinVisible) {
+        } else if (phoneInput() != null) {
             VrAccessibilityService acc = VrAccessibilityService.getInstance();
             if (acc != null) {
                 acc.swipeSeekHorizontal(forward);
@@ -2143,11 +2151,12 @@ public final class VrHostService extends Service {
                         }
                         boolean allowSeek = cinemaWinVisible
                             ? !hudHovered
-                            : (phoneWinVisible && isPhoneLandscape() && (hudOverlay == null || hudOverlay.isCollapsed()));
+                            : (phoneCapture() != null && isPhoneLandscape() && (hudOverlay == null || hudOverlay.isCollapsed()));
                         boolean isLeftRight = touched
                             && (tx < 100 || tx > 156)
                             && Math.abs(tx - 128) >= Math.abs(ty - 128);
                         if (allowSeek && isLeftRight) {
+                            cf20SeekCapture = phoneCapture();
                             cf20SeekClickConsumed = true;
                             cf20SeekForward = (tx > 128);
                             seekVideoHorizontal(cf20SeekForward);
@@ -2240,12 +2249,12 @@ public final class VrHostService extends Service {
             private static final long CF20_SWIPE_MIN_INTERVAL_MS = 260L;
             private long lastCf20SwipeUptimeMs = 0L;
 
-            private float[] resolveCf20ScrollAnchor() {
+            private float[] resolveCf20ScrollAnchor(PhoneDisplayGeometry geometry) {
                 float[] hov = VrEngineNative.getWindowHoveredHit(VrEngineNative.SLOT_PHONE_APP);
                 if (hov != null && hov.length >= 3 && hov[0] > 0.5f
                         && hov[1] >= 0.08f && hov[1] <= 0.92f
                         && hov[2] >= 0.10f && hov[2] <= 0.90f) {
-                    float[] mapped = mapPhoneWindowUv(hov[1], hov[2]);
+                    float[] mapped = mapPhoneWindowUv(geometry, hov[1], hov[2]);
                     return new float[]{
                         Math.max(0.22f, Math.min(0.78f, mapped[0])),
                         Math.max(0.22f, Math.min(0.78f, mapped[1]))
@@ -2254,7 +2263,14 @@ public final class VrHostService extends Service {
                 return new float[]{0.50f, 0.50f};
             }
 
+            private PhoneProjectionSession.Size touchCapture;
+
+            @Override public void onTouchStart() {
+                touchCapture = phoneCapture();
+            }
+
             @Override public void onTouchSwipe(int dx, int dy) {
+                if (touchCapture == null || touchCapture != phoneCapture()) return;
                 if (suspendedForImmersive || controlMode != VrEngineNative.CTRL_CF20 || !phoneWinVisible) return;
                 VrAccessibilityService acc = VrAccessibilityService.getInstance();
                 if (acc == null) return;
@@ -2262,7 +2278,9 @@ public final class VrHostService extends Service {
                 if (nowMs - lastCf20SwipeUptimeMs < CF20_SWIPE_MIN_INTERVAL_MS) return;
                 lastCf20SwipeUptimeMs = nowMs;
 
-                float[] anchor = resolveCf20ScrollAnchor();
+                PhoneDisplayGeometry geometry = phoneInput();
+                if (geometry == null) return;
+                float[] anchor = resolveCf20ScrollAnchor(geometry);
                 boolean horizontal = Math.abs(dx) >= Math.abs(dy);
                 if (!horizontal) {
                     float u = anchor[0];
@@ -2294,29 +2312,32 @@ public final class VrHostService extends Service {
     public boolean isPhoneWindowVisible() { return phoneWinVisible; }
 
     public void togglePhoneWindowVisible() {
-        phoneWinVisible = !phoneWinVisible;
-        if (phoneWinVisible) hideCinemaForPhoneCast();
+        if (phoneWinVisible) {
+            phoneWinVisible = false;
+            try {
+                phoneProjection.setHidden(true);
+            } catch (RuntimeException error) {
+                failPhoneProjection(error);
+                return;
+            }
+        } else {
+            showPhoneWindow();
+        }
         settingsVersion++;
         markHudDirty();
         if (hudOverlay != null) hudOverlay.showToast(phoneWinVisible ? "已显示投屏窗口" : "已隐藏投屏窗口");
         notifyStatus();
     }
 
-    public void setForcePortraitUser(boolean portrait) {
-        forcePortrait = portrait;
-        saveSettings();
-        if (hudOverlay != null) hudOverlay.showToast(portrait ? "画面比例：强制 9:16 竖屏" : "画面比例：自适应");
-    }
-
     public boolean isPerfMonitorEnabled() { return perfMonitorEnabled; }
 
     public void togglePerfMonitor() {
-        perfMonitorEnabled = !perfMonitorEnabled;
-        if (perfMonitorEnabled) {
-            lastPerfSampleMs = System.currentTimeMillis();
-            try { VrEngineNative.consumePerfMonitorStats(); } catch (Throwable ignored) {}
+        boolean enable = !perfMonitorEnabled;
+        if (enable) {
+            resetPerfSample();
             if (perfOverlay != null) perfOverlay.resetHistory();
         }
+        perfMonitorEnabled = enable;
         settingsVersion++;
         markHudDirty();
         if (hudOverlay != null) {
@@ -2415,7 +2436,7 @@ public final class VrHostService extends Service {
 
     public void setPhoneStereoMode(int mode) {
         phoneProbe = null;
-        hideCinemaForPhoneCast();
+        showPhoneWindow();
         changePhoneMode(Math.max(0, Math.min(VrEngineNative.STEREO_MAX, mode)));
         if (VrEngineNative.projectionOf(mode) == VrEngineNative.PROJ_180
                 || mode == VrEngineNative.STEREO_FULL_SBS) {
@@ -2423,7 +2444,6 @@ public final class VrHostService extends Service {
         } else {
             vr180Top = 0;
         }
-        phoneWinVisible = true;
         settingsVersion++;
         markHudDirty();
     }
@@ -2431,7 +2451,7 @@ public final class VrHostService extends Service {
     private void changePhoneMode(int mode) {
         boolean changed = HomePrefs.panoramic(phoneStereoMode) != HomePrefs.panoramic(mode);
         phoneStereoMode = mode;
-        if (changed) HomePrefs.restoreDisplay(this, false);
+        if (changed && !cinemaWinVisible) HomePrefs.restoreDisplay(this, false);
     }
 
     public void setCinemaStereoMode(int mode) {
@@ -2448,8 +2468,9 @@ public final class VrHostService extends Service {
     }
 
     private int sizedMode(boolean phone, int projection, int layout) {
-        int w = phone ? projW : cinemaPlayer.getVideoWidth();
-        int h = phone ? projH : cinemaPlayer.getVideoHeight();
+        PhoneProjectionSession.Size size = phoneProjection.size();
+        int w = phone ? size.width : cinemaPlayer.getVideoWidth();
+        int h = phone ? size.height : cinemaPlayer.getVideoHeight();
         return VrEngineNative.combineStereoMode(projection, layout, StereoLayout.fullSize(layout, w, h));
     }
 
@@ -2482,7 +2503,8 @@ public final class VrHostService extends Service {
     private void inspectFrame(boolean phone, LayoutProbe request, int slot) {
         if (request == null || !winHasFrame[slot]) return;
         // Don't classify our own settings panel when the user switches modes from the tablet.
-        if (phone && MainActivity.controlsVisible) return;
+        PhoneProjectionSession.Size capture = phone ? phoneProjection.size() : null;
+        if (phone && (MainActivity.controlsVisible || !phoneProjection.ready(capture))) return;
         long now = SystemClock.uptimeMillis();
         if (now < request.nextSampleMs) return;
         byte[] pixels = VrEngineNative.readStereoProbe(slot);
@@ -2494,6 +2516,10 @@ public final class VrHostService extends Service {
         request.nextSampleMs = Long.MAX_VALUE;
         mainHandler.post(() -> {
             if (request != (phone ? phoneProbe : cinemaProbe)) return;
+            if (phone && !phoneProjection.ready(capture)) {
+                phoneProbe = new LayoutProbe(request.detectLayout);
+                return;
+            }
             if (phone) phoneProbe = null;
             else cinemaProbe = null;
             if (sample == null) {
@@ -2826,9 +2852,14 @@ public final class VrHostService extends Service {
         phoneWinVisible = false;
     }
 
-    public void switchToPhoneScreen() {
-        hideCinemaForPhoneCast();
-        phoneWinVisible = true;
+    private void showPhoneWindow() {
+        phoneProjection.setHidden(false);
+        if (!phoneSwitchPending) hideCinemaForPhoneCast();
+        if (!cinemaWinVisible) phoneWinVisible = true;
+    }
+
+    private void switchToPhoneScreen() {
+        showPhoneWindow();
         settingsVersion++;
         markHudDirty();
     }
@@ -2864,6 +2895,7 @@ public final class VrHostService extends Service {
             + "\n操控: " + ctrlStr
             + "\n追踪: " + pulsarStr
             + imuLine
+            + (isPhoneCapturing() ? "\n投屏: " + phoneProjection.state().label : "")
             + (extraInfo.isEmpty() ? "" : "\n状态: " + extraInfo)
             + "\n无障碍手势: " + (VrAccessibilityService.isConnected() ? "已启用" : "未启用（用于射线点按/刷抖音）");
     }
@@ -2904,14 +2936,13 @@ public final class VrHostService extends Service {
 
     public Display findExternalDisplay() {
         if (displayManager == null) return null;
-        int virtualId = (phoneVirtualDisplay != null && phoneVirtualDisplay.getDisplay() != null)
-            ? phoneVirtualDisplay.getDisplay().getDisplayId() : Display.INVALID_DISPLAY;
+        int virtualId = phoneProjection.displayId();
         Display[] pres = displayManager.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION);
         if (pres != null) {
             for (Display d : pres) {
                 if (d != null && d.getDisplayId() != Display.DEFAULT_DISPLAY
                         && d.getDisplayId() != virtualId
-                        && !"PulsarHomePhoneScreen".equals(d.getName())) {
+                        && !PhoneProjectionSession.DISPLAY_NAME.equals(d.getName())) {
                     return d;
                 }
             }
@@ -2919,7 +2950,7 @@ public final class VrHostService extends Service {
         for (Display d : displayManager.getDisplays()) {
             if (d != null && d.getDisplayId() != Display.DEFAULT_DISPLAY
                     && d.getDisplayId() != virtualId
-                    && !"PulsarHomePhoneScreen".equals(d.getName())) {
+                    && !PhoneProjectionSession.DISPLAY_NAME.equals(d.getName())) {
                 return d;
             }
         }
@@ -3180,6 +3211,28 @@ public final class VrHostService extends Service {
         return best;
     }
 
+    private void externalSurfaceChanged(SurfaceHolder holder, int width, int height, Display display) {
+        externalHolder = holder;
+        if (renderDisplay == null || renderDisplay.getDisplayId() != Display.DEFAULT_DISPLAY) {
+            attachRenderSurface(holder.getSurface(), width, height, display);
+        }
+    }
+
+    private void externalSurfaceDestroyed(SurfaceHolder holder) {
+        if (externalHolder == holder) externalHolder = null;
+        if (renderSurface == holder.getSurface()) detachRenderSurface();
+    }
+
+    void endPreview(Surface preview) {
+        if (renderSurface != preview) return;
+        detachRenderSurface();
+        if (presentation != null && externalHolder != null && externalHolder.getSurface().isValid()
+                && presentation.getDisplay().isValid()) {
+            android.graphics.Rect frame = externalHolder.getSurfaceFrame();
+            attachRenderSurface(externalHolder.getSurface(), frame.width(), frame.height(), presentation.getDisplay());
+        }
+    }
+
     /** Attach either Presentation surface or phone preview SurfaceView. */
     public synchronized void attachRenderSurface(Surface surface, int w, int h, Display display) {
         if(suspendedForImmersive)return;
@@ -3194,7 +3247,7 @@ public final class VrHostService extends Service {
         startRenderLoop();
     }
 
-    public synchronized void detachRenderSurface() {
+    private synchronized void detachRenderSurface() {
         stopRenderLoop();
         renderSurface = null;
         renderDisplay = null;
@@ -3222,25 +3275,29 @@ public final class VrHostService extends Service {
     }
 
     private void startRenderLoop() {
-        if (renderSurface == null) return;
+        if (renderSurface == null || renderThread != null || suspendedForImmersive) return;
+        phoneProjection.onDisplayChanged();
         rendering = true;
-        renderThread = new Thread(() -> {
+        final Surface surface = renderSurface;
+        final Display display = renderDisplay;
+        final int width = renderW, height = renderH;
+        Runnable render = () -> {
             try {
                 VrEngineNative.setDepthCacheDir(getCacheDir().getAbsolutePath());
             } catch (Throwable ignored) {}
-            if (!VrEngineNative.initSurface(renderSurface, renderW, renderH, getAssets())) {
+            if (!VrEngineNative.initSurface(surface, width, height, getAssets())) {
                 extraInfo = "EGL 初始化失败";
-                DebugLogger.logf("EGL", "initSurface FAILED (%dx%d)", renderW, renderH);
+                DebugLogger.logf("EGL", "initSurface FAILED (%dx%d)", width, height);
                 notifyStatus();
                 return;
             }
-            DebugLogger.logf("EGL", "initSurface OK (%dx%d target=%.1fHz)", renderW, renderH, targetRefreshHz);
+            DebugLogger.logf("EGL", "initSurface OK (%dx%d target=%.1fHz)", width, height, targetRefreshHz);
             HomePrefs.restoreWindowTransforms(VrHostService.this);
             // Center initial view straight ahead on startup while keeping saved screen size & distance.
             VrEngineNative.recenter(false);
             // Create SurfaceTexture + Surface for active SpatialWindow slots on GL thread
             for (int i = 0; i < VrEngineNative.MAX_WINDOWS; i++) {
-                if (i != VrEngineNative.SLOT_PHONE_APP && i != VrEngineNative.SLOT_CINEMA_3D
+                if (i != VrEngineNative.SLOT_CINEMA_3D
                         && i != VrEngineNative.SLOT_SUBTITLE && i != VrEngineNative.SLOT_HUD
                         && i != VrEngineNative.SLOT_PERF) {
                     continue;
@@ -3266,12 +3323,14 @@ public final class VrHostService extends Service {
             subtitleOverlay.attachSurface(winSurfaces[VrEngineNative.SLOT_SUBTITLE]);
             if (perfOverlay == null) perfOverlay = new VrPerfOverlay(VrHostService.this);
             perfOverlay.attachSurface(winSurfaces[VrEngineNative.SLOT_PERF]);
+            if (perfMonitorEnabled) resetPerfSample();
             if (hudOverlay != null) {
                 hudOverlay.attachSurface(winSurfaces[VrEngineNative.SLOT_HUD]);
                 // Run HUD Canvas redraws & standalone 3DoF Screen Gaze Dwell on an independent 30Hz worker thread
                 // so the 90Hz GL thread NEVER stalls!
                 hudThread = new Thread(() -> {
                     int dwellSlot = -1;
+                    PhoneProjectionSession.Size dwellCapture = null;
                     float dwellU = 0.5f, dwellV = 0.5f;
                     long dwellStartMs = 0L;
                     boolean dwellFired = false;
@@ -3299,6 +3358,7 @@ public final class VrHostService extends Service {
                             }
                             // Standalone 3DoF Screen Gaze Dwell Click (1s hold on Phone / Cinema screen)
                             if (isGazeActive()) {
+                                PhoneProjectionSession.Size capture = phoneCapture();
                                 float[] gHit = VrEngineNative.getHoveredHit();
                                 int gSlot = (gHit != null && gHit.length >= 3) ? (int) gHit[0] : -1;
                                 float gu = (gHit != null && gHit.length >= 3) ? gHit[1] : 0.5f;
@@ -3307,7 +3367,9 @@ public final class VrHostService extends Service {
                                         || gSlot == VrEngineNative.SLOT_CINEMA_3D) {
                                     long nowMs = System.currentTimeMillis();
                                     double dist = Math.hypot(gu - dwellU, gv - dwellV);
-                                    if (gSlot != dwellSlot || dist > 0.045) {
+                                    if (gSlot != dwellSlot || dist > 0.045
+                                            || (gSlot == VrEngineNative.SLOT_PHONE_APP && capture != dwellCapture)) {
+                                        dwellCapture = capture;
                                         dwellSlot = gSlot;
                                         dwellU = gu;
                                         dwellV = gv;
@@ -3318,8 +3380,10 @@ public final class VrHostService extends Service {
                                         final int fSlot = gSlot;
                                         final float fu = gu, fv = gv;
                                         final long fMono = System.nanoTime() / 1_000_000L;
-                                        mainHandler.post(() -> dispatchClickAt(
-                                            -1, fSlot, fu, fv, 0, fSlot, fu, fv, fMono, "GAZE_DWELL"));
+                                        mainHandler.post(() -> {
+                                            if (fSlot == VrEngineNative.SLOT_PHONE_APP && capture != phoneCapture()) return;
+                                            dispatchClickAt(-1, fSlot, fu, fv, 0, fSlot, fu, fv, fMono, "GAZE_DWELL");
+                                        });
                                     }
                                 } else {
                                     dwellSlot = -1;
@@ -3342,21 +3406,15 @@ public final class VrHostService extends Service {
                 hudThread.start();
             }
             // Hint exact CV10 refresh rate directly on the Presentation Surface (Android 12+)
-            if (Build.VERSION.SDK_INT >= 31 && renderSurface != null) {
+            if (Build.VERSION.SDK_INT >= 31 && rendering) {
                 try {
-                    renderSurface.setFrameRate(targetRefreshHz,
+                    surface.setFrameRate(targetRefreshHz,
                         Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
                         Surface.CHANGE_FRAME_RATE_ALWAYS);
                 } catch (Throwable t) {
                     DebugLogger.logf("DISPLAY", "setFrameRate(%.1f) failed: %s", targetRefreshHz, t.toString());
                 }
             }
-            // Re-attach active VirtualDisplay to the newly created SurfaceTexture/Surface
-            // (handles external display replug or preview toggle without leaving VirtualDisplay on a dead Surface!)
-            if (mediaProjection != null) {
-                mainHandler.post(this::reattachPhoneVirtualDisplaySurface);
-            }
-
             cfgSyncedOnce = false;
             trimSlot = -1;
             theaterBlend = (phoneTheaterMode && phoneWinVisible && !cinemaWinVisible) ? 1f : 0f;
@@ -3380,7 +3438,12 @@ public final class VrHostService extends Service {
                 float dt = Math.max(0.001f, Math.min(0.05f, (nowNs - prevNs) * 1e-9f));
                 prevNs = nowNs;
 
-                // Update any fresh frames from MediaProjection / Cinema / PC Desktop / VR HUD (zero-copy OES)
+                // Phone queues are scoped to one authorization, orientation and GL surface.
+                if (phoneProjection.updateFrame(mat) && perfMonitorEnabled && phoneWinVisible) {
+                    winFrameTicks.incrementAndGet(VrEngineNative.SLOT_PHONE_APP);
+                }
+                winHasFrame[VrEngineNative.SLOT_PHONE_APP] = phoneProjection.state() == PhoneProjectionSession.State.READY;
+                // Update fresh cinema and overlay frames (zero-copy OES).
                 for (int i = 0; i < VrEngineNative.MAX_WINDOWS; i++) {
                     if (winDirty[i] && winTextures[i] != null) {
                         winDirty[i] = false;
@@ -3388,7 +3451,9 @@ public final class VrHostService extends Service {
                             winTextures[i].updateTexImage();
                             winTextures[i].getTransformMatrix(mat);
                             winHasFrame[i] = true;
-                            winFrameTicks.incrementAndGet(i);
+                            if (perfMonitorEnabled && cinemaWinVisible && i == VrEngineNative.SLOT_CINEMA_3D) {
+                                winFrameTicks.incrementAndGet(i);
+                            }
                             int transfer = Build.VERSION.SDK_INT >= 33
                                 ? android.hardware.DataSpace.getTransfer(winTextures[i].getDataSpace()) : 0;
                             boolean hdr = transfer == android.hardware.DataSpace.TRANSFER_ST2084
@@ -3409,11 +3474,10 @@ public final class VrHostService extends Service {
                 }
                 if (phoneWinVisible) inspectFrame(true, phoneProbe, VrEngineNative.SLOT_PHONE_APP);
                 if (cinemaWinVisible) inspectFrame(false, cinemaProbe, VrEngineNative.SLOT_CINEMA_3D);
-                applyWindowConfigsIfDirty();
+                applyWindowConfigsIfDirty(display.getDisplayId() != Display.DEFAULT_DISPLAY);
                 inspectBlackBars();
                 Consumer<String> request = samplingRequest.get();
                 if (request != null && samplingRequest.compareAndSet(request, null)) {
-                    Display display = renderDisplay;
                     String info = "显示设备已断开";
                     if (display != null && display.isValid()) {
                         Display.Mode active = display.getMode();
@@ -3422,7 +3486,7 @@ public final class VrHostService extends Service {
                         info = String.format(Locale.ROOT, "%s #%d  %dx%d @ %.2f Hz\n逻辑 %dx%d / Surface %dx%d",
                                 display.getDisplayId() == Display.DEFAULT_DISPLAY ? "预览" : "外屏", display.getDisplayId(),
                                 active.getPhysicalWidth(), active.getPhysicalHeight(), active.getRefreshRate(),
-                                logical.x, logical.y, renderW, renderH);
+                                logical.x, logical.y, width, height);
                     }
                     String report = info + "\n" + VrEngineNative.inspectSampling()
                             + (cinemaWinVisible ? "\n" + cinemaPlayer.getBackendLabel() : "");
@@ -3493,7 +3557,7 @@ public final class VrHostService extends Service {
                             "loopFps=%.1f surf=%dx%d d0=%.1fHz dExt=%.1fHz track=%d pulsar=%s(fix=%d head=%dHz udp=%d/s seq=%d gaps=%d headGapMs=%d/%d/%d) "
                             + "frameMs=%.2f/%.2f/%.2f swapMs=%.2f/%.2f/%.2f swapErr=%d reuseMax=%d headUpd=%d h1=%d h2=%d hov=%d(%.2f,%.2f) fenceMs=%.2f/%.2f/%.2f "
                             + "longF=%d fenceErr=%d/%d atw=%d/%d stepMax=%.1f presMs=%s",
-                            fps, renderW, renderH, hz0, hzExt, VrEngineNative.getTrackingState(),
+                            fps, width, height, hz0, hzExt, VrEngineNative.getTrackingState(),
                             ps != null && ps.connected ? "ON" : "OFF",
                             ps != null && ps.head6Dof ? 1 : 0,
                             ps != null ? ps.hz : 0, ps != null ? ps.packetHz : 0,
@@ -3510,10 +3574,22 @@ public final class VrHostService extends Service {
                 }
             }
 
-            if (hudOverlay != null) hudOverlay.attachSurface(null);
-            if (phoneVirtualDisplay != null) {
-                try { phoneVirtualDisplay.setSurface(null); } catch (Throwable ignored) {}
+            // Never release a Canvas surface while its worker is still drawing.
+            Thread hud = hudThread;
+            if (hud != null) {
+                hud.interrupt();
+                try {
+                    hud.join();
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("等待 HUD 退出被中断", error);
+                }
+                hudThread = null;
             }
+            if (hudOverlay != null) hudOverlay.attachSurface(null);
+            phoneProjection.releaseOutput();
+            appliedPhoneSize = null;
+            phoneGeometry = null;
 
             for (int i = 0; i < VrEngineNative.MAX_WINDOWS; i++) {
                 if (winSurfaces[i] != null) { winSurfaces[i].release(); winSurfaces[i] = null; }
@@ -3522,21 +3598,42 @@ public final class VrHostService extends Service {
             VrEngineNative.releaseSurface();
             depthStatus = 0;
             videoStatus = 0;
+        };
+        renderThread = new Thread(() -> {
+            render.run();
+            Thread finished = Thread.currentThread();
+            mainHandler.post(() -> {
+                if (renderThread != finished) return;
+                renderThread = null;
+                boolean stopped = !rendering;
+                rendering = false;
+                // A surface change may have timed out waiting for this GL context to exit.
+                if (stopped) startRenderLoop();
+            });
         }, "PulsarRenderThread");
         renderThread.start();
     }
 
+    boolean canBindPhoneOutput() {
+        return rendering && !suspendedForImmersive;
+    }
+
     private void stopRenderLoop() {
+        boolean running = rendering;
         rendering = false;
         panelChart = false;
-        if (hudThread != null) {
-            hudThread.interrupt();
-            try { hudThread.join(500); } catch (InterruptedException ignored) {}
-            hudThread = null;
-        }
-        if (renderThread != null) {
-            try { renderThread.join(1000); } catch (InterruptedException ignored) {}
-            renderThread = null;
+        if (running) {
+            detachPhoneOutput();
+            Thread hud = hudThread;
+            if (hud != null) hud.interrupt();
+            try {
+                renderThread.join(1000);
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("等待渲染线程退出被中断", error);
+            }
+            if (!renderThread.isAlive()) renderThread = null;
+            else Log.w(TAG, "等待旧渲染线程完成清理后再绑定新画面");
         }
         Consumer<String> request = samplingRequest.getAndSet(null);
         if (request != null) request.accept("渲染已停止，未取得采样信息");
@@ -3549,7 +3646,7 @@ public final class VrHostService extends Service {
     }
 
     public boolean isPhoneCapturing() {
-        return mediaProjection != null;
+        return phoneProjection.state() != PhoneProjectionSession.State.IDLE;
     }
 
     public void markHudDirty() {
@@ -3566,14 +3663,13 @@ public final class VrHostService extends Service {
         phoneTheaterMode = !phoneTheaterMode;
         String msg;
         if (phoneTheaterMode) {
-            hideCinemaForPhoneCast();
-            phoneWinVisible = true;
+            showPhoneWindow();
             theaterFrameWidth = 56f;
             cinemaDim = 1f;
             theaterArcDeg = 0f;
             placePreset(VrEngineNative.SLOT_PHONE_APP, 1f, 0f, true, false);
             msg = wasInCinema
-                ? "已切换至投屏巨幕（影院已暂停）"
+                ? "已切换至投屏巨幕（影院已停止）"
                 : "已开启投屏巨幕（56m 宽 · 48m 远）";
         } else {
             VrEngineNative.resetWindowScales(VrEngineNative.SLOT_PHONE_APP);
@@ -3591,13 +3687,14 @@ public final class VrHostService extends Service {
     }
 
     private boolean isPhoneLandscape() {
-        return projW >= projH;
+        PhoneProjectionSession.Size size = phoneProjection.size();
+        return size.width >= size.height;
     }
 
     private void syncHudStatus() {
         VrHudOverlay.HudStatus st = hudOverlay.status;
-        st.phoneCapturing = (mediaProjection != null);
-        st.phonePortrait = (projH > projW);
+        st.phoneState = phoneProjection.state();
+        st.phonePortrait = !isPhoneLandscape();
         boolean layoutChanged = st.phoneStereoMode != phoneStereoMode || st.stereoMode != cinemaStereoMode;
         st.phoneStereoMode = phoneStereoMode;
         st.phoneSwapEyes = phoneSwapEyes;
@@ -3744,28 +3841,13 @@ public final class VrHostService extends Service {
     private VrHudOverlay.Actions buildHudActions() {
         return new VrHudOverlay.Actions() {
             @Override public void onTogglePhoneScreen() {
-                if (mediaProjection != null) {
-                    switchToPhoneScreen();
-                    if (phoneTheaterMode) {
-                        hudOverlay.showToast("已切回投屏巨幕");
-                    } else {
-                        hudOverlay.showToast("已切回手机投屏");
-                    }
-                } else if (uiBridge != null) {
-                    mainHandler.post(() -> uiBridge.onRequestPhoneProjection());
-                    hudOverlay.showToast("请在手机端确认投屏授权");
-                } else {
-                    switchToPhoneScreen();
-                    hudOverlay.showToast("请先打开手机端授权投屏");
-                }
+                if (phoneProjection.state() != PhoneProjectionSession.State.HIDDEN) return;
+                switchToPhoneScreen();
+                hudOverlay.showToast(phoneTheaterMode ? "已切回投屏巨幕" : "已切回手机投屏");
             }
             @Override public void onTogglePhoneCapture() {
-                if (mediaProjection != null) {
-                    mainHandler.post(() -> {
-                        stopPhoneProjection();
-                        extraInfo = "已停止手机投屏";
-                        notifyStatus();
-                    });
+                if (isPhoneCapturing()) {
+                    mainHandler.post(VrHostService.this::stopPhoneProjection);
                     hudOverlay.showToast("已停止手机投屏");
                 } else if (uiBridge != null) {
                     mainHandler.post(() -> uiBridge.onRequestPhoneProjection());
@@ -3774,13 +3856,8 @@ public final class VrHostService extends Service {
                     hudOverlay.showToast("请先打开手机端授权投屏");
                 }
             }
-            @Override public void onSetPhonePreset(boolean portrait916) {
-                forcePortrait = portrait916;
-                hideCinemaForPhoneCast();
-                phoneWinVisible = true;
-                saveSettings();
-            }
             @Override public void onPhoneSwipe(boolean up) {
+                if (phoneInput() == null) return;
                 VrAccessibilityService acc = VrAccessibilityService.getInstance();
                 if (acc != null) acc.swipeFeedNext(up);
                 else hudOverlay.showToast("请先开启无障碍手势服务");
@@ -4231,15 +4308,7 @@ public final class VrHostService extends Service {
                 hudOverlay.showToast("已恢复默认空间与光学参数");
             }
             @Override public void onTogglePerfMonitor() {
-                perfMonitorEnabled = !perfMonitorEnabled;
-                if (perfMonitorEnabled) {
-                    lastPerfSampleMs = System.currentTimeMillis();
-                    try { VrEngineNative.consumePerfMonitorStats(); } catch (Throwable ignored) {}
-                    if (perfOverlay != null) perfOverlay.resetHistory();
-                }
-                hudOverlay.showToast(perfMonitorEnabled ? "性能监控已开启（右侧）" : "性能监控层已关闭");
-                markHudDirty();
-                notifyStatus();
+                togglePerfMonitor();
             }
             @Override public void onToggleDebugLogging() {
                 boolean next = !DebugLogger.isEnabled();
@@ -4262,8 +4331,7 @@ public final class VrHostService extends Service {
         };
     }
 
-    private void applyWindowConfigsIfDirty() {
-        boolean isCv10Output = (presentation != null);
+    private void applyWindowConfigsIfDirty(boolean isCv10Output) {
         boolean hudCol = (hudOverlay != null && hudOverlay.isCollapsed());
         float hudMinV = (hudOverlay != null) ? hudOverlay.getActiveMinV() : 0.70f;
         if (hudOverlay != null) {
@@ -4272,7 +4340,15 @@ public final class VrHostService extends Service {
             hudBoundsTmp[0] = 0.0f; hudBoundsTmp[1] = 0.0f; hudBoundsTmp[2] = 1.0f; hudBoundsTmp[3] = 1.0f;
         }
         int[] cinMargins = cinemaTrim.edges(cinemaStereoMode);
-        int[] phoneMargins = phoneTrim.edges(phoneStereoMode);
+        PhoneProjectionSession.Size size = phoneProjection.size();
+        int projW = size.width, projH = size.height;
+        int mode = phoneStereoMode;
+        boolean swap = phoneSwapEyes, crop169 = phoneCrop169;
+        float bars = vr180Top;
+        int viewEye = stereoViewEye, turns = videoRotateQ;
+        float alignX = stereoOffsetX, alignY = stereoOffsetY;
+        boolean flipH = videoFlipH, flipV = videoFlipV;
+        int[] phoneMargins = phoneTrim.edges(mode);
         float cinAspect = computeEffectiveCinemaAspect(cinMargins);
         int cinW = cinemaPlayer.getVideoWidth();
         int cinH = cinemaPlayer.getVideoHeight();
@@ -4282,8 +4358,7 @@ public final class VrHostService extends Service {
         h = 31 * h + Float.floatToIntBits(sharpness);
         h = 31 * h + (localSr ? 1 : 0);
         h = 31 * h + upscaleMode;
-        int direction = renderDisplay != null && renderDisplay.getDisplayId() != Display.DEFAULT_DISPLAY
-                ? subpixel.direction : 0;
+        int direction = isCv10Output ? subpixel.direction : 0;
         h = 31 * h + direction;
         h = 31 * h + (hardwareMipmap ? 1 : 0);
         h = 31 * h + (enableDistortion ? 1 : 0);
@@ -4306,11 +4381,10 @@ public final class VrHostService extends Service {
         h = 31 * h + (hudVisible ? 1 : 0);
         h = 31 * h + projW;
         h = 31 * h + projH;
-        h = 31 * h + phoneStereoMode;
-        h = 31 * h + Float.floatToIntBits(vr180Top);
-        h = 31 * h + (forcePortrait ? 1 : 0);
-        h = 31 * h + (phoneCrop169 ? 1 : 0);
-        h = 31 * h + (phoneSwapEyes ? 1 : 0);
+        h = 31 * h + mode;
+        h = 31 * h + Float.floatToIntBits(bars);
+        h = 31 * h + (crop169 ? 1 : 0);
+        h = 31 * h + (swap ? 1 : 0);
         h = 31 * h + (phoneTheaterMode ? 1 : 0);
         h = 31 * h + Math.round(theaterBlend * 1000f);
         h = 31 * h + (phoneWinVisible ? 1 : 0);
@@ -4358,19 +4432,19 @@ public final class VrHostService extends Service {
         h = 31 * h + Float.floatToIntBits(colorGamma);
         h = 31 * h + Float.floatToIntBits(colorTemp);
         h = 31 * h + Float.floatToIntBits(colorTint);
-        h = 31 * h + stereoViewEye;
-        h = 31 * h + Float.floatToIntBits(stereoOffsetX);
-        h = 31 * h + Float.floatToIntBits(stereoOffsetY);
+        h = 31 * h + viewEye;
+        h = 31 * h + Float.floatToIntBits(alignX);
+        h = 31 * h + Float.floatToIntBits(alignY);
         h = 31 * h + Float.floatToIntBits(sphereZoom);
-        h = 31 * h + (videoFlipH ? 1 : 0);
-        h = 31 * h + (videoFlipV ? 1 : 0);
-        h = 31 * h + videoRotateQ;
+        h = 31 * h + (flipH ? 1 : 0);
+        h = 31 * h + (flipV ? 1 : 0);
+        h = 31 * h + turns;
         h = 31 * h + Float.floatToIntBits(subtitlePopOut);
         h = 31 * h + subtitleEyeMode;
         h = 31 * h + Float.floatToIntBits(screenCornerRad);
         h = 31 * h + (editLocked ? 1 : 0);
 
-        if (cfgSyncedOnce && h == lastCfgHash) return;
+        if (cfgSyncedOnce && h == lastCfgHash && appliedPhoneSize == size) return;
         lastCfgHash = h;
         cfgSyncedOnce = true;
 
@@ -4390,8 +4464,8 @@ public final class VrHostService extends Service {
             depthFlatEdges, depthSteadyEdges, depthInterpMode, depthFillMode);
         VrEngineNative.setColorGrade(colorPreset, colorExposure, colorContrast, colorSaturation,
             colorGamma, colorTemp, colorTint);
-        VrEngineNative.setStereoViewing(stereoViewEye, stereoOffsetX, stereoOffsetY, sphereZoom,
-            videoFlipH, videoFlipV, videoRotateQ);
+        VrEngineNative.setStereoViewing(viewEye, alignX, alignY, sphereZoom,
+            flipH, flipV, turns);
         VrEngineNative.setScreenStyle(screenCornerRad, editLocked, 1.0f);
         VrEngineNative.setSubtitle3d(subtitlePopOut, subtitleEyeMode);
         VrEngineNative.setWindowTexSize(VrEngineNative.SLOT_PHONE_APP, projW, projH);
@@ -4412,52 +4486,9 @@ public final class VrHostService extends Service {
         boolean gimbalFollow = (cinemaLockMode == VrEngineNative.LOCK_GIMBAL);
 
         // Slot 0: Phone App / Giant Screen (supports 2D + live YouTube/Bilibili 3D SBS/OU/VR180/VR360!)
-        float rawPhoneAspect = (float) projW / Math.max(1, projH);
-        float phoneAspect;
-        float cropOffX = 0f, cropOffY = 0f, cropScaleX = 1f, cropScaleY = 1f;
-        int projection = VrEngineNative.projectionOf(phoneStereoMode);
-        if (projection != VrEngineNative.PROJ_FLAT || phoneStereoMode == VrEngineNative.STEREO_2D) {
-            if (projection == VrEngineNative.PROJ_180) {
-                cropOffY = vr180Top;
-                cropScaleY = 1f - 2f*cropOffY;
-            }
-            phoneAspect = rawPhoneAspect / cropScaleY;
-        } else {
-            if (phoneStereoMode == VrEngineNative.STEREO_FULL_SBS && vr180Top > 0.02f && vr180Top < 0.45f) {
-                // Strip actual symmetric letterbox black bars (e.g., 32:9 or 2.39:1 Full-SBS on 16:10/portrait screen)
-                cropOffY = vr180Top;
-                cropScaleY = 1f - 2f * cropOffY;
-                phoneAspect = Math.max(0.5f, Math.min(2.6f, (rawPhoneAspect * 0.5f) / cropScaleY));
-            } else if (phoneCrop169 && rawPhoneAspect >= 1.0f) {
-                float targetSrcAspect = (phoneStereoMode == VrEngineNative.STEREO_FULL_SBS) ? (32f / 9f)
-                    : (phoneStereoMode == VrEngineNative.STEREO_FULL_OU) ? (8f / 9f)
-                    : (16f / 9f);
-                if (rawPhoneAspect > targetSrcAspect + 0.01f) {
-                    cropScaleX = targetSrcAspect / rawPhoneAspect;
-                    cropOffX = (1f - cropScaleX) * 0.5f;
-                } else if (rawPhoneAspect < targetSrcAspect - 0.01f) {
-                    cropScaleY = rawPhoneAspect / targetSrcAspect;
-                    cropOffY = (1f - cropScaleY) * 0.5f;
-                }
-                phoneAspect = 16f / 9f;
-            } else {
-                if (phoneStereoMode == VrEngineNative.STEREO_FULL_SBS) {
-                    phoneAspect = rawPhoneAspect * 0.5f;
-                } else if (phoneStereoMode == VrEngineNative.STEREO_FULL_OU) {
-                    phoneAspect = rawPhoneAspect * 2.0f;
-                } else {
-                    phoneAspect = rawPhoneAspect;
-                }
-            }
-        }
-        boolean phonePortrait = (rawPhoneAspect < 1.0f) && (phoneAspect < 1.0f);
-        phoneAspect *= VideoTrim.width(phoneMargins) / VideoTrim.height(phoneMargins);
-        if ((videoRotateQ & 1) != 0 && projection == VrEngineNative.PROJ_FLAT)
-            phoneAspect = 1f / phoneAspect;
-        phoneCropOffX = cropOffX;
-        phoneCropOffY = cropOffY;
-        phoneCropScaleX = cropScaleX;
-        phoneCropScaleY = cropScaleY;
+        PhoneDisplayGeometry geometry = new PhoneDisplayGeometry(projW, projH, mode, crop169,
+                bars, phoneMargins, swap, viewEye, alignX, alignY, flipH, flipV, turns);
+        boolean phonePortrait = geometry.portrait;
         float normalW = phonePortrait && phoneFrameWidth == 0f ? screenWidth * 0.56f : screenWidth;
         float theaterW = phonePortrait && theaterFrameWidth == 0f ? 4.6f : theaterBaseWidth();
         float phoneDist = screenDistance + (theaterBaseDistance() - screenDistance) * t;
@@ -4467,17 +4498,20 @@ public final class VrHostService extends Service {
         float phoneYaw = 0.0f;
         // Giant frames stand upright. Preserve the chosen reclining angle and sphere horizons.
         float contentPitch = screenPitchDeg + 6.0f;
-        float phonePitch = phoneStereoMode < VrEngineNative.STEREO_VR180
+        float phonePitch = mode < VrEngineNative.STEREO_VR180
             ? screenPitchDeg + (phoneFrameWidth == 0f ? 6f * (1f - t) : 0f)
                 + (theaterFrameWidth == 0f ? 6f * t : 0f) : screenPitchDeg;
         float cinemaPitch = cinemaStereoMode < VrEngineNative.STEREO_VR180 && cinemaFrameWidth == 0f
             ? contentPitch : screenPitchDeg;
-        phoneTrim.configure(VrEngineNative.SLOT_PHONE_APP, phoneStereoMode, phoneMargins, cropOffX, cropOffY, cropScaleX, cropScaleY);
+        phoneTrim.configure(VrEngineNative.SLOT_PHONE_APP, mode, phoneMargins,
+                geometry.x, geometry.y, geometry.w, geometry.h);
         VrEngineNative.configureWindow(
             VrEngineNative.SLOT_PHONE_APP, phoneWinVisible,
-            phoneYaw, phonePitch, phoneDist, phoneW, phoneAspect,
+            phoneYaw, phonePitch, phoneDist, phoneW, geometry.aspect,
             phoneCurve, phoneFrame,
-            phoneStereoMode, phoneSwapEyes, gimbalFollow);
+            mode, swap, gimbalFollow);
+        phoneGeometry = geometry;
+        appliedPhoneSize = size;
 
         // Slot 1: 3D Cinema (portrait adaptation matches Phone Cast FOV + supports aspect override & letterbox crop)
         boolean cinPortrait = computeEffectiveCinemaAspect(VideoTrim.NONE) < 1f;
@@ -4512,11 +4546,20 @@ public final class VrHostService extends Service {
             VrEngineNative.STEREO_2D, false, false);
     }
 
+    private void resetPerfSample() {
+        VrEngineNative.consumePerfMonitorStats();
+        winFrameTicks.set(VrEngineNative.SLOT_PHONE_APP, 0);
+        winFrameTicks.set(VrEngineNative.SLOT_CINEMA_3D, 0);
+        lastPerfSampleMs = SystemClock.uptimeMillis();
+    }
+
     private void updatePerfMonitorOverlay() {
-        long now = System.currentTimeMillis();
+        long now = SystemClock.uptimeMillis();
         if (now - lastPerfSampleMs < 1000L) return;
         long elapsedMs = Math.max(1L, now - lastPerfSampleMs);
         lastPerfSampleMs = now;
+        int phoneFrames = winFrameTicks.getAndSet(VrEngineNative.SLOT_PHONE_APP, 0);
+        int cinemaFrames = winFrameTicks.getAndSet(VrEngineNative.SLOT_CINEMA_3D, 0);
         int[] rs = VrEngineNative.consumePerfMonitorStats();
         VrPerfOverlay.Snapshot snap = new VrPerfOverlay.Snapshot();
         int count = (rs != null && rs.length >= 24) ? rs[0] : 0;
@@ -4538,8 +4581,7 @@ public final class VrHostService extends Service {
         }
         if (cinemaWinVisible) {
             snap.sceneLabel = "3D影院 · " + cinemaPlayer.getBackendLabel();
-            float liveVidFps = winFrameTicks.getAndSet(VrEngineNative.SLOT_CINEMA_3D, 0) * 1000f / elapsedMs;
-            winFrameTicks.set(VrEngineNative.SLOT_PHONE_APP, 0);
+            float liveVidFps = cinemaFrames * 1000f / elapsedMs;
             int vw = cinemaPlayer.getVideoWidth(), vh = cinemaPlayer.getVideoHeight();
             float srcFps = cinemaPlayer.containerFps;
             String fiTag = (videoStatus == 2)
@@ -4549,11 +4591,13 @@ public final class VrHostService extends Service {
                 srcFps > 1f ? String.format(Locale.ROOT, " / 源%.1f", srcFps) : "",
                 vw, vh, fiTag);
         } else if (phoneWinVisible) {
-            snap.sceneLabel = phoneTheaterMode ? "投屏巨幕" : (mediaProjection != null ? "巨幕投屏" : "投屏待机");
-            float livePhoneFps = winFrameTicks.getAndSet(VrEngineNative.SLOT_PHONE_APP, 0) * 1000f / elapsedMs;
-            snap.videoLabel = mediaProjection != null
-                ? String.format(Locale.ROOT, "%.1f fps (%dx%d 投屏)", livePhoneFps, projW, projH)
-                : "待机 (无投屏帧)";
+            snap.sceneLabel = phoneTheaterMode ? "投屏巨幕" : (isPhoneCapturing() ? "巨幕投屏" : "投屏待机");
+            float livePhoneFps = phoneFrames * 1000f / elapsedMs;
+            PhoneProjectionSession.Size size = phoneProjection.size();
+            PhoneProjectionSession.State state = phoneProjection.state();
+            snap.videoLabel = state == PhoneProjectionSession.State.READY
+                ? String.format(Locale.ROOT, "%.1f fps (%dx%d 投屏)", livePhoneFps, size.width, size.height)
+                : state.label;
         } else {
             snap.sceneLabel = "Home 空间";
             snap.videoLabel = "无大屏视频";
@@ -4574,105 +4618,56 @@ public final class VrHostService extends Service {
     // Public Actions invoked by Companion UI / Touchpad
     // -------------------------------------------------------------------------
 
-    public void startPhoneProjection(int resultCode, Intent data, boolean fullDisplay) {
-        startAsForeground(true);
-        MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
-        if (mpm == null) return;
+    public void startPhoneProjection(int resultCode, Intent data) {
         stopPhoneProjection();
-        mediaProjection = mpm.getMediaProjection(resultCode, data);
-        if (mediaProjection == null) return;
-        MediaProjection session = mediaProjection;
-        captureFullDisplay = fullDisplay;
-        session.registerCallback(new MediaProjection.Callback() {
-            @Override public void onStop() {
-                if (mediaProjection == session) stopPhoneProjection();
-            }
-            @Override public void onCapturedContentResize(int width, int height) {
-                if (mediaProjection == session && phoneVirtualDisplay != null) {
-                    // A delayed content callback must not undo a more recent display rotation.
-                    resizePhoneVirtualDisplayIfNeeded(fullDisplay ? defaultPhoneCaptureSpec()
-                            : phoneCaptureSpec(width, height));
-                }
-            }
-        }, mainHandler);
-        hideCinemaForPhoneCast();
-        phoneWinVisible = true;
-        setCinemaVisible(false);
-        reattachPhoneVirtualDisplaySurface();
-        if (mediaProjection == null) return;
-        extraInfo = "巨幕投屏已开启（支持把任意手机 App 拉进空间）";
-        DebugLogger.logf("PROJ", "startPhoneProjection %dx%d portrait=%s", projW, projH, forcePortrait);
-        notifyStatus();
-    }
-
-    private int[] defaultPhoneCaptureSpec() {
-        Point size = new Point();
-        displayManager.getDisplay(Display.DEFAULT_DISPLAY).getRealSize(size);
-        return phoneCaptureSpec(size.x, size.y);
-    }
-
-    private int[] phoneCaptureSpec(int width, int height) {
-        // OES receives the surface directly. Preserve odd window sizes too.
-        int dpi = getResources().getConfiguration().densityDpi;
-        int maxEdge = Math.max(width, height);
-        if (maxEdge <= 3200) return new int[]{width, height, dpi};
-        float scale = 3200f / maxEdge;
-        return new int[]{Math.round(width * scale), Math.round(height * scale),
-                         Math.max(160, Math.round(dpi * scale))};
-    }
-
-    private void failPhoneProjection(RuntimeException error) {
-        Log.e(TAG, "Phone projection surface update failed", error);
-        stopPhoneProjection();
-        extraInfo = "投屏画面更新失败，请重新授权投屏：" + error.getMessage();
-        notifyStatus();
-    }
-
-    private void reattachPhoneVirtualDisplaySurface() {
-        Surface surface = winSurfaces[VrEngineNative.SLOT_PHONE_APP];
-        SurfaceTexture texture = winTextures[VrEngineNative.SLOT_PHONE_APP];
-        if (mediaProjection == null || surface == null || texture == null) return;
         try {
-            // Only one createVirtualDisplay per authorization. Replugging replaces the surface.
-            if (phoneVirtualDisplay != null) {
-                texture.setDefaultBufferSize(projW, projH);
-                phoneVirtualDisplay.setSurface(surface);
-                DebugLogger.logf("PROJ", "reattached VirtualDisplay surface (%dx%d)", projW, projH);
-                return;
-            }
-            int[] spec = defaultPhoneCaptureSpec();
-            projW = spec[0];
-            projH = spec[1];
-            texture.setDefaultBufferSize(projW, projH);
-            phoneVirtualDisplay = mediaProjection.createVirtualDisplay(
-                "PulsarHomePhoneScreen", projW, projH, spec[2],
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, mainHandler);
-            if (phoneVirtualDisplay == null) throw new IllegalStateException("无法创建投屏显示");
-            DebugLogger.logf("PROJ", "createVirtualDisplay %dx%d @%ddpi", projW, projH, spec[2]);
+            startAsForeground(true);
+            phoneProjection.start(resultCode, data);
         } catch (RuntimeException error) {
             failPhoneProjection(error);
+            return;
         }
+        phoneSwitchPending = true;
+        extraInfo = "";
+        markHudDirty();
+        notifyStatus();
     }
 
-    private void resizePhoneVirtualDisplayIfNeeded(int[] spec) {
-        if (spec[0] == projW && spec[1] == projH) return;
-        if (VrEngineNative.projectionOf(phoneStereoMode) == VrEngineNative.PROJ_180
+    void onPhoneFrameReady() {
+        if (phoneSwitchPending) {
+            phoneSwitchPending = false;
+            switchToPhoneScreen();
+        } else {
+            markHudDirty();
+        }
+        notifyStatus();
+    }
+
+    void onPhoneProjectionResized() {
+        phoneTrim.detected = VideoTrim.NONE;
+        vr180Top = 0;
+        LayoutProbe current = phoneProbe;
+        if (current != null || VrEngineNative.projectionOf(phoneStereoMode) == VrEngineNative.PROJ_180
                 || phoneStereoMode == VrEngineNative.STEREO_FULL_SBS) {
-            vr180Top = 0;
-            winHasFrame[VrEngineNative.SLOT_PHONE_APP] = false;
-            LayoutProbe current = phoneProbe;
             phoneProbe = new LayoutProbe(current != null && current.detectLayout);
         }
+        markHudDirty();
+    }
+
+    private void detachPhoneOutput() {
         try {
-            SurfaceTexture texture = winTextures[VrEngineNative.SLOT_PHONE_APP];
-            if (texture != null) texture.setDefaultBufferSize(spec[0], spec[1]);
-            phoneVirtualDisplay.resize(spec[0], spec[1], spec[2]);
-            projW = spec[0];
-            projH = spec[1];
-            DebugLogger.logf("PROJ", "resizeVirtualDisplay %dx%d @%ddpi", projW, projH, spec[2]);
+            phoneProjection.detach();
         } catch (RuntimeException error) {
             failPhoneProjection(error);
         }
+    }
+
+    void failPhoneProjection(RuntimeException error) {
+        Log.e(TAG, "Phone projection failed", error);
+        stopPhoneProjection();
+        extraInfo = "投屏失败，请重新授权投屏：" + error.getMessage();
+        if (hudOverlay != null) hudOverlay.showToast(extraInfo);
+        notifyStatus();
     }
 
     public boolean setPhoneScreenDim(boolean enable) {
@@ -4768,16 +4763,18 @@ public final class VrHostService extends Service {
     }
 
     public void stopPhoneProjection() {
+        phoneSwitchPending = false;
         if (phoneScreenDimActive) setPhoneScreenDim(false);
-        if (phoneVirtualDisplay != null) { phoneVirtualDisplay.release(); phoneVirtualDisplay = null; }
-        if (mediaProjection != null) { mediaProjection.stop(); mediaProjection = null; }
-        winHasFrame[VrEngineNative.SLOT_PHONE_APP] = false;
-        VrEngineNative.setWindowTexMatrix(VrEngineNative.SLOT_PHONE_APP, null, false, 0, 0, false);
+        boolean active = isPhoneCapturing();
+        phoneProjection.stop();
+        if (active) extraInfo = "已停止手机投屏";
         phoneProbe = null;
+        phoneTrim.detected = VideoTrim.NONE;
         vr180Top = 0;
         changePhoneMode(VrEngineNative.STEREO_2D);
         settingsVersion++;
         markHudDirty();
+        if (active) notifyStatus();
     }
 
     private String queryDisplayName(Uri uri) {
@@ -5492,6 +5489,7 @@ public final class VrHostService extends Service {
         cinemaPlayer.stop();
         if (lanStreamProxy != null) lanStreamProxy.clearAll();
         setCinemaVisible(false);
+        phoneProjection.setHidden(false);
         phoneWinVisible = true;
         notifyStatus();
     }
@@ -5557,6 +5555,16 @@ public final class VrHostService extends Service {
         }
     }
 
+    private PhoneProjectionSession.Size touchpadCapture;
+
+    void beginTouchpadGesture() {
+        touchpadCapture = phoneCapture();
+    }
+
+    void seekFromTouchpad(boolean right) {
+        if (touchpadCapture == phoneCapture()) seekVideoHorizontal(right);
+    }
+
     /** Trigger a click at the currently hovered SpatialWindow (used by 3DoF Phone Touchpad / Gaze). */
     public void clickHovered() {
         long monoMs = System.nanoTime() / 1_000_000L;
@@ -5569,6 +5577,7 @@ public final class VrHostService extends Service {
             DebugLogger.logf("CLICK", "DISPATCH monoMs=%d hand=-1 src=TOUCHPAD outcome=EMPTY hit=NONE", monoMs);
             return;
         }
+        if (slot == VrEngineNative.SLOT_PHONE_APP && touchpadCapture != phoneCapture()) return;
         dispatchClickAt(-1, slot, u, v, 0, slot, u, v, monoMs, "TOUCHPAD");
     }
 
@@ -5596,13 +5605,14 @@ public final class VrHostService extends Service {
                 slotName(visSlot), visU, visV, logPx, logPy, bufPx, bufPy, hudHit);
         } else if (slot == VrEngineNative.SLOT_PHONE_APP) {
             if (isOutsideScreenUv(u, v)) return;
-            if (mediaProjection == null) {
-                if (hudOverlay != null) hudOverlay.showToast("尚未投屏，请在平板的「投屏」页开启投屏");
+            PhoneDisplayGeometry geometry = phoneInput();
+            if (geometry == null) {
+                if (hudOverlay != null) hudOverlay.showToast(isPhoneCapturing()
+                        ? phoneProjection.state().label : "尚未投屏，请在平板的「投屏」页开启投屏");
                 DebugLogger.logf("CLICK", "DISPATCH monoMs=%d src=%s win=PHONE idle=HINT", dispatchMonoMs, src);
                 return;
             }
-            // Map window UV -> MediaProjection normalized UV identically to directStereoTransform(uv, eye=0)
-            float[] mapped = mapPhoneWindowUv(u, v);
+            float[] mapped = mapPhoneWindowUv(geometry, u, v);
             float mappedU = mapped[0];
             float mappedV = mapped[1];
 
@@ -5613,8 +5623,8 @@ public final class VrHostService extends Service {
                     "DISPATCH monoMs=%d lagMs=%d src=%s hand=%d rawBtn=0x%08x win=PHONE uv=(%.4f,%.4f) vis=%s(%.4f,%.4f) "
                     + "stereo=%d swap=%s portrait=%s proj=%dx%d crop=(%.3f,%.3f,%.3f,%.3f) mapped=(%.4f,%.4f) screen=%dx%d px=(%.1f,%.1f) ok=%s",
                     dispatchMonoMs, lagMs, src, handSlot, rawButtons, u, v,
-                    slotName(visSlot), visU, visV, phoneStereoMode, phoneSwapEyes, forcePortrait, projW, projH,
-                    phoneCropOffX, phoneCropOffY, phoneCropScaleX, phoneCropScaleY, mappedU, mappedV,
+                    slotName(visSlot), visU, visV, geometry.mode, geometry.swap, geometry.portrait, geometry.width, geometry.height,
+                    geometry.x, geometry.y, geometry.w, geometry.h, mappedU, mappedV,
                     tr.screenW, tr.screenH, tr.px, tr.py, tr.dispatched);
             } else {
                 DebugLogger.logf("CLICK",
@@ -5866,12 +5876,12 @@ public final class VrHostService extends Service {
                 overlaySurfaceReady = true;
                 mainHandler.removeCallbacks(overlayFallbackRunnable);
             }
-            attachRenderSurface(holder.getSurface(), width, height, display);
+            externalSurfaceChanged(holder, width, height, display);
         }
 
         @Override
         public void surfaceDestroyed(SurfaceHolder holder) {
-            detachRenderSurface();
+            externalSurfaceDestroyed(holder);
         }
     }
 
@@ -5904,12 +5914,12 @@ public final class VrHostService extends Service {
 
         @Override
         public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-            attachRenderSurface(holder.getSurface(), width, height, getDisplay());
+            externalSurfaceChanged(holder, width, height, getDisplay());
         }
 
         @Override
         public void surfaceDestroyed(SurfaceHolder holder) {
-            detachRenderSurface();
+            externalSurfaceDestroyed(holder);
         }
     }
 }

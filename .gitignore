@@ -31,6 +31,10 @@
 !/*/res/**/*.xml
 !/PULSAR-OpenXR/jni/vulkan.vert
 !/PULSAR-OpenXR/jni/vulkan.frag
+!/PULSAR-Home/tests/
+!/PULSAR-Home/tests/PhoneDisplayGeometryTest.java
+!/PULSAR-Home/tests/PhoneProjectionSessionTest.java
+!/PULSAR-Home/tests/phone_projection_test.py
 !/PULSAR-OpenXR/tests/
 !/PULSAR-OpenXR/tests/test_vulkan.cpp
 !/PULSAR-OpenXR/tests/test_vulkan.sh

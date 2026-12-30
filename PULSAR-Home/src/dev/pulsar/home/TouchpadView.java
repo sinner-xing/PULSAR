@@ -17,6 +17,7 @@ import android.view.View;
 public final class TouchpadView extends View {
     public interface Listener {
         void onAimDelta(float dYawDeg, float dPitchDeg);
+        void onTouchStart();
         void onTap();
         default void onTwoFingerVerticalStep(int delta) {}
         default void onTwoFingerHorizontalStep(boolean right) {}
@@ -80,6 +81,7 @@ public final class TouchpadView extends View {
     public boolean onTouchEvent(MotionEvent e) {
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
+                if (listener != null) listener.onTouchStart();
                 activePointerId = e.getPointerId(0);
                 downX = lastX = e.getX();
                 downY = lastY = e.getY();

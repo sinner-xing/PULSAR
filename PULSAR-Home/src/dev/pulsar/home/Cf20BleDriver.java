@@ -92,6 +92,7 @@ public final class Cf20BleDriver {
         void onHomeShort();
         void onHomeLong();
         void onVolume(int delta);
+        void onTouchStart();
         void onTouchSwipe(int dx, int dy);
         void onTouchTap();
         default void onTouchScrollStart(int tx, int ty) {}
@@ -816,6 +817,7 @@ public final class Cf20BleDriver {
         if (touched) {
             if (!touchActive) {
                 touchActive = true;
+                if (listener != null) listener.onTouchStart();
                 touchPendingLift = false;
                 mainHandler.removeCallbacks(touchLiftConfirmRunnable);
                 touchDownX = tx;

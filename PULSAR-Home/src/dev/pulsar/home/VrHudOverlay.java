@@ -40,7 +40,6 @@ public final class VrHudOverlay {
     public interface Actions {
         void onTogglePhoneScreen();
         void onTogglePhoneCapture();
-        void onSetPhonePreset(boolean portrait916);
         void onPhoneSwipe(boolean up);
         void onPhoneBack();
         void onPhoneHome();
@@ -150,7 +149,8 @@ public final class VrHudOverlay {
     }
 
     public static final class HudStatus {
-        public boolean phoneCapturing;
+        PhoneProjectionSession.State phoneState = PhoneProjectionSession.State.IDLE;
+        boolean phoneCapturing() { return phoneState != PhoneProjectionSession.State.IDLE; }
         public boolean phonePortrait;
         public int phoneStereoMode = VrEngineNative.STEREO_2D;
         public boolean phoneSwapEyes = false;
@@ -740,11 +740,12 @@ public final class VrHudOverlay {
         float startX = 76;
         float gap = 18;
         int psm = Math.max(0, Math.min(STEREO_NAMES.length - 1, status.phoneStereoMode));
-        String phoneSub = (psm != VrEngineNative.STEREO_2D)
+        String phoneSub = status.phoneCapturing() && status.phoneState != PhoneProjectionSession.State.READY
+            ? status.phoneState.label : (psm != VrEngineNative.STEREO_2D)
             ? ("3D · " + STEREO_NAMES[psm])
             : (status.phoneTheaterMode
                 ? "投屏巨幕"
-                : (status.phoneCapturing ? (status.phonePortrait ? "竖屏投屏" : "横屏投屏") : "未投屏"));
+                : (status.phoneCapturing() ? (status.phonePortrait ? "竖屏投屏" : "横屏投屏") : "未投屏"));
         String cinemaStereo = STEREO_NAMES[Math.max(0, Math.min(STEREO_NAMES.length - 1, status.stereoMode))];
         String cinemaSub = status.cinemaBuffering
             ? ("缓冲中 · " + cinemaStereo)
@@ -831,8 +832,8 @@ public final class VrHudOverlay {
             } else {
                 int lm = Math.max(0, Math.min(2, status.cinemaLockMode));
                 // Row 1: 投屏、投屏巨幕（弹出预设）、暗场、手机省电
-                boolean backToCast = status.cinemaWinVisible && status.phoneCapturing;
-                String capTitle = backToCast ? "切回投屏" : (status.phoneCapturing ? "停止投屏" : "开启投屏");
+                boolean backToCast = status.phoneState == PhoneProjectionSession.State.HIDDEN;
+                String capTitle = backToCast ? "切回投屏" : (status.phoneCapturing() ? "停止投屏" : "开启投屏");
                 String capSub = backToCast ? null : "自适应横竖屏";
                 Runnable capAct = backToCast ? actions::onTogglePhoneScreen : actions::onTogglePhoneCapture;
                 String presetSub = activePreset >= 0
@@ -845,7 +846,7 @@ public final class VrHudOverlay {
                     {"ph_c_dim", "暗场", status.cinemaDim ? "开" : "关"},
                     {"ph_dim", "手机省电", status.phoneScreenDim ? "开" : "关"}
                 }, new boolean[]{
-                    status.phoneCapturing, !sphere && activePreset >= 3, status.cinemaDim, status.phoneScreenDim
+                    status.phoneCapturing(), !sphere && activePreset >= 3, status.cinemaDim, status.phoneScreenDim
                 }, new Runnable[]{
                     capAct,
                     sphere ? this::cycleSphereZoom : () -> { showPhonePresetPanel = true; dirty = true; },
@@ -1760,7 +1761,7 @@ public final class VrHudOverlay {
                         sub = "点击任意档位立即应用对应屏幕宽度、距离与曲率";
                     } else {
                         header = "投屏控制台";
-                        sub = (status.phoneCapturing ? "投屏运行中" : "未开启投屏")
+                        sub = status.phoneState.label
                             + " · " + VrEngineNative.stereoShortName(status.phoneStereoMode)
                             + (status.phoneStereoMode != 0 && VrEngineNative.projectionOf(status.phoneStereoMode) == VrEngineNative.PROJ_FLAT && status.phoneCrop169 ? " · 16:9对位" : "");
                     }

@@ -67,7 +67,6 @@ public final class MainActivity extends Activity {
         controlsVisible = false;
         super.onStop();
     }
-    private static final int REQ_MEDIA_PROJ    = 101;
     private static final int REQ_FULL_DISPLAY  = 107;
     private static final int REQ_CINEMA_FILE   = 102;
     private static final int REQ_APK_82        = 103;
@@ -104,8 +103,6 @@ public final class MainActivity extends Activity {
     private Button btnPhoneTheater;
     private Button btnPhoneScreenDim;
     private Button btnPhoneWinToggle;
-    private Button btnPhoneRatioAuto;
-    private Button btnPhoneRatioPortrait;
     private Button btnCastHz90;
     private Button btnCastHz70;
     private Button btnCastPerfMonitor;
@@ -194,7 +191,7 @@ public final class MainActivity extends Activity {
                     syncControlsFromService(svc);
                 }
                 boolean casting = svc.isPhoneCapturing();
-                updateCastToggleButton(btnHomeCastToggle, casting, "▶ 开启巨幕投屏", "■ 停止投屏（投屏中）");
+                updateCastToggleButton(btnHomeCastToggle, casting, "▶ 开启巨幕投屏", "■ 停止投屏");
                 updateCastToggleButton(btnPhoneCastToggle, casting, "▶ 开启投屏", "■ 停止投屏");
                 if (btnPhoneTheater != null) {
                     updatePhoneTheaterButton(svc.phoneTheaterMode);
@@ -1130,17 +1127,7 @@ public final class MainActivity extends Activity {
             s.togglePhoneWindowVisible();
             updateCastQuickButtons(s);
         }));
-        btnPhoneRatioAuto = btn("比例: 自适应", v -> runSvc(s -> {
-            s.setForcePortraitUser(false);
-            updateCastQuickButtons(s);
-        }));
-        btnPhoneRatioPortrait = btn("强制 9:16 竖屏", v -> runSvc(s -> {
-            s.setForcePortraitUser(true);
-            updateCastQuickButtons(s);
-        }));
         winRow.addView(btnPhoneWinToggle, weightLp());
-        winRow.addView(btnPhoneRatioAuto, weightLp());
-        winRow.addView(btnPhoneRatioPortrait, weightLp());
         cardQuick.addView(winRow);
 
         LinearLayout vrActRow = row();
@@ -1182,21 +1169,12 @@ public final class MainActivity extends Activity {
 
     private void updateCastQuickButtons(VrHostService svc) {
         boolean winOn = svc == null || svc.isPhoneWindowVisible();
-        boolean portrait = svc != null && svc.forcePortrait;
         boolean hz90 = svc == null || svc.hz90Preferred;
         boolean perfOn = svc != null && svc.isPerfMonitorEnabled();
         if (btnPhoneWinToggle != null) {
             btnPhoneWinToggle.setText(winOn ? "投屏窗口: 开" : "投屏窗口: 隐");
             btnPhoneWinToggle.setTextColor(winOn ? BG_DARK : TEXT_HI);
             btnPhoneWinToggle.setBackground(pillBg(winOn ? ACCENT : BTN_BG, winOn ? ACCENT : BTN_STROKE, 10));
-        }
-        if (btnPhoneRatioAuto != null) {
-            btnPhoneRatioAuto.setTextColor(!portrait ? BG_DARK : TEXT_HI);
-            btnPhoneRatioAuto.setBackground(pillBg(!portrait ? ACCENT : BTN_BG, !portrait ? ACCENT : BTN_STROKE, 10));
-        }
-        if (btnPhoneRatioPortrait != null) {
-            btnPhoneRatioPortrait.setTextColor(portrait ? BG_DARK : TEXT_HI);
-            btnPhoneRatioPortrait.setBackground(pillBg(portrait ? ACCENT : BTN_BG, portrait ? ACCENT : BTN_STROKE, 10));
         }
         if (btnCastHz90 != null) {
             btnCastHz90.setTextColor(hz90 ? BG_DARK : TEXT_HI);
@@ -1443,6 +1421,10 @@ public final class MainActivity extends Activity {
                 VrEngineNative.setPointerAngles(ptrYaw, ptrPitch);
             }
             @Override
+            public void onTouchStart() {
+                runSvc(VrHostService::beginTouchpadGesture);
+            }
+            @Override
             public void onTap() {
                 runSvc(VrHostService::clickHovered);
             }
@@ -1455,7 +1437,7 @@ public final class MainActivity extends Activity {
             }
             @Override
             public void onTwoFingerHorizontalStep(boolean right) {
-                runSvc(s -> s.seekVideoHorizontal(right));
+                runSvc(s -> s.seekFromTouchpad(right));
             }
         });
         mid.addView(pad, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 3f));
@@ -1654,7 +1636,6 @@ public final class MainActivity extends Activity {
     private void togglePreview() {
         previewActive = !previewActive;
         if (!previewActive) {
-            runSvc(VrHostService::detachRenderSurface);
             previewBox.removeAllViews();
             previewBox.setVisibility(View.GONE);
             runSvc(VrHostService::tryAttachExternalDisplay);
@@ -1668,7 +1649,7 @@ public final class MainActivity extends Activity {
                 runSvc(s -> s.attachRenderSurface(h.getSurface(), w, ht, previewSurface.getDisplay()));
             }
             @Override public void surfaceDestroyed(SurfaceHolder h) {
-                runSvc(VrHostService::detachRenderSurface);
+                runSvc(s -> s.endPreview(h.getSurface()));
             }
         });
         previewBox.addView(previewSurface);
@@ -1678,20 +1659,10 @@ public final class MainActivity extends Activity {
     private void requestProjection() {
         MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
         if (mpm == null) { toast("系统投屏服务不可用"); return; }
-        if (Build.VERSION.SDK_INT < 34) {
-            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_FULL_DISPLAY);
-            return;
-        }
-        // The system picker does not tell us whether a full-size window is the whole display.
-        new AlertDialog.Builder(this).setTitle("选择投屏范围")
-                .setItems(new String[]{"整个屏幕（跟随平板旋转）", "单个应用（在系统中选择窗口）"}, (d, which) -> {
-                    if (which == 0) {
-                        startActivityForResult(mpm.createScreenCaptureIntent(
-                                MediaProjectionConfig.createConfigForDefaultDisplay()), REQ_FULL_DISPLAY);
-                    } else {
-                        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJ);
-                    }
-                }).show();
+        Intent request = Build.VERSION.SDK_INT >= 34
+                ? mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+                : mpm.createScreenCaptureIntent();
+        startActivityForResult(request, REQ_FULL_DISPLAY);
     }
 
     private void requestUsbAndCamera() {
@@ -1737,8 +1708,13 @@ public final class MainActivity extends Activity {
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
         if (res != RESULT_OK || data == null) return;
-        if (req == REQ_MEDIA_PROJ || req == REQ_FULL_DISPLAY) {
-            runSvc(s -> s.startPhoneProjection(res, data, req == REQ_FULL_DISPLAY));
+        if (req == REQ_FULL_DISPLAY) {
+            VrHostService host = VrHostService.getInstance();
+            if (host == null) {
+                toast("Home 服务未运行，无法开启投屏");
+                return;
+            }
+            host.startPhoneProjection(res, data);
         } else if (req == REQ_CINEMA_FILE) {
             Uri uri = data.getData();
             runSvc(s -> {

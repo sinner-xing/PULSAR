@@ -28,7 +28,6 @@ public final class HomePrefs {
     public static final int     DEF_CINEMA_LOCK_MODE  = VrEngineNative.LOCK_SPACE;
     public static final boolean DEF_ROLL_LOCK         = true;
     public static final float   DEF_PREDICT_LEAD_MS   = 20.0f;
-    public static final boolean DEF_FORCE_PORTRAIT    = false;
     public static final boolean DEF_PHONE_CROP_169    = true;
     public static final boolean DEF_PHONE_SWAP_EYES   = false;
     public static final boolean DEF_PHONE_THEATER     = false;
@@ -92,7 +91,6 @@ public final class HomePrefs {
     public int     cinemaLockMode   = DEF_CINEMA_LOCK_MODE;
     public boolean rollLock         = DEF_ROLL_LOCK;
     public float   predictLeadMs    = DEF_PREDICT_LEAD_MS;
-    public boolean forcePortrait    = DEF_FORCE_PORTRAIT;
     public boolean phoneCrop169     = DEF_PHONE_CROP_169;
     public boolean phoneSwapEyes    = DEF_PHONE_SWAP_EYES;
     public boolean phoneTheaterMode = DEF_PHONE_THEATER;
@@ -333,7 +331,6 @@ public final class HomePrefs {
         p.cinemaFrameWidth = sp.getFloat("cinemaFrameWidth", 0f);
         p.theaterFrameWidth = sp.getFloat("theaterFrameWidth", 0f);
         p.predictLeadMs     = clamp(sp.getFloat("predictLeadMs", DEF_PREDICT_LEAD_MS), 0f, 32f);
-        p.forcePortrait     = sp.getBoolean("forcePortrait", DEF_FORCE_PORTRAIT);
         p.cinemaStereoMode  = sp.getInt("cinemaStereoMode", DEF_STEREO_MODE);
         String cinemaKey = migrated ? displayKey(true, p.cinemaStereoMode) : "";
         p.phoneCrop169      = sp.getBoolean(castKey + "phoneCrop169", DEF_PHONE_CROP_169);
@@ -459,7 +456,6 @@ public final class HomePrefs {
             .putFloat("cinemaFrameWidth", s.cinemaFrameWidth)
             .putFloat("theaterFrameWidth", s.theaterFrameWidth)
             .putFloat("predictLeadMs", s.predictLeadMs)
-            .putBoolean("forcePortrait", s.forcePortrait)
             .putBoolean("phoneTheaterMode", s.phoneTheaterMode)
             .putInt("cinemaStereoMode", s.cinemaStereoMode)
             .putBoolean("cinemaAudioToTablet", s.cinemaAudioToTablet)
@@ -517,7 +513,6 @@ public final class HomePrefs {
         s.cinemaFrameWidth = p.cinemaFrameWidth;
         s.theaterFrameWidth = p.theaterFrameWidth;
         s.predictLeadMs        = p.predictLeadMs;
-        s.forcePortrait        = p.forcePortrait;
         s.phoneCrop169         = p.phoneCrop169;
         s.phoneSwapEyes        = p.phoneSwapEyes;
         s.phoneTheaterMode     = p.phoneTheaterMode;
